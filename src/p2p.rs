@@ -1,3 +1,4 @@
+use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::workload::SealedWorkload;
 use futures::StreamExt;
 use libp2p::{
@@ -13,7 +14,7 @@ use libp2p::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
@@ -153,7 +154,6 @@ pub async fn run_p2p_node(
                     peer_id, remote
                 );
 
-                // Если узел запущен в режиме арендодателя за NAT — бронируем слот на ретрансляторе
                 if action == NodeAction::HostViaRelay && !relay_listening {
                     if let Some(ref b_addr) = parsed_bootstrap {
                         relay_listening = true;
@@ -170,7 +170,6 @@ pub async fn run_p2p_node(
                     }
                 }
 
-                // Если шлюз установил соединение с найденным провайдером (в т.ч. через p2p-circuit)
                 if pending_fetch_peers.remove(&peer_id) {
                     let tenant_key = [42u8; 32];
                     let dummy = SealedWorkload::seal_for_tenant(&tenant_key, b"epoch-1", b"", 0)?;
@@ -189,18 +188,17 @@ pub async fn run_p2p_node(
                 if !action_triggered && action == NodeAction::DeployTestApp {
                     action_triggered = true;
                     let tenant_key = [42u8; 32];
-                    let secret_app_code =
-                        b"<html><body><h1>Secret Tenant App v1 (via Circuit Relay)</h1></body></html>";
+                    let secret_app_code = build_demo_wasm_app();
 
                     let sealed = SealedWorkload::seal_for_tenant(
                         &tenant_key,
                         b"epoch-1",
-                        secret_app_code,
+                        &secret_app_code,
                         256,
                     )?;
 
                     println!(
-                        "[TENANT] Зашифрован контейнер ({} байт). Слепой ID: {}...",
+                        "[TENANT] Зашифрован Wasm-контейнер ({} байт). Слепой ID: {}...",
                         sealed.ciphertext.len(),
                         &sealed.blind_slot_id[..16]
                     );
@@ -273,11 +271,12 @@ pub async fn run_p2p_node(
                 request_response::Message::Response { response, .. } => match response {
                     HostRpcResponse::WorkloadData(sealed) => {
                         let tenant_key = [42u8; 32];
+                        let mem_limit = sealed.memory_limit_mb;
                         match sealed.unseal_with_key(&tenant_key) {
-                            Ok(html_bytes) => {
+                            Ok(wasm_bundle) => {
                                 println!(
-                                    "[GATEWAY] Контейнер расшифрован в RAM ({} байт)! HTTP-шлюз слушает 0.0.0.0:8080",
-                                    html_bytes.len()
+                                    "[GATEWAY] Wasm-бандл расшифрован в RAM ({} байт)! HTTP-шлюз слушает 0.0.0.0:8080",
+                                    wasm_bundle.len()
                                 );
                                 tokio::spawn(async move {
                                     if let Ok(listener) =
@@ -285,8 +284,26 @@ pub async fn run_p2p_node(
                                     {
                                         loop {
                                             if let Ok((mut stream, _)) = listener.accept().await {
-                                                let body = html_bytes.clone();
+                                                let bundle = wasm_bundle.clone();
                                                 tokio::spawn(async move {
+                                                    let mut req_buf = [0u8; 1024];
+                                                    let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                                                    let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                                                    let path = req_text
+                                                        .lines()
+                                                        .next()
+                                                        .and_then(|line| line.split_whitespace().nth(1))
+                                                        .unwrap_or("/");
+
+                                                    let body = match execute_workload_in_sandbox(
+                                                        &bundle,
+                                                        path,
+                                                        mem_limit,
+                                                    ) {
+                                                        Ok(out) => out,
+                                                        Err(e) => format!("Sandbox error: {}", e).into_bytes(),
+                                                    };
+
                                                     let header = format!(
                                                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                                         body.len()
@@ -368,7 +385,6 @@ pub async fn run_p2p_node(
                                         },
                                     );
                                 } else {
-                                    // Если прямого соединения с хостом нет (он за NAT), подключаемся через Relay-цепь
                                     pending_fetch_peers.insert(provider_peer);
                                     if let Some(ref b_addr) = parsed_bootstrap {
                                         let mut circuit_dial = b_addr.clone();
