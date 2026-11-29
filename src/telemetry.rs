@@ -1,3 +1,4 @@
+use crate::economy::{BillingSplit, EconomicPolicy};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -69,6 +70,7 @@ pub struct ServiceReceipt {
     pub timestamp_unix: u64,
     pub host_pubkey_hex: String,
     pub signature_hex: String,
+    pub billing: BillingSplit,
 }
 
 impl ServiceReceipt {
@@ -78,6 +80,7 @@ impl ServiceReceipt {
         operation: &str,
         bytes_processed: usize,
     ) -> Self {
+        let billing = EconomicPolicy::default().calculate_split(operation, bytes_processed, 256);
         let timestamp_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -102,6 +105,7 @@ impl ServiceReceipt {
             timestamp_unix,
             host_pubkey_hex,
             signature_hex: hex::encode(signature.to_bytes()),
+            billing,
         }
     }
 

@@ -1,3 +1,4 @@
+mod economy;
 mod identity;
 mod p2p;
 mod peers;
