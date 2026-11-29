@@ -8,16 +8,27 @@ use std::fs;
 use std::path::Path;
 
 /// Зашифрованный пакет приложения, который получает узел-арендодатель.
-/// Хост видит только слепой ID слота, лимиты ресурсов и непрозрачный шифротекст.
+/// Хост видит только слепой ID слота, слепой ключ DHT и непрозрачный шифротекст.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealedWorkload {
-    pub blind_slot_id: String, // BLAKE3-хеш без привязки к имени сайта или владельцу
-    pub memory_limit_mb: u32,  // Запрашиваемая RAM
-    pub nonce: [u8; 12],       // Одноразовый вектор инициализации
-    pub ciphertext: Vec<u8>,   // Зашифрованный бандл приложения (Wasm / конфиг / статика)
+    pub blind_slot_id: String,    // Локальный слепой ID слота
+    pub rendezvous_key: Vec<u8>,  // 32-байтный слепой ключ для публикации в Kademlia DHT
+    pub memory_limit_mb: u32,     // Запрашиваемая RAM
+    pub nonce: [u8; 12],          // Одноразовый вектор инициализации
+    pub ciphertext: Vec<u8>,      // Зашифрованный бандл приложения
 }
 
 impl SealedWorkload {
+    /// Вычисляет слепой ключ для поиска реплик в Kademlia DHT.
+    /// По этому ключу невозможно восстановить ни имя сайта, ни ключ арендатора.
+    pub fn derive_rendezvous_key(tenant_secret_key: &[u8; 32], app_salt: &[u8]) -> Vec<u8> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"decentral-host:rendezvous:v1:");
+        hasher.update(tenant_secret_key);
+        hasher.update(app_salt);
+        hasher.finalize().as_bytes().to_vec()
+    }
+
     /// Выполняется на стороне АРЕНДАТОРА: шифрует код приложения перед отправкой в сеть
     pub fn seal_for_tenant(
         tenant_secret_key: &[u8; 32],
@@ -35,15 +46,16 @@ impl SealedWorkload {
             .encrypt(nonce, plaintext_bundle)
             .map_err(|e| format!("Ошибка шифрования бандла: {:?}", e))?;
 
-        // Вычисляем слепой идентификатор слота: зная только blind_slot_id,
-        // невозможно вычислить ни ключ арендатора, ни имя приложения
         let mut hasher = blake3::Hasher::new();
         hasher.update(tenant_secret_key);
         hasher.update(app_salt);
         let blind_slot_id = hasher.finalize().to_hex().to_string();
 
+        let rendezvous_key = Self::derive_rendezvous_key(tenant_secret_key, app_salt);
+
         Ok(Self {
             blind_slot_id,
+            rendezvous_key,
             memory_limit_mb,
             nonce: nonce_bytes,
             ciphertext,
@@ -51,6 +63,7 @@ impl SealedWorkload {
     }
 
     /// Выполняется только внутри доверенной среды АРЕНДАТОРА (или аппаратного анклава)
+    #[allow(dead_code)]
     pub fn unseal_with_key(
         &self,
         tenant_secret_key: &[u8; 32],

@@ -23,12 +23,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .and_then(|p| p.parse().ok())
             .unwrap_or(9001);
         let bootstrap = args.get(3).cloned();
-        let test_deploy = args.get(4).map(|s| s.as_str()) == Some("deploy");
+        let action = match args.get(4).map(|s| s.as_str()) {
+            Some("deploy") => p2p::NodeAction::DeployTestApp,
+            Some("find") => p2p::NodeAction::FindTestApp,
+            _ => p2p::NodeAction::ListenOnly,
+        };
         let key_file = format!("node_{}.key", port);
 
         let identity = NodeIdentity::load_or_generate(&key_file)?;
         let keypair = identity.to_libp2p_keypair()?;
-        return p2p::run_p2p_node(keypair, port, bootstrap, test_deploy).await;
+        return p2p::run_p2p_node(keypair, port, bootstrap, action).await;
     }
 
     let peer_table = PeerTable::new();

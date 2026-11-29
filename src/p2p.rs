@@ -3,7 +3,7 @@ use futures::StreamExt;
 use libp2p::{
     identify,
     identity::Keypair,
-    kad::{self, store::MemoryStore},
+    kad::{self, store::MemoryStore, QueryResult, RecordKey},
     noise, ping,
     request_response::{self, ProtocolSupport},
     swarm::{NetworkBehaviour, SwarmEvent},
@@ -34,16 +34,21 @@ pub struct HostingBehaviour {
     pub rpc: request_response::cbor::Behaviour<HostRpcRequest, HostRpcResponse>,
 }
 
-/// Запускает P2P-узел. Если передан `test_deploy == true` вместе с адресом пира,
-/// узел зашифрует тестовый контейнер ключом арендатора и отправит его хосту вслепую.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodeAction {
+    ListenOnly,
+    DeployTestApp,
+    FindTestApp,
+}
+
 pub async fn run_p2p_node(
     keypair: Keypair,
     listen_port: u16,
     bootstrap_addr: Option<String>,
-    test_deploy: bool,
+    action: NodeAction,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local_peer_id = PeerId::from(keypair.public());
-    println!("Запуск шифрованного P2P-роя (Noise + Yamux + Kademlia + Blind RPC)...");
+    println!("Запуск шифрованного P2P-роя (Noise + Yamux + Kademlia DHT + Blind RPC)...");
     println!("libp2p PeerId: {}", local_peer_id);
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
@@ -90,7 +95,7 @@ pub async fn run_p2p_node(
         swarm.dial(remote_addr)?;
     }
 
-    let mut deployed_sent = false;
+    let mut action_triggered = false;
 
     loop {
         match swarm.select_next_some().await {
@@ -104,10 +109,8 @@ pub async fn run_p2p_node(
                     endpoint.get_remote_address()
                 );
 
-                // Если запущен тест деплоя от имени арендатора — шифруем и отправляем контейнер
-                if test_deploy && !deployed_sent {
-                    deployed_sent = true;
-                    // Ключ есть ТОЛЬКО у арендатора, хост его никогда не получит
+                if !action_triggered && action == NodeAction::DeployTestApp {
+                    action_triggered = true;
                     let tenant_key = [42u8; 32];
                     let secret_app_code = b"<html><body><h1>Secret Tenant App v1</h1></body></html>";
 
@@ -119,7 +122,7 @@ pub async fn run_p2p_node(
                     )?;
 
                     println!(
-                        "[TENANT] Зашифрован контейнер ({} байт). Слепой ID слота: {}...",
+                        "[TENANT] Зашифрован контейнер ({} байт). Слепой ID: {}...",
                         sealed.ciphertext.len(),
                         &sealed.blind_slot_id[..16]
                     );
@@ -132,22 +135,26 @@ pub async fn run_p2p_node(
             SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
                 request_response::Event::Message { peer, message },
             )) => match message {
-                // Сторона АРЕНДОДАТЕЛЯ: получает зашифрованный блоб и сохраняет вслепую
                 request_response::Message::Request {
                     request: HostRpcRequest::DeploySealed(workload),
                     channel,
                     ..
                 } => {
                     println!(
-                        "[HOST] Получен зашифрованный слот {}... ({} байт, лимит RAM: {} MB). Расшифровка невозможна.",
+                        "[HOST] Получен зашифрованный слот {}... ({} байт). Расшифровка невозможна.",
                         &workload.blind_slot_id[..16],
                         workload.ciphertext.len(),
-                        workload.memory_limit_mb
                     );
 
                     let response = match workload.store_blindly_on_host() {
                         Ok(path) => {
-                            println!("[HOST] Зашифрованный блоб сохранён вслепую: {}", path);
+                            // Анонсируем себя в Kademlia DHT по слепому rendezvous-ключу
+                            let dht_key = RecordKey::new(&workload.rendezvous_key);
+                            let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
+                            println!(
+                                "[HOST] Блоб сохранён ({}), анонсирован слепой тег в Kademlia DHT",
+                                path
+                            );
                             HostRpcResponse::Deployed {
                                 blind_slot_id: workload.blind_slot_id,
                                 stored_bytes: workload.ciphertext.len(),
@@ -158,7 +165,6 @@ pub async fn run_p2p_node(
 
                     let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                 }
-                // Сторона АРЕНДАТОРА: получает подтверждение от хоста
                 request_response::Message::Response { response, .. } => {
                     println!("[TENANT] Ответ от хоста {}: {:?}", peer, response);
                 }
@@ -171,14 +177,44 @@ pub async fn run_p2p_node(
                 for addr in info.listen_addrs {
                     swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                 }
+
+                // Как только таблица Kademlia узнала адреса соседа, можно искать приложение в DHT
+                if !action_triggered && action == NodeAction::FindTestApp {
+                    action_triggered = true;
+                    let tenant_key = [42u8; 32];
+                    let rendezvous_key = SealedWorkload::derive_rendezvous_key(&tenant_key, b"epoch-1");
+                    println!(
+                        "[GATEWAY] Ищем в Kademlia DHT живые реплики по слепому тегу {}...",
+                        hex::encode(&rendezvous_key[..8])
+                    );
+                    swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .get_providers(RecordKey::new(&rendezvous_key));
+                }
             }
-            SwarmEvent::Behaviour(HostingBehaviourEvent::Ping(ping::Event {
-                peer,
-                result: Ok(rtt),
-                ..
-            })) => {
-                println!("[PING] Задержка до {}: {:?}", peer, rtt);
-            }
+            SwarmEvent::Behaviour(HostingBehaviourEvent::Kademlia(
+                kad::Event::OutboundQueryProgressed { result, .. },
+            )) => match result {
+                QueryResult::StartProviding(Ok(ok)) => {
+                    println!(
+                        "[DHT] Успешная публикация слепого тега: {}",
+                        hex::encode(&ok.key.as_ref()[..8])
+                    );
+                }
+                QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders {
+                    providers,
+                    ..
+                })) => {
+                    if !providers.is_empty() {
+                        println!(
+                            "[GATEWAY -> DHT] НАЙДЕНЫ ЖИВЫЕ ХОСТЫ С РЕПЛИКОЙ ПРИЛОЖЕНИЯ: {:?}",
+                            providers
+                        );
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
