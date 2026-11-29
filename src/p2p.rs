@@ -12,10 +12,12 @@ use libp2p::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
     DeploySealed(SealedWorkload),
+    FetchSealed { blind_slot_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +26,7 @@ pub enum HostRpcResponse {
         blind_slot_id: String,
         stored_bytes: usize,
     },
+    WorkloadData(SealedWorkload),
     Rejected(String),
 }
 
@@ -44,9 +47,9 @@ pub enum NodeAction {
     ListenOnly,
     DeployTestApp,
     FindTestApp,
+    GatewayProxy,
 }
 
-/// Проверяет, является ли Multiaddr локальным (loopback/Docker), чтобы не засорять DHT
 fn is_local_only_addr(addr: &Multiaddr) -> bool {
     for proto in addr.iter() {
         if let Protocol::Ip4(ip) = proto {
@@ -65,7 +68,7 @@ pub async fn run_p2p_node(
     action: NodeAction,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local_peer_id = PeerId::from(keypair.public());
-    let ws_port = listen_port + 1000; // Например, 9001 для TCP и 10001 для WebSocket
+    let ws_port = listen_port + 1000;
 
     println!("Запуск цензуроустойчивого P2P-роя (TCP + WebSocket + Noise + Relay + DCUtR + Kademlia)...");
     println!("libp2p PeerId: {}", local_peer_id);
@@ -116,11 +119,9 @@ pub async fn run_p2p_node(
         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
         .build();
 
-    // 1. Слушаем стандартный TCP
     let tcp_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port).parse()?;
     swarm.listen_on(tcp_addr)?;
 
-    // 2. Слушаем WebSocket-транспорт поверх TCP (для обхода DPI)
     let ws_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}/ws", ws_port).parse()?;
     swarm.listen_on(ws_addr)?;
 
@@ -199,9 +200,62 @@ pub async fn run_p2p_node(
 
                     let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                 }
-                request_response::Message::Response { response, .. } => {
-                    println!("[TENANT] Ответ от хоста {}: {:?}", peer, response);
+                request_response::Message::Request {
+                    request: HostRpcRequest::FetchSealed { blind_slot_id },
+                    channel,
+                    ..
+                } => {
+                    let file_path = format!("vault_slots/{}.sealed", &blind_slot_id[..16]);
+                    let response = match std::fs::read(&file_path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
+                    {
+                        Some(workload) => {
+                            println!(
+                                "[HOST] Отдан зашифрованный слот {}... по запросу из P2P",
+                                &blind_slot_id[..16]
+                            );
+                            HostRpcResponse::WorkloadData(workload)
+                        }
+                        None => HostRpcResponse::Rejected("Слот не найден на этом узле".to_string()),
+                    };
+
+                    let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                 }
+                request_response::Message::Response { response, .. } => match response {
+                    HostRpcResponse::WorkloadData(sealed) => {
+                        let tenant_key = [42u8; 32];
+                        match sealed.unseal_with_key(&tenant_key) {
+                            Ok(html_bytes) => {
+                                println!(
+                                    "[GATEWAY] Контейнер расшифрован в RAM ({} байт)! Открываю HTTP-шлюз на http://127.0.0.1:8080",
+                                    html_bytes.len()
+                                );
+                                tokio::spawn(async move {
+                                    if let Ok(listener) =
+    tokio::net::TcpListener::bind("0.0.0.0:8080").await
+                                    {
+                                        loop {
+                                            if let Ok((mut stream, _)) = listener.accept().await {
+                                                let body = html_bytes.clone();
+                                                tokio::spawn(async move {
+                                                    let header = format!(
+                                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                                        body.len()
+                                                    );
+                                                    let _ = stream.write_all(header.as_bytes()).await;
+                                                    let _ = stream.write_all(&body).await;
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            Err(e) => eprintln!("[GATEWAY] Ошибка расшифровки: {}", e),
+                        }
+                    }
+                    other => println!("[TENANT] Ответ от хоста {}: {:?}", peer, other),
+                },
             },
             SwarmEvent::Behaviour(HostingBehaviourEvent::Identify(identify::Event::Received {
                 peer_id,
@@ -209,16 +263,18 @@ pub async fn run_p2p_node(
                 ..
             })) => {
                 for addr in info.listen_addrs {
-                    // В локальных тестах разрешаем все адреса; в проде отсекаем loopback
                     if !is_local_only_addr(&addr) || cfg!(debug_assertions) {
                         swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                     }
                 }
 
-                if !action_triggered && action == NodeAction::FindTestApp {
+                if !action_triggered
+                    && (action == NodeAction::FindTestApp || action == NodeAction::GatewayProxy)
+                {
                     action_triggered = true;
                     let tenant_key = [42u8; 32];
-                    let rendezvous_key = SealedWorkload::derive_rendezvous_key(&tenant_key, b"epoch-1");
+                    let rendezvous_key =
+                        SealedWorkload::derive_rendezvous_key(&tenant_key, b"epoch-1");
                     println!(
                         "[GATEWAY] Ищем в Kademlia DHT живые реплики по слепому тегу {}...",
                         hex::encode(&rendezvous_key[..8])
@@ -247,6 +303,19 @@ pub async fn run_p2p_node(
                             "[GATEWAY -> DHT] НАЙДЕНЫ ЖИВЫЕ ХОСТЫ С РЕПЛИКОЙ ПРИЛОЖЕНИЯ: {:?}",
                             providers
                         );
+                        if action == NodeAction::GatewayProxy {
+                            let tenant_key = [42u8; 32];
+                            let dummy =
+                                SealedWorkload::seal_for_tenant(&tenant_key, b"epoch-1", b"", 0)?;
+                            for provider_peer in providers {
+                                swarm.behaviour_mut().rpc.send_request(
+                                    &provider_peer,
+                                    HostRpcRequest::FetchSealed {
+                                        blind_slot_id: dummy.blind_slot_id.clone(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -254,7 +323,10 @@ pub async fn run_p2p_node(
             SwarmEvent::Behaviour(HostingBehaviourEvent::Autonat(
                 autonat::Event::StatusChanged { old, new },
             )) => {
-                println!("[NAT] Статус доступности узла изменился: {:?} -> {:?}", old, new);
+                println!(
+                    "[NAT] Статус доступности узла изменился: {:?} -> {:?}",
+                    old, new
+                );
             }
             SwarmEvent::Behaviour(HostingBehaviourEvent::Dcutr(event)) => {
                 println!("[DCUtR] Событие пробития NAT (Hole Punching): {:?}", event);

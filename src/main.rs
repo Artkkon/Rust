@@ -26,6 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let action = match args.get(4).map(|s| s.as_str()) {
             Some("deploy") => p2p::NodeAction::DeployTestApp,
             Some("find") => p2p::NodeAction::FindTestApp,
+            Some("gateway") => p2p::NodeAction::GatewayProxy,
             _ => p2p::NodeAction::ListenOnly,
         };
         let key_file = format!("node_{}.key", port);
