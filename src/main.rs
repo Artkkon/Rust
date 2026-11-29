@@ -2,6 +2,7 @@ mod identity;
 mod p2p;
 mod peers;
 mod protocol;
+mod runtime;
 mod workload;
 
 use identity::NodeIdentity;
