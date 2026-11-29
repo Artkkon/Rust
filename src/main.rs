@@ -1,4 +1,5 @@
 mod identity;
+mod p2p;
 mod peers;
 mod protocol;
 
@@ -12,9 +13,24 @@ use tokio::net::{TcpListener, TcpStream};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
+
+    // Новый режим: шифрованный P2P-узел на libp2p (Noise + Kademlia DHT)
+    // Запуск: cargo run -- p2p <порт> [multiaddr_соседа]
+    if args.get(1).map(|s| s.as_str()) == Some("p2p") {
+        let port: u16 = args
+            .get(2)
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(9001);
+        let bootstrap = args.get(3).cloned();
+        let key_file = format!("node_{}.key", port);
+
+        let identity = NodeIdentity::load_or_generate(&key_file)?;
+        let keypair = identity.to_libp2p_keypair()?;
+        return p2p::run_p2p_node(keypair, port, bootstrap).await;
+    }
+
     let peer_table = PeerTable::new();
 
-    // Клиентский режим: подключение, рукопожатие, Ping и запрос списка известных пиров
     if args.get(1).map(|s| s.as_str()) == Some("connect") {
         let target_addr = args
             .get(2)
@@ -31,13 +47,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     peer.node_id, peer.role, peer.listen_port
                 );
 
-                // Проверяем Ping -> Pong
                 send_json(&mut writer, &NetMessage::Ping).await?;
                 if let Ok(Some(reply)) = read_message(&mut reader).await {
                     println!("Ответ на Ping: {:?}", reply);
                 }
 
-                // Запрашиваем список других известных узлов в сети
                 send_json(&mut writer, &NetMessage::GetPeers).await?;
                 if let Ok(Some(NetMessage::PeersList(peers))) = read_message(&mut reader).await {
                     println!("Получено пиров от узла: {} шт. -> {:?}", peers.len(), peers);
@@ -48,7 +62,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    // Основной режим: узел-арендодатель (Host)
     let listen_port: u16 = 9000;
     let identity = Arc::new(NodeIdentity::load_or_generate("node.key")?);
     println!("Инициализация P2P-узла...");
@@ -78,7 +91,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         table_clone.count().await
                     );
 
-                    // Основной цикл обработки сообщений от подключённого пира
                     while let Ok(Some(msg)) = read_message(&mut reader).await {
                         match msg {
                             NetMessage::Ping => {

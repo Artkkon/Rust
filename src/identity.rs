@@ -1,17 +1,19 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use libp2p::identity::{ed25519 as libp2p_ed25519, Keypair};
 use rand::rngs::OsRng;
 use std::fs;
 use std::path::Path;
 
 pub struct NodeIdentity {
     pub signing_key: SigningKey,
-    pub verifying_key: VerifyingKey,
     pub node_id: String,
 }
 
 impl NodeIdentity {
     /// Загружает ключ из файла или генерирует новый при первом запуске
-    pub fn load_or_generate<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn load_or_generate<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let signing_key = if path.as_ref().exists() {
             let bytes = fs::read(&path)?;
             let key_bytes: [u8; 32] = bytes
@@ -32,18 +34,25 @@ impl NodeIdentity {
 
         Ok(Self {
             signing_key,
-            verifying_key,
             node_id,
         })
     }
 
-    /// Подписывает произвольные байты приватным ключом узла и возвращает hex-строку
+    /// Преобразует наш ключ Ed25519 в формат libp2p::identity::Keypair
+    pub fn to_libp2p_keypair(
+        &self,
+    ) -> Result<Keypair, Box<dyn std::error::Error + Send + Sync>> {
+        let mut secret_bytes = self.signing_key.to_bytes();
+        let secret = libp2p_ed25519::SecretKey::try_from_bytes(&mut secret_bytes)?;
+        let ed_keypair = libp2p_ed25519::Keypair::from(secret);
+        Ok(Keypair::from(ed_keypair))
+    }
+
     pub fn sign(&self, message: &[u8]) -> String {
         let signature: Signature = self.signing_key.sign(message);
         hex::encode(signature.to_bytes())
     }
 
-    /// Проверяет подпись удалённого пира по его публичному node_id
     pub fn verify_peer(peer_node_id: &str, message: &[u8], signature_hex: &str) -> bool {
         let Ok(pub_bytes) = hex::decode(peer_node_id) else {
             return false;
