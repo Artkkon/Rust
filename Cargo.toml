@@ -16,6 +16,8 @@ blake3 = "1.5"
 libp2p = { version = "0.54", features = [
     "tokio",
     "tcp",
+    "dns",
+    "websocket",
     "noise",
     "yamux",
     "kad",
@@ -23,6 +25,9 @@ libp2p = { version = "0.54", features = [
     "ping",
     "request-response",
     "cbor",
+    "autonat",
+    "relay",
+    "dcutr",
     "macros",
     "ed25519"
 ] }

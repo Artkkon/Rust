@@ -1,10 +1,11 @@
 use crate::workload::SealedWorkload;
 use futures::StreamExt;
 use libp2p::{
-    identify,
+    autonat, dcutr, identify,
     identity::Keypair,
     kad::{self, store::MemoryStore, QueryResult, RecordKey},
-    noise, ping,
+    multiaddr::Protocol,
+    noise, ping, relay,
     request_response::{self, ProtocolSupport},
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
@@ -32,6 +33,10 @@ pub struct HostingBehaviour {
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
     pub rpc: request_response::cbor::Behaviour<HostRpcRequest, HostRpcResponse>,
+    pub relay_server: relay::Behaviour,
+    pub relay_client: relay::client::Behaviour,
+    pub dcutr: dcutr::Behaviour,
+    pub autonat: autonat::Behaviour,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +46,18 @@ pub enum NodeAction {
     FindTestApp,
 }
 
+/// Проверяет, является ли Multiaddr локальным (loopback/Docker), чтобы не засорять DHT
+fn is_local_only_addr(addr: &Multiaddr) -> bool {
+    for proto in addr.iter() {
+        if let Protocol::Ip4(ip) = proto {
+            if ip.is_loopback() || ip.is_link_local() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub async fn run_p2p_node(
     keypair: Keypair,
     listen_port: u16,
@@ -48,7 +65,9 @@ pub async fn run_p2p_node(
     action: NodeAction,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local_peer_id = PeerId::from(keypair.public());
-    println!("Запуск шифрованного P2P-роя (Noise + Yamux + Kademlia DHT + Blind RPC)...");
+    let ws_port = listen_port + 1000; // Например, 9001 для TCP и 10001 для WebSocket
+
+    println!("Запуск цензуроустойчивого P2P-роя (TCP + WebSocket + Noise + Relay + DCUtR + Kademlia)...");
     println!("libp2p PeerId: {}", local_peer_id);
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
@@ -58,7 +77,10 @@ pub async fn run_p2p_node(
             noise::Config::new,
             yamux::Config::default,
         )?
-        .with_behaviour(|key| {
+        .with_websocket(noise::Config::new, yamux::Config::default)
+        .await?
+        .with_relay_client(noise::Config::new, yamux::Config::default)?
+        .with_behaviour(|key, relay_client| {
             let peer_id = PeerId::from(key.public());
             let store = MemoryStore::new(peer_id);
             let mut kademlia = kad::Behaviour::new(peer_id, store);
@@ -76,18 +98,31 @@ pub async fn run_p2p_node(
                 request_response::Config::default(),
             );
 
+            let relay_server = relay::Behaviour::new(peer_id, relay::Config::default());
+            let dcutr = dcutr::Behaviour::new(peer_id);
+            let autonat = autonat::Behaviour::new(peer_id, autonat::Config::default());
+
             Ok(HostingBehaviour {
                 kademlia,
                 identify,
                 ping,
                 rpc,
+                relay_server,
+                relay_client,
+                dcutr,
+                autonat,
             })
         })?
         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
         .build();
 
-    let listen_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port).parse()?;
-    swarm.listen_on(listen_addr)?;
+    // 1. Слушаем стандартный TCP
+    let tcp_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port).parse()?;
+    swarm.listen_on(tcp_addr)?;
+
+    // 2. Слушаем WebSocket-транспорт поверх TCP (для обхода DPI)
+    let ws_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}/ws", ws_port).parse()?;
+    swarm.listen_on(ws_addr)?;
 
     if let Some(addr_str) = bootstrap_addr {
         let remote_addr: Multiaddr = addr_str.parse()?;
@@ -100,7 +135,7 @@ pub async fn run_p2p_node(
     loop {
         match swarm.select_next_some().await {
             SwarmEvent::NewListenAddr { address, .. } => {
-                println!("Узел слушает P2P-адрес: {}/p2p/{}", address, local_peer_id);
+                println!("Узел слушает адрес: {}/p2p/{}", address, local_peer_id);
             }
             SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                 println!(
@@ -148,7 +183,6 @@ pub async fn run_p2p_node(
 
                     let response = match workload.store_blindly_on_host() {
                         Ok(path) => {
-                            // Анонсируем себя в Kademlia DHT по слепому rendezvous-ключу
                             let dht_key = RecordKey::new(&workload.rendezvous_key);
                             let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
                             println!(
@@ -175,10 +209,12 @@ pub async fn run_p2p_node(
                 ..
             })) => {
                 for addr in info.listen_addrs {
-                    swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
+                    // В локальных тестах разрешаем все адреса; в проде отсекаем loopback
+                    if !is_local_only_addr(&addr) || cfg!(debug_assertions) {
+                        swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
+                    }
                 }
 
-                // Как только таблица Kademlia узнала адреса соседа, можно искать приложение в DHT
                 if !action_triggered && action == NodeAction::FindTestApp {
                     action_triggered = true;
                     let tenant_key = [42u8; 32];
@@ -215,6 +251,14 @@ pub async fn run_p2p_node(
                 }
                 _ => {}
             },
+            SwarmEvent::Behaviour(HostingBehaviourEvent::Autonat(
+                autonat::Event::StatusChanged { old, new },
+            )) => {
+                println!("[NAT] Статус доступности узла изменился: {:?} -> {:?}", old, new);
+            }
+            SwarmEvent::Behaviour(HostingBehaviourEvent::Dcutr(event)) => {
+                println!("[DCUtR] Событие пробития NAT (Hole Punching): {:?}", event);
+            }
             _ => {}
         }
     }
