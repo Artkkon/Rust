@@ -1,6 +1,7 @@
-use crate::telemetry::NodeResources;
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
+use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::workload::SealedWorkload;
+use ed25519_dalek::SigningKey;
 use futures::StreamExt;
 use libp2p::{
     autonat, dcutr, identify,
@@ -28,8 +29,12 @@ pub enum HostRpcResponse {
     Deployed {
         blind_slot_id: String,
         stored_bytes: usize,
+        receipt: ServiceReceipt,
     },
-    WorkloadData(SealedWorkload),
+    WorkloadData {
+        workload: SealedWorkload,
+        receipt: ServiceReceipt,
+    },
     Rejected(String),
 }
 
@@ -66,6 +71,7 @@ fn is_local_only_addr(addr: &Multiaddr) -> bool {
 }
 
 pub async fn run_p2p_node(
+    signing_key: SigningKey,
     keypair: Keypair,
     listen_port: u16,
     bootstrap_addr: Option<String>,
@@ -219,42 +225,52 @@ pub async fn run_p2p_node(
                 request_response::Event::Message { peer, message },
             )) => match message {
                 request_response::Message::Request {
-    request: HostRpcRequest::DeploySealed(workload),
-    channel,
-    ..
-} => {
-    println!(
-        "[HOST] Получен зашифрованный слот {}... ({} байт, запрос RAM: {} МБ). Расшифровка невозможна.",
-        &workload.blind_slot_id[..16],
-        workload.ciphertext.len(),
-        workload.memory_limit_mb,
-    );
+                    request: HostRpcRequest::DeploySealed(workload),
+                    channel,
+                    ..
+                } => {
+                    println!(
+                        "[HOST] Получен зашифрованный слот {}... ({} байт, запрос RAM: {} МБ). Расшифровка невозможна.",
+                        &workload.blind_slot_id[..16],
+                        workload.ciphertext.len(),
+                        workload.memory_limit_mb,
+                    );
 
-    let hw = NodeResources::collect();
-    let response = match hw.can_host_workload(workload.memory_limit_mb, workload.ciphertext.len()) {
-        Err(reason) => {
-            println!("[HOST -> TELEMETRY] Слот отклонён: {}", reason);
-            HostRpcResponse::Rejected(reason)
-        }
-        Ok(()) => match workload.store_blindly_on_host() {
-            Ok(path) => {
-                let dht_key = RecordKey::new(&workload.rendezvous_key);
-                let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
-                println!(
-                    "[HOST] Ресурсы подтверждены (свободно {} МБ RAM). Блоб сохранён ({}), анонсирован слепой тег в DHT",
-                    hw.available_ram_mb, path
-                );
-                HostRpcResponse::Deployed {
-                    blind_slot_id: workload.blind_slot_id,
-                    stored_bytes: workload.ciphertext.len(),
+                    let hw = NodeResources::collect();
+                    let response = match hw
+                        .can_host_workload(workload.memory_limit_mb, workload.ciphertext.len())
+                    {
+                        Err(reason) => {
+                            println!("[HOST -> TELEMETRY] Слот отклонён: {}", reason);
+                            HostRpcResponse::Rejected(reason)
+                        }
+                        Ok(()) => match workload.store_blindly_on_host() {
+                            Ok(path) => {
+                                let dht_key = RecordKey::new(&workload.rendezvous_key);
+                                let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
+                                let receipt = ServiceReceipt::issue(
+                                    &signing_key,
+                                    &workload.blind_slot_id,
+                                    "STORE",
+                                    workload.ciphertext.len(),
+                                );
+                                let _ = receipt.append_to_ledger();
+                                println!(
+                                    "[HOST] Ресурсы подтверждены (свободно {} МБ RAM). Блоб сохранён ({}), квитанция: {}...",
+                                    hw.available_ram_mb, path, &receipt.signature_hex[..16]
+                                );
+                                HostRpcResponse::Deployed {
+                                    blind_slot_id: workload.blind_slot_id,
+                                    stored_bytes: workload.ciphertext.len(),
+                                    receipt,
+                                }
+                            }
+                            Err(e) => HostRpcResponse::Rejected(e.to_string()),
+                        },
+                    };
+
+                    let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                 }
-            }
-            Err(e) => HostRpcResponse::Rejected(e.to_string()),
-        },
-    };
-
-    let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
-}
                 request_response::Message::Request {
                     request: HostRpcRequest::FetchSealed { blind_slot_id },
                     channel,
@@ -266,11 +282,18 @@ pub async fn run_p2p_node(
                         .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
                     {
                         Some(workload) => {
-                            println!(
-                                "[HOST] Отдан зашифрованный слот {}... по запросу из P2P",
-                                &blind_slot_id[..16]
+                            let receipt = ServiceReceipt::issue(
+                                &signing_key,
+                                &blind_slot_id,
+                                "SERVE",
+                                workload.ciphertext.len(),
                             );
-                            HostRpcResponse::WorkloadData(workload)
+                            let _ = receipt.append_to_ledger();
+                            println!(
+                                "[HOST] Отдан зашифрованный слот {}..., квитанция: {}...",
+                                &blind_slot_id[..16], &receipt.signature_hex[..16]
+                            );
+                            HostRpcResponse::WorkloadData { workload, receipt }
                         }
                         None => HostRpcResponse::Rejected("Слот не найден на этом узле".to_string()),
                     };
@@ -278,7 +301,14 @@ pub async fn run_p2p_node(
                     let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                 }
                 request_response::Message::Response { response, .. } => match response {
-                    HostRpcResponse::WorkloadData(sealed) => {
+                    HostRpcResponse::WorkloadData {
+                        workload: sealed,
+                        receipt,
+                    } => {
+                        println!(
+                            "[GATEWAY -> BILLING] Получена подписанная квитанция хоста ({} байт, sig: {}...)",
+                            receipt.bytes_processed, &receipt.signature_hex[..16]
+                        );
                         let tenant_key = [42u8; 32];
                         let mem_limit = sealed.memory_limit_mb;
                         match sealed.unseal_with_key(&tenant_key) {

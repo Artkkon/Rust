@@ -104,4 +104,15 @@ impl ServiceReceipt {
             signature_hex: hex::encode(signature.to_bytes()),
         }
     }
+
+    pub fn append_to_ledger(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("receipts.jsonl")?;
+        file.write_all(line.as_bytes())
+    }
 }

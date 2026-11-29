@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let keypair = identity.to_libp2p_keypair()?;
         let hw = telemetry::NodeResources::collect();
         println!("[TELEMETRY] Ресурсы узла: CPU {} ядер | RAM свободно {}/{} МБ | Диск свободно {} МБ", hw.cpu_cores, hw.available_ram_mb, hw.total_ram_mb, hw.available_disk_mb);
-        return p2p::run_p2p_node(keypair, port, bootstrap, action).await;
+        return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action).await;
     }
 
     let peer_table = PeerTable::new();
