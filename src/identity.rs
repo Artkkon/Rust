@@ -11,7 +11,7 @@ pub struct NodeIdentity {
 
 impl NodeIdentity {
     /// Загружает ключ из файла или генерирует новый при первом запуске
-    pub fn load_or_generate<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn load_or_generate<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let signing_key = if path.as_ref().exists() {
             let bytes = fs::read(&path)?;
             let key_bytes: [u8; 32] = bytes
