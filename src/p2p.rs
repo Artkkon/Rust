@@ -1,3 +1,4 @@
+use crate::telemetry::NodeResources;
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::workload::SealedWorkload;
 use futures::StreamExt;
@@ -218,34 +219,42 @@ pub async fn run_p2p_node(
                 request_response::Event::Message { peer, message },
             )) => match message {
                 request_response::Message::Request {
-                    request: HostRpcRequest::DeploySealed(workload),
-                    channel,
-                    ..
-                } => {
-                    println!(
-                        "[HOST] Получен зашифрованный слот {}... ({} байт). Расшифровка невозможна.",
-                        &workload.blind_slot_id[..16],
-                        workload.ciphertext.len(),
-                    );
+    request: HostRpcRequest::DeploySealed(workload),
+    channel,
+    ..
+} => {
+    println!(
+        "[HOST] Получен зашифрованный слот {}... ({} байт, запрос RAM: {} МБ). Расшифровка невозможна.",
+        &workload.blind_slot_id[..16],
+        workload.ciphertext.len(),
+        workload.memory_limit_mb,
+    );
 
-                    let response = match workload.store_blindly_on_host() {
-                        Ok(path) => {
-                            let dht_key = RecordKey::new(&workload.rendezvous_key);
-                            let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
-                            println!(
-                                "[HOST] Блоб сохранён ({}), анонсирован слепой тег в Kademlia DHT",
-                                path
-                            );
-                            HostRpcResponse::Deployed {
-                                blind_slot_id: workload.blind_slot_id,
-                                stored_bytes: workload.ciphertext.len(),
-                            }
-                        }
-                        Err(e) => HostRpcResponse::Rejected(e.to_string()),
-                    };
-
-                    let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
+    let hw = NodeResources::collect();
+    let response = match hw.can_host_workload(workload.memory_limit_mb, workload.ciphertext.len()) {
+        Err(reason) => {
+            println!("[HOST -> TELEMETRY] Слот отклонён: {}", reason);
+            HostRpcResponse::Rejected(reason)
+        }
+        Ok(()) => match workload.store_blindly_on_host() {
+            Ok(path) => {
+                let dht_key = RecordKey::new(&workload.rendezvous_key);
+                let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
+                println!(
+                    "[HOST] Ресурсы подтверждены (свободно {} МБ RAM). Блоб сохранён ({}), анонсирован слепой тег в DHT",
+                    hw.available_ram_mb, path
+                );
+                HostRpcResponse::Deployed {
+                    blind_slot_id: workload.blind_slot_id,
+                    stored_bytes: workload.ciphertext.len(),
                 }
+            }
+            Err(e) => HostRpcResponse::Rejected(e.to_string()),
+        },
+    };
+
+    let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
+}
                 request_response::Message::Request {
                     request: HostRpcRequest::FetchSealed { blind_slot_id },
                     channel,

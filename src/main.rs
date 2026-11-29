@@ -3,6 +3,7 @@ mod p2p;
 mod peers;
 mod protocol;
 mod runtime;
+mod telemetry;
 mod workload;
 
 use identity::NodeIdentity;
@@ -35,6 +36,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let identity = NodeIdentity::load_or_generate(&key_file)?;
         let keypair = identity.to_libp2p_keypair()?;
+        let hw = telemetry::NodeResources::collect();
+        println!("[TELEMETRY] Ресурсы узла: CPU {} ядер | RAM свободно {}/{} МБ | Диск свободно {} МБ", hw.cpu_cores, hw.available_ram_mb, hw.total_ram_mb, hw.available_disk_mb);
         return p2p::run_p2p_node(keypair, port, bootstrap, action).await;
     }
 
