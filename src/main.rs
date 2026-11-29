@@ -24,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .unwrap_or(9001);
         let bootstrap = args.get(3).cloned();
         let action = match args.get(4).map(|s| s.as_str()) {
+            Some("host-relay") => p2p::NodeAction::HostViaRelay,
             Some("deploy") => p2p::NodeAction::DeployTestApp,
             Some("find") => p2p::NodeAction::FindTestApp,
             Some("gateway") => p2p::NodeAction::GatewayProxy,

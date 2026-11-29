@@ -11,6 +11,7 @@ use libp2p::{
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
@@ -45,6 +46,7 @@ pub struct HostingBehaviour {
 #[derive(Debug, Clone, PartialEq)]
 pub enum NodeAction {
     ListenOnly,
+    HostViaRelay,
     DeployTestApp,
     FindTestApp,
     GatewayProxy,
@@ -70,7 +72,7 @@ pub async fn run_p2p_node(
     let local_peer_id = PeerId::from(keypair.public());
     let ws_port = listen_port + 1000;
 
-    println!("Запуск цензуроустойчивого P2P-роя (TCP + WebSocket + Noise + Relay + DCUtR + Kademlia)...");
+    println!("Запуск цензуроустойчивого P2P-роя (TCP + WS + Noise + Circuit Relay + Kademlia)...");
     println!("libp2p PeerId: {}", local_peer_id);
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
@@ -125,13 +127,19 @@ pub async fn run_p2p_node(
     let ws_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}/ws", ws_port).parse()?;
     swarm.listen_on(ws_addr)?;
 
-    if let Some(addr_str) = bootstrap_addr {
-        let remote_addr: Multiaddr = addr_str.parse()?;
-        println!("Подключаемся к пиру: {}", remote_addr);
-        swarm.dial(remote_addr)?;
-    }
+    let parsed_bootstrap: Option<Multiaddr> = match &bootstrap_addr {
+        Some(addr_str) => {
+            let addr: Multiaddr = addr_str.parse()?;
+            println!("Подключаемся к пиру: {}", addr);
+            swarm.dial(addr.clone())?;
+            Some(addr)
+        }
+        None => None,
+    };
 
     let mut action_triggered = false;
+    let mut relay_listening = false;
+    let mut pending_fetch_peers: HashSet<PeerId> = HashSet::new();
 
     loop {
         match swarm.select_next_some().await {
@@ -139,16 +147,50 @@ pub async fn run_p2p_node(
                 println!("Узел слушает адрес: {}/p2p/{}", address, local_peer_id);
             }
             SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                let remote = endpoint.get_remote_address().clone();
                 println!(
-                    "[+] Шифрованный канал Noise установлен с {} ({:?})",
-                    peer_id,
-                    endpoint.get_remote_address()
+                    "[+] Шифрованный канал Noise установлен с {} ({})",
+                    peer_id, remote
                 );
+
+                // Если узел запущен в режиме арендодателя за NAT — бронируем слот на ретрансляторе
+                if action == NodeAction::HostViaRelay && !relay_listening {
+                    if let Some(ref b_addr) = parsed_bootstrap {
+                        relay_listening = true;
+                        let mut circuit_addr = b_addr.clone();
+                        if !circuit_addr.iter().any(|p| matches!(p, Protocol::P2p(_))) {
+                            circuit_addr.push(Protocol::P2p(peer_id));
+                        }
+                        circuit_addr.push(Protocol::P2pCircuit);
+                        println!(
+                            "[HOST-NAT] Запрашиваем скрытый ретранслируемый адрес через Relay: {}",
+                            circuit_addr
+                        );
+                        let _ = swarm.listen_on(circuit_addr);
+                    }
+                }
+
+                // Если шлюз установил соединение с найденным провайдером (в т.ч. через p2p-circuit)
+                if pending_fetch_peers.remove(&peer_id) {
+                    let tenant_key = [42u8; 32];
+                    let dummy = SealedWorkload::seal_for_tenant(&tenant_key, b"epoch-1", b"", 0)?;
+                    println!(
+                        "[GATEWAY] Запрашиваем зашифрованный слот у {} по защищённому маршруту...",
+                        peer_id
+                    );
+                    swarm.behaviour_mut().rpc.send_request(
+                        &peer_id,
+                        HostRpcRequest::FetchSealed {
+                            blind_slot_id: dummy.blind_slot_id,
+                        },
+                    );
+                }
 
                 if !action_triggered && action == NodeAction::DeployTestApp {
                     action_triggered = true;
                     let tenant_key = [42u8; 32];
-                    let secret_app_code = b"<html><body><h1>Secret Tenant App v1</h1></body></html>";
+                    let secret_app_code =
+                        b"<html><body><h1>Secret Tenant App v1 (via Circuit Relay)</h1></body></html>";
 
                     let sealed = SealedWorkload::seal_for_tenant(
                         &tenant_key,
@@ -167,6 +209,12 @@ pub async fn run_p2p_node(
                         .rpc
                         .send_request(&peer_id, HostRpcRequest::DeploySealed(sealed));
                 }
+            }
+            SwarmEvent::Behaviour(HostingBehaviourEvent::RelayClient(event)) => {
+                println!("[RELAY-CLIENT] Событие ретрансляции: {:?}", event);
+            }
+            SwarmEvent::Behaviour(HostingBehaviourEvent::RelayServer(event)) => {
+                println!("[RELAY-SERVER] Ретранслятор обслужил запрос: {:?}", event);
             }
             SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
                 request_response::Event::Message { peer, message },
@@ -228,12 +276,12 @@ pub async fn run_p2p_node(
                         match sealed.unseal_with_key(&tenant_key) {
                             Ok(html_bytes) => {
                                 println!(
-                                    "[GATEWAY] Контейнер расшифрован в RAM ({} байт)! Открываю HTTP-шлюз на http://127.0.0.1:8080",
+                                    "[GATEWAY] Контейнер расшифрован в RAM ({} байт)! HTTP-шлюз слушает 0.0.0.0:8080",
                                     html_bytes.len()
                                 );
                                 tokio::spawn(async move {
                                     if let Ok(listener) =
-    tokio::net::TcpListener::bind("0.0.0.0:8080").await
+                                        tokio::net::TcpListener::bind("0.0.0.0:8080").await
                                     {
                                         loop {
                                             if let Ok((mut stream, _)) = listener.accept().await {
@@ -304,16 +352,37 @@ pub async fn run_p2p_node(
                             providers
                         );
                         if action == NodeAction::GatewayProxy {
-                            let tenant_key = [42u8; 32];
-                            let dummy =
-                                SealedWorkload::seal_for_tenant(&tenant_key, b"epoch-1", b"", 0)?;
                             for provider_peer in providers {
-                                swarm.behaviour_mut().rpc.send_request(
-                                    &provider_peer,
-                                    HostRpcRequest::FetchSealed {
-                                        blind_slot_id: dummy.blind_slot_id.clone(),
-                                    },
-                                );
+                                if swarm.is_connected(&provider_peer) {
+                                    let tenant_key = [42u8; 32];
+                                    let dummy = SealedWorkload::seal_for_tenant(
+                                        &tenant_key,
+                                        b"epoch-1",
+                                        b"",
+                                        0,
+                                    )?;
+                                    swarm.behaviour_mut().rpc.send_request(
+                                        &provider_peer,
+                                        HostRpcRequest::FetchSealed {
+                                            blind_slot_id: dummy.blind_slot_id,
+                                        },
+                                    );
+                                } else {
+                                    // Если прямого соединения с хостом нет (он за NAT), подключаемся через Relay-цепь
+                                    pending_fetch_peers.insert(provider_peer);
+                                    if let Some(ref b_addr) = parsed_bootstrap {
+                                        let mut circuit_dial = b_addr.clone();
+                                        circuit_dial.push(Protocol::P2pCircuit);
+                                        circuit_dial.push(Protocol::P2p(provider_peer));
+                                        println!(
+                                            "[GATEWAY] Прокладываем маршрут через ретранслятор: {}",
+                                            circuit_dial
+                                        );
+                                        let _ = swarm.dial(circuit_dial);
+                                    } else {
+                                        let _ = swarm.dial(provider_peer);
+                                    }
+                                }
                             }
                         }
                     }
