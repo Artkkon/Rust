@@ -2,8 +2,6 @@ mod dashboard;
 mod economy;
 mod identity;
 mod p2p;
-mod peers;
-mod protocol;
 mod runtime;
 mod telemetry;
 mod workload;
@@ -36,16 +34,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let gpu_label = hw
             .gpu
             .as_ref()
-            .map(|g| format!("{} ({}/{} МБ VRAM)", g.model, g.available_vram_mb, g.total_vram_mb))
-            .unwrap_or_else(|| "нет".to_string());
+            .map(|g| format!("{} ({}/{} MB VRAM)", g.model, g.available_vram_mb, g.total_vram_mb))
+            .unwrap_or_else(|| "none".to_string());
         println!(
-            "[TELEMETRY] Ресурсы узла: CPU {} ядер | RAM {}/{} МБ | Диск {} МБ | GPU: {}",
+            "[TELEMETRY] Node HW: CPU {} cores | RAM {}/{} MB | Disk {} MB | GPU: {}",
             hw.cpu_cores, hw.available_ram_mb, hw.total_ram_mb, hw.available_disk_mb, gpu_label
         );
         return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action).await;
     }
 
-    println!("Использование:");
-    println!("  cargo run -- p2p <port> [bootstrap_multiaddr] [deploy|deploy-bot|deploy-ai|find|gateway|host-relay]");
+    println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [deploy|deploy-bot|deploy-ai|find|gateway|host-relay]");
     Ok(())
 }

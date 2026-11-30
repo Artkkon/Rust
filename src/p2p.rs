@@ -1,5 +1,7 @@
-use crate::dashboard::{apply_policy_query, render_dashboard_html};
-use crate::economy::EconomicPolicy;
+use crate::dashboard::{
+    apply_policy_query, build_workload_from_query, render_dashboard_html, UiLang,
+};
+use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::workload::{ExecutionMode, SealedWorkload, WorkloadCapabilities};
@@ -20,6 +22,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
@@ -33,6 +36,7 @@ pub enum HostRpcRequest {
         new_nonce: [u8; 12],
         new_encrypted_state: Vec<u8>,
     },
+    BroadcastEconomicPolicy(SignedEconomicPolicy),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +55,15 @@ pub enum HostRpcResponse {
         applied_seq: u64,
         receipt: ServiceReceipt,
     },
+    PolicyAccepted {
+        policy_version: u64,
+    },
     Rejected(String),
+}
+
+enum InternalCommand {
+    BroadcastPolicy(SignedEconomicPolicy),
+    DeployWorkload(SealedWorkload),
 }
 
 #[derive(NetworkBehaviour)]
@@ -150,6 +162,7 @@ pub async fn run_p2p_node(
         initial_policy.treasury_address
     );
     let policy_state = Arc::new(Mutex::new(initial_policy));
+    let signing_key_arc = Arc::new(signing_key);
 
     println!("Запуск цензуроустойчивого P2P-роя (TCP + WS + Noise + Circuit Relay + Kademlia)...");
     println!("libp2p PeerId: {}", local_peer_id);
@@ -216,6 +229,8 @@ pub async fn run_p2p_node(
         None => None,
     };
 
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InternalCommand>();
+    let mut connected_peers: HashSet<PeerId> = HashSet::new();
     let mut action_triggered = false;
     let mut relay_listening = false;
     let mut pending_fetch_peers: HashSet<PeerId> = HashSet::new();
@@ -223,490 +238,609 @@ pub async fn run_p2p_node(
     let mut gateway_bound = false;
 
     loop {
-        match swarm.select_next_some().await {
-            SwarmEvent::NewListenAddr { address, .. } => {
-                println!("Узел слушает адрес: {}/p2p/{}", address, local_peer_id);
-            }
-            SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                let remote = endpoint.get_remote_address().clone();
-                println!(
-                    "[+] Шифрованный канал Noise установлен с {} ({})",
-                    peer_id, remote
-                );
-
-                if action == NodeAction::HostViaRelay && !relay_listening {
-                    if let Some(ref b_addr) = parsed_bootstrap {
-                        relay_listening = true;
-                        let mut circuit_addr = b_addr.clone();
-                        if !circuit_addr.iter().any(|p| matches!(p, Protocol::P2p(_))) {
-                            circuit_addr.push(Protocol::P2p(peer_id));
-                        }
-                        circuit_addr.push(Protocol::P2pCircuit);
+        tokio::select! {
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    InternalCommand::BroadcastPolicy(signed_pol) => {
                         println!(
-                            "[HOST-NAT] Запрашиваем скрытый ретранслируемый адрес через Relay: {}",
-                            circuit_addr
+                            "[OWNER -> P2P] Рассылаем подписанную политику v{} ({} пирам)...",
+                            signed_pol.policy.policy_version,
+                            connected_peers.len()
                         );
-                        let _ = swarm.listen_on(circuit_addr);
+                        for peer in &connected_peers {
+                            swarm.behaviour_mut().rpc.send_request(
+                                peer,
+                                HostRpcRequest::BroadcastEconomicPolicy(signed_pol.clone()),
+                            );
+                        }
+                    }
+                    InternalCommand::DeployWorkload(workload) => {
+                        let dht_key = RecordKey::new(&workload.rendezvous_key);
+                        let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
+                        if connected_peers.is_empty() {
+                            let _ = workload.store_blindly_on_host();
+                            println!(
+                                "[TENANT -> LOCAL] Слот {}... зашифрован и сохранён локально.",
+                                &workload.blind_slot_id[..16]
+                            );
+                        } else {
+                            println!(
+                                "[TENANT -> P2P] Отправляем зашифрованный слот {}... ({} пирам)...",
+                                &workload.blind_slot_id[..16],
+                                connected_peers.len()
+                            );
+                            for peer in &connected_peers {
+                                swarm.behaviour_mut().rpc.send_request(
+                                    peer,
+                                    HostRpcRequest::DeploySealed(workload.clone()),
+                                );
+                            }
+                        }
                     }
                 }
+            }
+            event = swarm.select_next_some() => {
+                match event {
+                    SwarmEvent::NewListenAddr { address, .. } => {
+                        println!("Узел слушает адрес: {}/p2p/{}", address, local_peer_id);
+                    }
+                    SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                        connected_peers.insert(peer_id);
+                        let remote = endpoint.get_remote_address().clone();
+                        println!(
+                            "[+] Шифрованный канал Noise установлен с {} ({})",
+                            peer_id, remote
+                        );
 
-                if pending_fetch_peers.remove(&peer_id) {
-                    let tenant_key = [42u8; 32];
-                    let dummy = SealedWorkload::seal_for_tenant(&tenant_key, b"epoch-1", b"", 0)?;
-                    println!(
-                        "[GATEWAY] Запрашиваем зашифрованный слот у реплики {}...",
-                        peer_id
-                    );
-                    swarm.behaviour_mut().rpc.send_request(
-                        &peer_id,
-                        HostRpcRequest::FetchSealed {
-                            blind_slot_id: dummy.blind_slot_id,
-                        },
-                    );
-                }
+                        if action == NodeAction::HostViaRelay && !relay_listening {
+                            if let Some(ref b_addr) = parsed_bootstrap {
+                                relay_listening = true;
+                                let mut circuit_addr = b_addr.clone();
+                                if !circuit_addr.iter().any(|p| matches!(p, Protocol::P2p(_))) {
+                                    circuit_addr.push(Protocol::P2p(peer_id));
+                                }
+                                circuit_addr.push(Protocol::P2pCircuit);
+                                println!(
+                                    "[HOST-NAT] Запрашиваем скрытый ретранслируемый адрес через Relay: {}",
+                                    circuit_addr
+                                );
+                                let _ = swarm.listen_on(circuit_addr);
+                            }
+                        }
 
-                if !action_triggered
-                    && matches!(
-                        action,
-                        NodeAction::DeployTestApp
-                            | NodeAction::DeployBotWithDb
-                            | NodeAction::DeployAiJob
-                    )
-                {
-                    action_triggered = true;
-                    let tenant_key = [42u8; 32];
-                    let secret_app_code = build_demo_wasm_app();
-
-                    let sealed = match action {
-                        NodeAction::DeployBotWithDb => SealedWorkload::seal_with_capabilities(
-                            &tenant_key,
-                            b"epoch-1",
-                            WorkloadCapabilities {
-                                execution_mode: ExecutionMode::AlwaysOnWorker,
-                                allow_inbound_http: true,
-                                allow_outbound_net: true,
-                                stateful_db: true,
-                                required_vram_mb: 0,
-                            },
-                            2,
-                            &secret_app_code,
-                            Some(b"{\"users_count\":1,\"last_offset\":100}"),
-                            256,
-                        )?,
-                        NodeAction::DeployAiJob => SealedWorkload::seal_with_capabilities(
-                            &tenant_key,
-                            b"epoch-1",
-                            WorkloadCapabilities {
-                                execution_mode: ExecutionMode::AiInferenceJob {
-                                    engine: "wasi-nn / GGUF".to_string(),
+                        if pending_fetch_peers.remove(&peer_id) {
+                            let tenant_key = [42u8; 32];
+                            let dummy = SealedWorkload::seal_for_tenant(&tenant_key, b"epoch-1", b"", 0)?;
+                            println!(
+                                "[GATEWAY] Запрашиваем зашифрованный слот у реплики {}...",
+                                peer_id
+                            );
+                            swarm.behaviour_mut().rpc.send_request(
+                                &peer_id,
+                                HostRpcRequest::FetchSealed {
+                                    blind_slot_id: dummy.blind_slot_id,
                                 },
-                                allow_inbound_http: true,
-                                allow_outbound_net: false,
-                                stateful_db: false,
-                                required_vram_mb: 4096,
-                            },
-                            1,
-                            &secret_app_code,
-                            None,
-                            1024,
-                        )?,
-                        _ => SealedWorkload::seal_with_capabilities(
-                            &tenant_key,
-                            b"epoch-1",
-                            WorkloadCapabilities::default(),
-                            2,
-                            &secret_app_code,
-                            None,
-                            256,
-                        )?,
-                    };
-
-                    println!(
-                        "[TENANT] Зашифрован {:?}-контейнер ({} байт, VRAM: {} МБ, реплик: {}). Слепой ID: {}...",
-                        sealed.capabilities.execution_mode,
-                        sealed.ciphertext.len(),
-                        sealed.capabilities.required_vram_mb,
-                        sealed.replication_factor,
-                        &sealed.blind_slot_id[..16]
-                    );
-                    swarm
-                        .behaviour_mut()
-                        .rpc
-                        .send_request(&peer_id, HostRpcRequest::DeploySealed(sealed));
-                }
-            }
-            SwarmEvent::Behaviour(HostingBehaviourEvent::RelayClient(event)) => {
-                println!("[RELAY-CLIENT] Событие ретрансляции: {:?}", event);
-            }
-            SwarmEvent::Behaviour(HostingBehaviourEvent::RelayServer(event)) => {
-                println!("[RELAY-SERVER] Ретранслятор обслужил запрос: {:?}", event);
-            }
-            SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
-                request_response::Event::OutboundFailure { peer, error, .. },
-            )) => {
-                eprintln!(
-                    "[FAILOVER] Ошибка связи с репликой {} ({:?}). Пробуем следующую реплику...",
-                    peer, error
-                );
-                if let Some(next_peer) = failover_replicas.pop_front() {
-                    pending_fetch_peers.insert(next_peer);
-                    let _ = swarm.dial(next_peer);
-                }
-            }
-            SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
-                request_response::Event::Message { peer, message },
-            )) => match message {
-                request_response::Message::Request {
-                    request: HostRpcRequest::DeploySealed(workload),
-                    channel,
-                    ..
-                } => {
-                    println!(
-                        "[HOST] Получен зашифрованный {:?}-слот {}... ({} байт, RAM: {} МБ, VRAM: {} МБ).",
-                        workload.capabilities.execution_mode,
-                        &workload.blind_slot_id[..16],
-                        workload.ciphertext.len(),
-                        workload.memory_limit_mb,
-                        workload.capabilities.required_vram_mb,
-                    );
-
-                    let hw = NodeResources::collect();
-                    let response = match hw.can_host_workload(
-                        workload.memory_limit_mb,
-                        workload.capabilities.required_vram_mb,
-                        workload.ciphertext.len(),
-                    ) {
-                        Err(reason) => {
-                            println!("[HOST -> TELEMETRY] Слот отклонён: {}", reason);
-                            HostRpcResponse::Rejected(reason)
-                        }
-                        Ok(()) => match workload.store_blindly_on_host() {
-                            Ok(path) => {
-                                let dht_key = RecordKey::new(&workload.rendezvous_key);
-                                let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
-                                spawn_background_worker_if_needed(&workload);
-
-                                let pol_snapshot = policy_state.lock().unwrap().clone();
-                                let receipt = ServiceReceipt::issue(
-                                    &signing_key,
-                                    &pol_snapshot,
-                                    &workload.blind_slot_id,
-                                    "STORE",
-                                    workload.ciphertext.len(),
-                                    workload.memory_limit_mb,
-                                    workload.capabilities.required_vram_mb,
-                                );
-                                let _ = receipt.append_to_ledger();
-                                println!(
-                                    "[HOST -> BILLING] Слот сохранён ({}). Начислено: всего={}, хосту={}, комиссия владельца={} (sig: {}...)",
-                                    path,
-                                    receipt.billing.total_cost,
-                                    receipt.billing.host_payout,
-                                    receipt.billing.protocol_fee,
-                                    &receipt.signature_hex[..16]
-                                );
-                                HostRpcResponse::Deployed {
-                                    blind_slot_id: workload.blind_slot_id,
-                                    stored_bytes: workload.ciphertext.len(),
-                                    receipt,
-                                }
-                            }
-                            Err(e) => HostRpcResponse::Rejected(e.to_string()),
-                        },
-                    };
-
-                    let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
-                }
-                request_response::Message::Request {
-                    request:
-                        HostRpcRequest::SyncEncryptedState {
-                            blind_slot_id,
-                            new_seq,
-                            new_nonce,
-                            new_encrypted_state,
-                        },
-                    channel,
-                    ..
-                } => {
-                    let file_path = format!("vault_slots/{}.sealed", &blind_slot_id[..16]);
-                    let response = match std::fs::read(&file_path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
-                    {
-                        Some(mut workload) => {
-                            let bytes_len = new_encrypted_state.len();
-                            if workload.apply_replicated_state_update(
-                                new_seq,
-                                new_nonce,
-                                new_encrypted_state,
-                            ) {
-                                let _ = workload.store_blindly_on_host();
-                                let pol_snapshot = policy_state.lock().unwrap().clone();
-                                let receipt = ServiceReceipt::issue(
-                                    &signing_key,
-                                    &pol_snapshot,
-                                    &blind_slot_id,
-                                    "STATE_SYNC",
-                                    bytes_len,
-                                    0,
-                                    0,
-                                );
-                                let _ = receipt.append_to_ledger();
-                                println!(
-                                    "[REPLICA -> DB SYNC] Состояние БД обновлено до seq={} для слота {}...",
-                                    new_seq,
-                                    &blind_slot_id[..16]
-                                );
-                                HostRpcResponse::StateSynced {
-                                    blind_slot_id,
-                                    applied_seq: workload.state_seq,
-                                    receipt,
-                                }
-                            } else {
-                                HostRpcResponse::Rejected(format!(
-                                    "Устаревшая версия БД: текущая seq={}, получена seq={}",
-                                    workload.state_seq, new_seq
-                                ))
-                            }
-                        }
-                        None => HostRpcResponse::Rejected("Реплика слота не найдена".to_string()),
-                    };
-
-                    let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
-                }
-                request_response::Message::Request {
-                    request: HostRpcRequest::FetchSealed { blind_slot_id },
-                    channel,
-                    ..
-                } => {
-                    let file_path = format!("vault_slots/{}.sealed", &blind_slot_id[..16]);
-                    let response = match std::fs::read(&file_path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
-                    {
-                        Some(workload) => {
-                            let pol_snapshot = policy_state.lock().unwrap().clone();
-                            let receipt = ServiceReceipt::issue(
-                                &signing_key,
-                                &pol_snapshot,
-                                &blind_slot_id,
-                                "SERVE",
-                                workload.ciphertext.len(),
-                                0,
-                                0,
                             );
-                            let _ = receipt.append_to_ledger();
+                        }
+
+                        if !action_triggered
+                            && matches!(
+                                action,
+                                NodeAction::DeployTestApp
+                                    | NodeAction::DeployBotWithDb
+                                    | NodeAction::DeployAiJob
+                            )
+                        {
+                            action_triggered = true;
+                            let tenant_key = [42u8; 32];
+                            let secret_app_code = build_demo_wasm_app();
+
+                            let sealed = match action {
+                                NodeAction::DeployBotWithDb => SealedWorkload::seal_with_capabilities(
+                                    &tenant_key,
+                                    b"epoch-1",
+                                    WorkloadCapabilities {
+                                        execution_mode: ExecutionMode::AlwaysOnWorker,
+                                        allow_inbound_http: true,
+                                        allow_outbound_net: true,
+                                        stateful_db: true,
+                                        required_vram_mb: 0,
+                                    },
+                                    2,
+                                    &secret_app_code,
+                                    Some(b"{\"users_count\":1,\"last_offset\":100}"),
+                                    256,
+                                )?,
+                                NodeAction::DeployAiJob => SealedWorkload::seal_with_capabilities(
+                                    &tenant_key,
+                                    b"epoch-1",
+                                    WorkloadCapabilities {
+                                        execution_mode: ExecutionMode::AiInferenceJob {
+                                            engine: "wasi-nn / GGUF".to_string(),
+                                        },
+                                        allow_inbound_http: true,
+                                        allow_outbound_net: false,
+                                        stateful_db: false,
+                                        required_vram_mb: 4096,
+                                    },
+                                    1,
+                                    &secret_app_code,
+                                    None,
+                                    1024,
+                                )?,
+                                _ => SealedWorkload::seal_with_capabilities(
+                                    &tenant_key,
+                                    b"epoch-1",
+                                    WorkloadCapabilities::default(),
+                                    2,
+                                    &secret_app_code,
+                                    None,
+                                    256,
+                                )?,
+                            };
+
                             println!(
-                                "[HOST -> BILLING] Отдан слот {}... (хосту={}, владельцу={}, sig: {}...)",
-                                &blind_slot_id[..16],
-                                receipt.billing.host_payout,
-                                receipt.billing.protocol_fee,
-                                &receipt.signature_hex[..16]
+                                "[TENANT] Зашифрован {:?}-контейнер ({} байт, VRAM: {} МБ, реплик: {}). Слепой ID: {}...",
+                                sealed.capabilities.execution_mode,
+                                sealed.ciphertext.len(),
+                                sealed.capabilities.required_vram_mb,
+                                sealed.replication_factor,
+                                &sealed.blind_slot_id[..16]
                             );
-                            HostRpcResponse::WorkloadData { workload, receipt }
-                        }
-                        None => HostRpcResponse::Rejected("Слот не найден на этом узле".to_string()),
-                    };
-
-                    let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
-                }
-                request_response::Message::Response { response, .. } => match response {
-                    HostRpcResponse::WorkloadData {
-                        workload: sealed,
-                        receipt,
-                    } => {
-                        println!(
-                            "[GATEWAY -> BILLING] Квитанция реплики ({} байт, хосту={}, комиссия={}, sig: {}...)",
-                            receipt.bytes_processed,
-                            receipt.billing.host_payout,
-                            receipt.billing.protocol_fee,
-                            &receipt.signature_hex[..16]
-                        );
-                        let tenant_key = [42u8; 32];
-                        if let Ok(Some(db_bytes)) = sealed.unseal_db_state(&tenant_key) {
-                            println!(
-                                "[GATEWAY -> DB] Расшифровано состояние БД (seq={}): {}",
-                                sealed.state_seq,
-                                String::from_utf8_lossy(&db_bytes)
-                            );
-                        }
-
-                        let mem_limit = sealed.memory_limit_mb;
-                        let pol_for_http = policy_state.clone();
-                        match sealed.unseal_with_key(&tenant_key) {
-                            Ok(wasm_bundle) if !gateway_bound => {
-                                gateway_bound = true;
-                                println!(
-                                    "[GATEWAY] HTTP-шлюз и личные кабинеты слушают 0.0.0.0:8080 (/dashboard)"
-                                );
-                                tokio::spawn(async move {
-                                    if let Ok(listener) =
-                                        tokio::net::TcpListener::bind("0.0.0.0:8080").await
-                                    {
-                                        loop {
-                                            if let Ok((mut stream, _)) = listener.accept().await {
-                                                let bundle = wasm_bundle.clone();
-                                                let pol_ref = pol_for_http.clone();
-                                                tokio::spawn(async move {
-                                                    let mut req_buf = [0u8; 2048];
-                                                    let n = stream.read(&mut req_buf).await.unwrap_or(0);
-                                                    let req_text = String::from_utf8_lossy(&req_buf[..n]);
-                                                    let full_path = req_text
-                                                        .lines()
-                                                        .next()
-                                                        .and_then(|line| line.split_whitespace().nth(1))
-                                                        .unwrap_or("/");
-
-                                                    let (path, query) = match full_path.split_once('?') {
-                                                        Some((p, q)) => (p, q),
-                                                        None => (full_path, ""),
-                                                    };
-
-                                                    if path == "/api/update-policy" {
-                                                        apply_policy_query(query, &pol_ref);
-                                                        let redirect = "HTTP/1.1 302 Found\r\nLocation: /dashboard\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                                        let _ = stream.write_all(redirect.as_bytes()).await;
-                                                        return;
-                                                    }
-
-                                                    let body = if path == "/dashboard" {
-                                                        render_dashboard_html(&pol_ref).into_bytes()
-                                                    } else {
-                                                        match execute_workload_in_sandbox(
-                                                            &bundle,
-                                                            path,
-                                                            mem_limit,
-                                                        ) {
-                                                            Ok(out) => out,
-                                                            Err(e) => format!("Sandbox error: {}", e).into_bytes(),
-                                                        }
-                                                    };
-
-                                                    let header = format!(
-                                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                                        body.len()
-                                                    );
-                                                    let _ = stream.write_all(header.as_bytes()).await;
-                                                    let _ = stream.write_all(&body).await;
-                                                });
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                            Ok(_) => {}
-                            Err(e) => eprintln!("[GATEWAY] Ошибка расшифровки: {}", e),
+                            swarm
+                                .behaviour_mut()
+                                .rpc
+                                .send_request(&peer_id, HostRpcRequest::DeploySealed(sealed));
                         }
                     }
-                    HostRpcResponse::Rejected(reason) => {
-                        eprintln!("[FAILOVER] Реплика отклонила запрос: {}", reason);
+                    SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                        connected_peers.remove(&peer_id);
+                    }
+                    SwarmEvent::Behaviour(HostingBehaviourEvent::RelayClient(event)) => {
+                        println!("[RELAY-CLIENT] Событие ретрансляции: {:?}", event);
+                    }
+                    SwarmEvent::Behaviour(HostingBehaviourEvent::RelayServer(event)) => {
+                        println!("[RELAY-SERVER] Ретранслятор обслужил запрос: {:?}", event);
+                    }
+                    SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
+                        request_response::Event::OutboundFailure { peer, error, .. },
+                    )) => {
+                        eprintln!(
+                            "[FAILOVER] Ошибка связи с репликой {} ({:?}). Пробуем следующую реплику...",
+                            peer, error
+                        );
                         if let Some(next_peer) = failover_replicas.pop_front() {
                             pending_fetch_peers.insert(next_peer);
                             let _ = swarm.dial(next_peer);
                         }
                     }
-                    other => println!("[TENANT] Ответ от хоста {}: {:?}", peer, other),
-                },
-            },
-            SwarmEvent::Behaviour(HostingBehaviourEvent::Identify(identify::Event::Received {
-                peer_id,
-                info,
-                ..
-            })) => {
-                for addr in info.listen_addrs {
-                    if !is_local_only_addr(&addr) || cfg!(debug_assertions) {
-                        swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
-                    }
-                }
-
-                if !action_triggered
-                    && (action == NodeAction::FindTestApp || action == NodeAction::GatewayProxy)
-                {
-                    action_triggered = true;
-                    let tenant_key = [42u8; 32];
-                    let rendezvous_key =
-                        SealedWorkload::derive_rendezvous_key(&tenant_key, b"epoch-1");
-                    println!(
-                        "[GATEWAY] Ищем в Kademlia DHT живые реплики по слепому тегу {}...",
-                        hex::encode(&rendezvous_key[..8])
-                    );
-                    swarm
-                        .behaviour_mut()
-                        .kademlia
-                        .get_providers(RecordKey::new(&rendezvous_key));
-                }
-            }
-            SwarmEvent::Behaviour(HostingBehaviourEvent::Kademlia(
-                kad::Event::OutboundQueryProgressed { result, .. },
-            )) => match result {
-                QueryResult::StartProviding(Ok(ok)) => {
-                    println!(
-                        "[DHT] Успешная публикация слепого тега: {}",
-                        hex::encode(&ok.key.as_ref()[..8])
-                    );
-                }
-                QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders {
-                    providers,
-                    ..
-                })) => {
-                    if !providers.is_empty() {
-                        println!(
-                            "[GATEWAY -> DHT] НАЙДЕНЫ ЖИВЫЕ РЕПЛИКИ ПРИЛОЖЕНИЯ ({} шт.): {:?}",
-                            providers.len(),
-                            providers
-                        );
-                        if action == NodeAction::GatewayProxy {
-                            for p in providers {
-                                failover_replicas.push_back(p);
-                            }
-                            if let Some(primary_peer) = failover_replicas.pop_front() {
-                                if swarm.is_connected(&primary_peer) {
-                                    let tenant_key = [42u8; 32];
-                                    let dummy = SealedWorkload::seal_for_tenant(
-                                        &tenant_key,
-                                        b"epoch-1",
-                                        b"",
-                                        0,
-                                    )?;
-                                    swarm.behaviour_mut().rpc.send_request(
-                                        &primary_peer,
-                                        HostRpcRequest::FetchSealed {
-                                            blind_slot_id: dummy.blind_slot_id,
-                                        },
-                                    );
-                                } else {
-                                    pending_fetch_peers.insert(primary_peer);
-                                    if let Some(ref b_addr) = parsed_bootstrap {
-                                        let mut circuit_dial = b_addr.clone();
-                                        circuit_dial.push(Protocol::P2pCircuit);
-                                        circuit_dial.push(Protocol::P2p(primary_peer));
+                    SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
+                        request_response::Event::Message { peer, message },
+                    )) => match message {
+                        request_response::Message::Request {
+                            request: HostRpcRequest::BroadcastEconomicPolicy(signed_pol),
+                            channel,
+                            ..
+                        } => {
+                            let response = if signed_pol.verify() {
+                                if let Ok(mut pol) = policy_state.lock() {
+                                    if signed_pol.policy.policy_version >= pol.policy_version {
+                                        *pol = signed_pol.policy.clone();
                                         println!(
-                                            "[GATEWAY] Прокладываем маршрут к основной реплике: {}",
-                                            circuit_dial
+                                            "[HOST -> ECONOMY] Принята подписанная тарифная политика v{} от {}",
+                                            pol.policy_version,
+                                            &signed_pol.owner_pubkey_hex[..16]
                                         );
-                                        let _ = swarm.dial(circuit_dial);
+                                    }
+                                }
+                                HostRpcResponse::PolicyAccepted {
+                                    policy_version: signed_pol.policy.policy_version,
+                                }
+                            } else {
+                                HostRpcResponse::Rejected("Неверная криптографическая подпись владельца".to_string())
+                            };
+                            let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
+                        }
+                        request_response::Message::Request {
+                            request: HostRpcRequest::DeploySealed(workload),
+                            channel,
+                            ..
+                        } => {
+                            println!(
+                                "[HOST] Получен зашифрованный {:?}-слот {}... ({} байт, RAM: {} МБ, VRAM: {} МБ).",
+                                workload.capabilities.execution_mode,
+                                &workload.blind_slot_id[..16],
+                                workload.ciphertext.len(),
+                                workload.memory_limit_mb,
+                                workload.capabilities.required_vram_mb,
+                            );
+
+                            let hw = NodeResources::collect();
+                            let response = match hw.can_host_workload(
+                                workload.memory_limit_mb,
+                                workload.capabilities.required_vram_mb,
+                                workload.ciphertext.len(),
+                            ) {
+                                Err(reason) => {
+                                    println!("[HOST -> TELEMETRY] Слот отклонён: {}", reason);
+                                    HostRpcResponse::Rejected(reason)
+                                }
+                                Ok(()) => match workload.store_blindly_on_host() {
+                                    Ok(path) => {
+                                        let dht_key = RecordKey::new(&workload.rendezvous_key);
+                                        let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
+                                        spawn_background_worker_if_needed(&workload);
+
+                                        let pol_snapshot = policy_state.lock().unwrap().clone();
+                                        let receipt = ServiceReceipt::issue(
+                                            &signing_key_arc,
+                                            &pol_snapshot,
+                                            &workload.blind_slot_id,
+                                            "STORE",
+                                            workload.ciphertext.len(),
+                                            workload.memory_limit_mb,
+                                            workload.capabilities.required_vram_mb,
+                                        );
+                                        let _ = receipt.append_to_ledger();
+                                        println!(
+                                            "[HOST -> BILLING] Слот сохранён ({}). Начислено: всего={}, хосту={}, комиссия владельца={} (sig: {}...)",
+                                            path,
+                                            receipt.billing.total_cost,
+                                            receipt.billing.host_payout,
+                                            receipt.billing.protocol_fee,
+                                            &receipt.signature_hex[..16]
+                                        );
+                                        HostRpcResponse::Deployed {
+                                            blind_slot_id: workload.blind_slot_id,
+                                            stored_bytes: workload.ciphertext.len(),
+                                            receipt,
+                                        }
+                                    }
+                                    Err(e) => HostRpcResponse::Rejected(e.to_string()),
+                                },
+                            };
+
+                            let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
+                        }
+                        request_response::Message::Request {
+                            request:
+                                HostRpcRequest::SyncEncryptedState {
+                                    blind_slot_id,
+                                    new_seq,
+                                    new_nonce,
+                                    new_encrypted_state,
+                                },
+                            channel,
+                            ..
+                        } => {
+                            let file_path = format!("vault_slots/{}.sealed", &blind_slot_id[..16]);
+                            let response = match std::fs::read(&file_path)
+                                .ok()
+                                .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
+                            {
+                                Some(mut workload) => {
+                                    let bytes_len = new_encrypted_state.len();
+                                    if workload.apply_replicated_state_update(
+                                        new_seq,
+                                        new_nonce,
+                                        new_encrypted_state,
+                                    ) {
+                                        let _ = workload.store_blindly_on_host();
+                                        let pol_snapshot = policy_state.lock().unwrap().clone();
+                                        let receipt = ServiceReceipt::issue(
+                                            &signing_key_arc,
+                                            &pol_snapshot,
+                                            &blind_slot_id,
+                                            "STATE_SYNC",
+                                            bytes_len,
+                                            0,
+                                            0,
+                                        );
+                                        let _ = receipt.append_to_ledger();
+                                        println!(
+                                            "[REPLICA -> DB SYNC] Состояние БД обновлено до seq={} для слота {}...",
+                                            new_seq,
+                                            &blind_slot_id[..16]
+                                        );
+                                        HostRpcResponse::StateSynced {
+                                            blind_slot_id,
+                                            applied_seq: workload.state_seq,
+                                            receipt,
+                                        }
                                     } else {
-                                        let _ = swarm.dial(primary_peer);
+                                        HostRpcResponse::Rejected(format!(
+                                            "Устаревшая версия БД: текущая seq={}, получена seq={}",
+                                            workload.state_seq, new_seq
+                                        ))
+                                    }
+                                }
+                                None => HostRpcResponse::Rejected("Реплика слота не найдена".to_string()),
+                            };
+
+                            let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
+                        }
+                        request_response::Message::Request {
+                            request: HostRpcRequest::FetchSealed { blind_slot_id },
+                            channel,
+                            ..
+                        } => {
+                            let file_path = format!("vault_slots/{}.sealed", &blind_slot_id[..16]);
+                            let response = match std::fs::read(&file_path)
+                                .ok()
+                                .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
+                            {
+                                Some(workload) => {
+                                    let pol_snapshot = policy_state.lock().unwrap().clone();
+                                    let receipt = ServiceReceipt::issue(
+                                        &signing_key_arc,
+                                        &pol_snapshot,
+                                        &blind_slot_id,
+                                        "SERVE",
+                                        workload.ciphertext.len(),
+                                        0,
+                                        0,
+                                    );
+                                    let _ = receipt.append_to_ledger();
+                                    println!(
+                                        "[HOST -> BILLING] Отдан слот {}... (хосту={}, владельцу={}, sig: {}...)",
+                                        &blind_slot_id[..16],
+                                        receipt.billing.host_payout,
+                                        receipt.billing.protocol_fee,
+                                        &receipt.signature_hex[..16]
+                                    );
+                                    HostRpcResponse::WorkloadData { workload, receipt }
+                                }
+                                None => HostRpcResponse::Rejected("Слот не найден на этом узле".to_string()),
+                            };
+
+                            let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
+                        }
+                        request_response::Message::Response { response, .. } => match response {
+                            HostRpcResponse::WorkloadData {
+                                workload: sealed,
+                                receipt,
+                            } => {
+                                println!(
+                                    "[GATEWAY -> BILLING] Квитанция реплики ({} байт, хосту={}, комиссия={}, sig: {}...)",
+                                    receipt.bytes_processed,
+                                    receipt.billing.host_payout,
+                                    receipt.billing.protocol_fee,
+                                    &receipt.signature_hex[..16]
+                                );
+                                let tenant_key = [42u8; 32];
+                                if let Ok(Some(db_bytes)) = sealed.unseal_db_state(&tenant_key) {
+                                    println!(
+                                        "[GATEWAY -> DB] Расшифровано состояние БД (seq={}): {}",
+                                        sealed.state_seq,
+                                        String::from_utf8_lossy(&db_bytes)
+                                    );
+                                }
+
+                                let mem_limit = sealed.memory_limit_mb;
+                                let pol_for_http = policy_state.clone();
+                                let key_for_http = signing_key_arc.clone();
+                                let tx_for_http = cmd_tx.clone();
+                                match sealed.unseal_with_key(&tenant_key) {
+                                    Ok(wasm_bundle) if !gateway_bound => {
+                                        gateway_bound = true;
+                                        println!(
+                                            "[GATEWAY] HTTP-шлюз и личные кабинеты слушают 0.0.0.0:8080 (/dashboard)"
+                                        );
+                                        tokio::spawn(async move {
+                                            if let Ok(listener) =
+                                                tokio::net::TcpListener::bind("0.0.0.0:8080").await
+                                            {
+                                                loop {
+                                                    if let Ok((mut stream, _)) = listener.accept().await {
+                                                        let bundle = wasm_bundle.clone();
+                                                        let pol_ref = pol_for_http.clone();
+                                                        let key_ref = key_for_http.clone();
+                                                        let tx_ref = tx_for_http.clone();
+                                                        tokio::spawn(async move {
+                                                            let mut req_buf = [0u8; 2048];
+                                                            let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                                                            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                                                            let full_path = req_text
+                                                                .lines()
+                                                                .next()
+                                                                .and_then(|line| line.split_whitespace().nth(1))
+                                                                .unwrap_or("/");
+
+                                                            let (path, query) = match full_path.split_once('?') {
+                                                                Some((p, q)) => (p, q),
+                                                                None => (full_path, ""),
+                                                            };
+                                                            let lang = UiLang::from_query(query);
+
+                                                            if path == "/api/update-policy" {
+                                                                if let Some(signed) = apply_policy_query(query, &pol_ref, &key_ref) {
+                                                                    let _ = tx_ref.send(InternalCommand::BroadcastPolicy(signed));
+                                                                }
+                                                                let msg = if lang == UiLang::En {
+                                                                    "Policy+signed+and+broadcasted+to+peers"
+                                                                } else {
+                                                                    "Тарифы+подписаны+и+разосланы+в+сеть"
+                                                                };
+                                                                let redirect = format!(
+                                                                    "HTTP/1.1 302 Found\r\nLocation: /dashboard?lang={}&notice={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                                                    lang.code(),
+                                                                    msg
+                                                                );
+                                                                let _ = stream.write_all(redirect.as_bytes()).await;
+                                                                return;
+                                                            }
+
+                                                            if path == "/api/deploy" {
+                                                                let msg = match build_workload_from_query(query) {
+                                                                    Ok(w) => {
+                                                                        let slot_short = w.blind_slot_id[..12].to_string();
+                                                                        let _ = tx_ref.send(InternalCommand::DeployWorkload(w));
+                                                                        if lang == UiLang::En {
+                                                                            format!("Encrypted+slot+{}...+dispatched+to+swarm", slot_short)
+                                                                        } else {
+                                                                            format!("Зашифрованный+слот+{}...+отправлен+в+рой", slot_short)
+                                                                        }
+                                                                    }
+                                                                    Err(e) => format!("Error:+{}", e.replace(' ', "+")),
+                                                                };
+                                                                let redirect = format!(
+                                                                    "HTTP/1.1 302 Found\r\nLocation: /dashboard?lang={}&notice={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                                                    lang.code(),
+                                                                    msg
+                                                                );
+                                                                let _ = stream.write_all(redirect.as_bytes()).await;
+                                                                return;
+                                                            }
+
+                                                            let body = if path == "/dashboard" {
+                                                                let notice_text = query
+                                                                    .split('&')
+                                                                    .find_map(|p| p.strip_prefix("notice="))
+                                                                    .map(|s| s.replace('+', " "));
+                                                                render_dashboard_html(
+                                                                    &pol_ref,
+                                                                    lang,
+                                                                    notice_text.as_deref(),
+                                                                )
+                                                                .into_bytes()
+                                                            } else {
+                                                                match execute_workload_in_sandbox(
+                                                                    &bundle,
+                                                                    path,
+                                                                    mem_limit,
+                                                                ) {
+                                                                    Ok(out) => out,
+                                                                    Err(e) => format!("Sandbox error: {}", e).into_bytes(),
+                                                                }
+                                                            };
+
+                                                            let header = format!(
+                                                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                                                body.len()
+                                                            );
+                                                            let _ = stream.write_all(header.as_bytes()).await;
+                                                            let _ = stream.write_all(&body).await;
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => eprintln!("[GATEWAY] Ошибка расшифровки: {}", e),
+                                }
+                            }
+                            HostRpcResponse::Rejected(reason) => {
+                                eprintln!("[FAILOVER] Реплика отклонила запрос: {}", reason);
+                                if let Some(next_peer) = failover_replicas.pop_front() {
+                                    pending_fetch_peers.insert(next_peer);
+                                    let _ = swarm.dial(next_peer);
+                                }
+                            }
+                            other => println!("[TENANT] Ответ от хоста {}: {:?}", peer, other),
+                        },
+                    },
+                    SwarmEvent::Behaviour(HostingBehaviourEvent::Identify(identify::Event::Received {
+                        peer_id,
+                        info,
+                        ..
+                    })) => {
+                        for addr in info.listen_addrs {
+                            if !is_local_only_addr(&addr) || cfg!(debug_assertions) {
+                                swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
+                            }
+                        }
+
+                        if !action_triggered
+                            && (action == NodeAction::FindTestApp || action == NodeAction::GatewayProxy)
+                        {
+                            action_triggered = true;
+                            let tenant_key = [42u8; 32];
+                            let rendezvous_key =
+                                SealedWorkload::derive_rendezvous_key(&tenant_key, b"epoch-1");
+                            println!(
+                                "[GATEWAY] Ищем в Kademlia DHT живые реплики по слепому тегу {}...",
+                                hex::encode(&rendezvous_key[..8])
+                            );
+                            swarm
+                                .behaviour_mut()
+                                .kademlia
+                                .get_providers(RecordKey::new(&rendezvous_key));
+                        }
+                    }
+                    SwarmEvent::Behaviour(HostingBehaviourEvent::Kademlia(
+                        kad::Event::OutboundQueryProgressed { result, .. },
+                    )) => match result {
+                        QueryResult::StartProviding(Ok(ok)) => {
+                            println!(
+                                "[DHT] Успешная публикация слепого тега: {}",
+                                hex::encode(&ok.key.as_ref()[..8])
+                            );
+                        }
+                        QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders {
+                            providers,
+                            ..
+                        })) => {
+                            if !providers.is_empty() {
+                                println!(
+                                    "[GATEWAY -> DHT] НАЙДЕНЫ ЖИВЫЕ РЕПЛИКИ ПРИЛОЖЕНИЯ ({} шт.): {:?}",
+                                    providers.len(),
+                                    providers
+                                );
+                                if action == NodeAction::GatewayProxy {
+                                    for p in providers {
+                                        failover_replicas.push_back(p);
+                                    }
+                                    if let Some(primary_peer) = failover_replicas.pop_front() {
+                                        if swarm.is_connected(&primary_peer) {
+                                            let tenant_key = [42u8; 32];
+                                            let dummy = SealedWorkload::seal_for_tenant(
+                                                &tenant_key,
+                                                b"epoch-1",
+                                                b"",
+                                                0,
+                                            )?;
+                                            swarm.behaviour_mut().rpc.send_request(
+                                                &primary_peer,
+                                                HostRpcRequest::FetchSealed {
+                                                    blind_slot_id: dummy.blind_slot_id,
+                                                },
+                                            );
+                                        } else {
+                                            pending_fetch_peers.insert(primary_peer);
+                                            if let Some(ref b_addr) = parsed_bootstrap {
+                                                let mut circuit_dial = b_addr.clone();
+                                                circuit_dial.push(Protocol::P2pCircuit);
+                                                circuit_dial.push(Protocol::P2p(primary_peer));
+                                                println!(
+                                                    "[GATEWAY] Прокладываем маршрут к основной реплике: {}",
+                                                    circuit_dial
+                                                );
+                                                let _ = swarm.dial(circuit_dial);
+                                            } else {
+                                                let _ = swarm.dial(primary_peer);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        _ => {}
+                    },
+                    SwarmEvent::Behaviour(HostingBehaviourEvent::Autonat(
+                        autonat::Event::StatusChanged { old, new },
+                    )) => {
+                        println!(
+                            "[NAT] Статус доступности узла изменился: {:?} -> {:?}",
+                            old, new
+                        );
                     }
+                    SwarmEvent::Behaviour(HostingBehaviourEvent::Dcutr(event)) => {
+                        println!("[DCUtR] Событие пробития NAT (Hole Punching): {:?}", event);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            SwarmEvent::Behaviour(HostingBehaviourEvent::Autonat(
-                autonat::Event::StatusChanged { old, new },
-            )) => {
-                println!(
-                    "[NAT] Статус доступности узла изменился: {:?} -> {:?}",
-                    old, new
-                );
             }
-            SwarmEvent::Behaviour(HostingBehaviourEvent::Dcutr(event)) => {
-                println!("[DCUtR] Событие пробития NAT (Hole Punching): {:?}", event);
-            }
-            _ => {}
         }
     }
 }
