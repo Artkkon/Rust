@@ -1,87 +1,107 @@
-use wasmtime::{Config, Engine, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 struct SandboxState {
     limits: StoreLimits,
 }
 
-/// Проверяет, является ли бандл WebAssembly-модулем (бинарный \0asm или текстовый (module)
-pub fn is_wasm_bundle(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\0asm") || bytes.trim_ascii_start().starts_with(b"(module")
+pub fn build_demo_wasm_app() -> Vec<u8> {
+    let wat = r#"
+    (module
+      (memory (export "memory") 1)
+      (data (i32.const 1024) "DecentralHost Wasm Microservice (Sandbox OK) | Route: ")
+
+      (func (export "handle_http") (param $path_len i32) (result i64)
+        (local $i i32)
+        (local $prefix_len i32)
+        (local $max_len i32)
+        (local.set $prefix_len (i32.const 53))
+        (local.set $max_len (local.get $path_len))
+        (if (i32.gt_u (local.get $max_len) (i32.const 512))
+          (then (local.set $max_len (i32.const 512)))
+        )
+
+        (local.set $i (i32.const 0))
+        (block $done
+          (loop $copy
+            (br_if $done (i32.ge_u (local.get $i) (local.get $max_len)))
+            (i32.store8
+              (i32.add (i32.const 1077) (local.get $i))
+              (i32.load8_u (local.get $i))
+            )
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $copy)
+          )
+        )
+
+        (i64.or
+          (i64.shl (i64.const 1024) (i64.const 32))
+          (i64.extend_i32_u (i32.add (local.get $prefix_len) (local.get $max_len)))
+        )
+      )
+    )
+    "#;
+
+    wat::parse_str(wat).unwrap_or_else(|_| b"\0asm\x01\0\0\0".to_vec())
 }
 
-/// Выполняет расшифрованный бандл в изолированной WebAssembly-песочнице
-/// с жёсткими ограничениями по памяти (RAM) и числу инструкций (Fuel).
 pub fn execute_workload_in_sandbox(
-    bundle_bytes: &[u8],
-    request_path: &str,
+    wasm_bytes: &[u8],
+    http_path: &str,
     memory_limit_mb: u32,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    // Обратная совместимость: если внутри контейнера обычный статический HTML — отдаём как есть
-    if !is_wasm_bundle(bundle_bytes) {
-        return Ok(bundle_bytes.to_vec());
-    }
-
+) -> Result<Vec<u8>, String> {
     let mut config = Config::new();
     config.consume_fuel(true);
 
-    let engine = Engine::new(&config)?;
-    // Module::new при включённой фиче "wat" сам принимает и бинарный .wasm, и текстовый WAT
-    let module = Module::new(&engine, bundle_bytes)?;
+    let engine = Engine::new(&config).map_err(|e| format!("Wasm engine init error: {}", e))?;
+    let module = Module::new(&engine, wasm_bytes)
+        .map_err(|e| format!("Invalid Wasm module bytecode: {}", e))?;
 
-    let max_bytes = (memory_limit_mb as usize) * 1024 * 1024;
+    let max_bytes = (memory_limit_mb.max(16) as usize) * 1024 * 1024;
     let limits = StoreLimitsBuilder::new()
         .memory_size(max_bytes)
-        .instances(1)
+        .instances(4)
         .build();
 
     let mut store = Store::new(&engine, SandboxState { limits });
     store.limiter(|state| &mut state.limits);
-    store.set_fuel(500_000)?;
+    store
+        .set_fuel(5_000_000)
+        .map_err(|e| format!("Fuel setup error: {}", e))?;
 
-    let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
+    let linker = Linker::new(&engine);
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .map_err(|e| format!("Wasm instantiation error: {}", e))?;
 
     let memory = instance
         .get_memory(&mut store, "memory")
-        .ok_or("Wasm-модуль не экспортирует линейную память 'memory'")?;
+        .ok_or_else(|| "Wasm module does not export 'memory'".to_string())?;
 
-    let handle_fn = instance
-        .get_typed_func::<(i32, i32), i32>(&mut store, "handle_request")
-        .map_err(|_| "Wasm-модуль не экспортирует функцию 'handle_request(ptr, len) -> len'")?;
+    let path_bytes = http_path.as_bytes();
+    let write_len = path_bytes.len().min(512);
+    memory
+        .write(&mut store, 0, &path_bytes[..write_len])
+        .map_err(|e| format!("Wasm memory write error: {}", e))?;
 
-    let req_bytes = request_path.as_bytes();
-    memory.write(&mut store, 0, req_bytes)?;
+    let handler = instance
+        .get_typed_func::<i32, i64>(&mut store, "handle_http")
+        .map_err(|e| format!("Missing 'handle_http(i32) -> i64' export: {}", e))?;
 
-    let response_len = handle_fn.call(&mut store, (0, req_bytes.len() as i32))? as usize;
+    let packed = handler
+        .call(&mut store, write_len as i32)
+        .map_err(|e| format!("Wasm execution trapped (or fuel exhausted): {}", e))?;
 
-    let mut response_buf = vec![0u8; response_len];
-    memory.read(&mut store, 1024, &mut response_buf)?;
+    let out_offset = ((packed >> 32) & 0xFFFF_FFFF) as usize;
+    let out_len = (packed & 0xFFFF_FFFF) as usize;
 
-    Ok(response_buf)
-}
+    if out_len > max_bytes {
+        return Err("Wasm output exceeds memory quota".to_string());
+    }
 
-/// Возвращает демо-приложение для запуска в изолированной песочнице Wasmtime.
-pub fn build_demo_wasm_app() -> Vec<u8> {
-    let wat = r#"
-        (module
-            (memory (export "memory") 1)
-            (data (i32.const 1024) "<h1>Dynamic Wasm App</h1><p>Request path: ")
-            (data (i32.const 2048) "</p><p>Sandbox: OK</p>")
+    let mut output = vec![0u8; out_len];
+    memory
+        .read(&mut store, out_offset, &mut output)
+        .map_err(|e| format!("Wasm memory read error: {}", e))?;
 
-            (func (export "handle_request") (param $req_ptr i32) (param $req_len i32) (result i32)
-                (memory.copy
-                    (i32.const 1067)
-                    (local.get $req_ptr)
-                    (local.get $req_len)
-                )
-                (memory.copy
-                    (i32.add (i32.const 1067) (local.get $req_len))
-                    (i32.const 2048)
-                    (i32.const 22)
-                )
-                (i32.add (i32.const 65) (local.get $req_len))
-            )
-        )
-    "#;
-
-    wat.as_bytes().to_vec()
+    Ok(output)
 }

@@ -422,7 +422,14 @@ pub async fn run_p2p_node(
                             channel,
                             ..
                         } => {
-                            let response = if signed_pol.verify() {
+                            let allowed_owner = std::env::var("ROOT_OWNER_PUBKEY").ok();
+                            let owner_matches = match &allowed_owner {
+                                Some(expected) => expected.eq_ignore_ascii_case(&signed_pol.owner_pubkey_hex),
+                                None => true,
+                            };
+                            let response = if !owner_matches {
+                                HostRpcResponse::Rejected("Ключ не совпадает с ROOT_OWNER_PUBKEY".to_string())
+                            } else if signed_pol.verify() {
                                 if let Ok(mut pol) = policy_state.lock() {
                                     if signed_pol.policy.policy_version >= pol.policy_version {
                                         *pol = signed_pol.policy.clone();
