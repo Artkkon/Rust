@@ -1,3 +1,4 @@
+mod dashboard;
 mod economy;
 mod identity;
 mod p2p;
@@ -8,27 +9,24 @@ mod telemetry;
 mod workload;
 
 use identity::NodeIdentity;
+use libp2p::identity::Keypair;
 use peers::PeerTable;
-use protocol::{perform_handshake, read_message, send_json, NetMessage, NodeRole};
 use std::env;
-use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
 
-    // Новый режим: шифрованный P2P-узел на libp2p (Noise + Kademlia DHT)
-    // Запуск: cargo run -- p2p <порт> [multiaddr_соседа]
     if args.get(1).map(|s| s.as_str()) == Some("p2p") {
-        let port: u16 = args
-            .get(2)
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(9001);
+        let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(9000);
         let bootstrap = args.get(3).cloned();
         let action = match args.get(4).map(|s| s.as_str()) {
             Some("host-relay") => p2p::NodeAction::HostViaRelay,
             Some("deploy") => p2p::NodeAction::DeployTestApp,
+            Some("deploy-bot") => p2p::NodeAction::DeployBotWithDb,
+            Some("deploy-ai") => p2p::NodeAction::DeployAiJob,
             Some("find") => p2p::NodeAction::FindTestApp,
             Some("gateway") => p2p::NodeAction::GatewayProxy,
             _ => p2p::NodeAction::ListenOnly,
@@ -36,92 +34,110 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let key_file = format!("node_{}.key", port);
 
         let identity = NodeIdentity::load_or_generate(&key_file)?;
-        let keypair = identity.to_libp2p_keypair()?;
+        let keypair: Keypair = identity.to_libp2p_keypair()?;
         let hw = telemetry::NodeResources::collect();
-        println!("[TELEMETRY] Ресурсы узла: CPU {} ядер | RAM свободно {}/{} МБ | Диск свободно {} МБ", hw.cpu_cores, hw.available_ram_mb, hw.total_ram_mb, hw.available_disk_mb);
+        let gpu_label = hw
+            .gpu
+            .as_ref()
+            .map(|g| format!("{} ({}/{} МБ VRAM)", g.model, g.available_vram_mb, g.total_vram_mb))
+            .unwrap_or_else(|| "нет".to_string());
+        println!(
+            "[TELEMETRY] Ресурсы узла: CPU {} ядер | RAM {}/{} МБ | Диск {} МБ | GPU: {}",
+            hw.cpu_cores, hw.available_ram_mb, hw.total_ram_mb, hw.available_disk_mb, gpu_label
+        );
         return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action).await;
     }
 
-    let peer_table = PeerTable::new();
+    let mut peer_table = PeerTable::new();
 
     if args.get(1).map(|s| s.as_str()) == Some("connect") {
         let target_addr = args
             .get(2)
             .cloned()
             .unwrap_or_else(|| "127.0.0.1:9000".to_string());
-        let client_id = Arc::new(NodeIdentity::load_or_generate("client_node.key")?);
-        println!("Подключаемся к узлу {} как {}...", target_addr, client_id.node_id);
 
-        let stream = TcpStream::connect(&target_addr).await?;
-        match perform_handshake(stream, &client_id, NodeRole::Gateway, 0).await {
-            Ok((peer, mut reader, mut writer)) => {
+        let identity = NodeIdentity::load_or_generate("client_node.key")?;
+        println!(
+            "Инициализирован клиентский узел. NodeID: {}",
+            identity.node_id_hex()
+        );
+        println!("Подключаемся к пиру {}...", target_addr);
+
+        let mut stream = TcpStream::connect(&target_addr)?;
+        let hello = protocol::create_signed_hello(&identity, 0);
+        let payload = serde_json::to_vec(&hello)?;
+        stream.write_all(&payload)?;
+
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf)?;
+        let reply: protocol::WireMessage = serde_json::from_slice(&buf[..n])?;
+
+        match protocol::verify_wire_message(&reply) {
+            Ok(()) => {
                 println!(
-                    "УСПЕХ! Удалённый узел: {} (роль: {:?}, порт: {})",
-                    peer.node_id, peer.role, peer.listen_port
+                    "[OK] Криптографическая подпись пира подтверждена! Удалённый NodeID: {}",
+                    reply.sender_node_id
                 );
-
-                send_json(&mut writer, &NetMessage::Ping).await?;
-                if let Ok(Some(reply)) = read_message(&mut reader).await {
-                    println!("Ответ на Ping: {:?}", reply);
-                }
-
-                send_json(&mut writer, &NetMessage::GetPeers).await?;
-                if let Ok(Some(NetMessage::PeersList(peers))) = read_message(&mut reader).await {
-                    println!("Получено пиров от узла: {} шт. -> {:?}", peers.len(), peers);
-                }
+                peer_table.upsert(&reply.sender_node_id, &target_addr);
+                println!("Активных пиров в таблице: {}", peer_table.active_count());
             }
-            Err(e) => eprintln!("Ошибка рукопожатия: {}", e),
+            Err(e) => eprintln!("[ОШИБКА БЕЗОПАСНОСТИ] {}", e),
         }
         return Ok(());
     }
 
-    let listen_port: u16 = 9000;
-    let identity = Arc::new(NodeIdentity::load_or_generate("node.key")?);
-    println!("Инициализация P2P-узла...");
-    println!("Node ID (Public Key): {}", identity.node_id);
-
+    let listen_port = args.get(1).cloned().unwrap_or_else(|| "9000".to_string());
     let bind_addr = format!("0.0.0.0:{}", listen_port);
-    let listener = TcpListener::bind(&bind_addr).await?;
-    println!("Узел слушает входящие соединения на {}", bind_addr);
+    let identity = NodeIdentity::load_or_generate("node.key")?;
 
-    loop {
-        let (socket, peer_addr) = listener.accept().await?;
-        let id_clone = Arc::clone(&identity);
-        let table_clone = peer_table.clone();
+    println!("Узел децентрализованного хостинга запущен.");
+    println!("NodeID (публичный ключ): {}", identity.node_id_hex());
+    println!("Слушаем входящие P2P-подключения на {}...", bind_addr);
 
-        tokio::spawn(async move {
-            match perform_handshake(socket, &id_clone, NodeRole::Host, listen_port).await {
-                Ok((peer, mut reader, mut writer)) => {
-                    let advertised_addr = format!("{}:{}", peer_addr.ip(), peer.listen_port);
-                    table_clone
-                        .upsert(peer.node_id.clone(), advertised_addr.clone(), peer.role.clone())
-                        .await;
+    let listener = TcpListener::bind(&bind_addr)?;
 
-                    println!(
-                        "[+] Авторизован пир {} ({}) | Всего в таблице: {}",
-                        peer.node_id,
-                        advertised_addr,
-                        table_clone.count().await
-                    );
+    for stream in listener.incoming() {
+        match stream {
+            Ok(mut stream) => {
+                let peer_addr = stream
+                    .peer_addr()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|_| "unknown".to_string());
 
-                    while let Ok(Some(msg)) = read_message(&mut reader).await {
-                        match msg {
-                            NetMessage::Ping => {
-                                let _ = send_json(&mut writer, &NetMessage::Pong).await;
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        continue;
+                    }
+                    if let Ok(msg) = serde_json::from_slice::<protocol::WireMessage>(&buf[..n]) {
+                        match protocol::verify_wire_message(&msg) {
+                            Ok(()) => {
+                                println!(
+                                    "[+] Входящее рукопожатие от {} (NodeID: {})",
+                                    peer_addr, msg.sender_node_id
+                                );
+                                peer_table.upsert(&msg.sender_node_id, &peer_addr);
+                                let reply = protocol::create_signed_hello(
+                                    &identity,
+                                    listen_port.parse().unwrap_or(9000),
+                                );
+                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                    let _ = stream.write_all(&reply_bytes);
+                                }
                             }
-                            NetMessage::GetPeers => {
-                                let known = table_clone.get_all_except(&peer.node_id).await;
-                                let _ = send_json(&mut writer, &NetMessage::PeersList(known)).await;
+                            Err(e) => {
+                                eprintln!(
+                                    "[!] Отклонено сообщение от {} (неверная подпись): {}",
+                                    peer_addr, e
+                                );
                             }
-                            _ => {}
                         }
                     }
-                    println!("[*] Пир {} отключился", peer.node_id);
-                }
-                Err(e) => {
-                    println!("[-] Отклонено подключение от {}: {}", peer_addr, e);
                 }
             }
-        });
+            Err(e) => eprintln!("Ошибка входящего соединения: {}", e),
+        }
     }
+
+    Ok(())
 }

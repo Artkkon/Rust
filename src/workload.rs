@@ -7,40 +7,46 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-/// Тип размещаемого продукта арендатора
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum WorkloadKind {
-    /// Классическое веб-приложение / API (запуск по запросу через HTTP-шлюз)
-    WebApp,
-    /// Фоновый воркер или Telegram-бот (постоянный цикл + исходящие запросы)
-    TelegramBot,
-    /// Приложение с базой данных (требует синхронизации encrypted_state между репликами)
-    StatefulService,
+pub enum ExecutionMode {
+    OnDemandHttp,
+    AlwaysOnWorker,
+    ScheduledCron { interval_secs: u64 },
+    AiInferenceJob { engine: String },
 }
 
-/// Зашифрованный контейнер приложения и его базы данных.
-/// Хост хранит оба блоба вслепую и не имеет доступа ни к коду, ни к записям БД.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadCapabilities {
+    pub execution_mode: ExecutionMode,
+    pub allow_inbound_http: bool,
+    pub allow_outbound_net: bool,
+    pub stateful_db: bool,
+    pub required_vram_mb: u32,
+}
+
+impl Default for WorkloadCapabilities {
+    fn default() -> Self {
+        Self {
+            execution_mode: ExecutionMode::OnDemandHttp,
+            allow_inbound_http: true,
+            allow_outbound_net: false,
+            stateful_db: false,
+            required_vram_mb: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealedWorkload {
-    /// Слепой тег для поиска в Kademlia DHT
     pub rendezvous_key: [u8; 32],
-    /// Уникальный ID слота на диске хоста
     pub blind_slot_id: String,
-    /// Тип продукта (веб, бот, сервис с БД)
-    pub kind: WorkloadKind,
-    /// Целевое количество реплик в сети (например, 2 или 3)
+    pub capabilities: WorkloadCapabilities,
     pub replication_factor: u8,
-    /// Счётчик версий базы данных (растёт при каждом изменении state)
     pub state_seq: u64,
-    /// Одноразовый вектор инициализации для кода
     pub nonce: [u8; 12],
-    /// Зашифрованный Wasm-код приложения
     pub ciphertext: Vec<u8>,
-    /// Вектор инициализации для снимка БД (если есть состояние)
     pub state_nonce: Option<[u8; 12]>,
-    /// Зашифрованный снимок/дельта базы данных (синхронизируется между репликами)
     pub encrypted_state: Option<Vec<u8>>,
-    /// Лимит RAM в мегабайтах
     pub memory_limit_mb: u32,
 }
 
@@ -58,10 +64,10 @@ impl SealedWorkload {
         plaintext_payload: &[u8],
         memory_limit_mb: u32,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::seal_typed_workload(
+        Self::seal_with_capabilities(
             tenant_master_key,
             epoch_salt,
-            WorkloadKind::WebApp,
+            WorkloadCapabilities::default(),
             2,
             plaintext_payload,
             None,
@@ -69,10 +75,10 @@ impl SealedWorkload {
         )
     }
 
-    pub fn seal_typed_workload(
+    pub fn seal_with_capabilities(
         tenant_master_key: &[u8; 32],
         epoch_salt: &[u8],
-        kind: WorkloadKind,
+        capabilities: WorkloadCapabilities,
         replication_factor: u8,
         plaintext_payload: &[u8],
         initial_db_state: Option<&[u8]>,
@@ -106,7 +112,7 @@ impl SealedWorkload {
         Ok(Self {
             rendezvous_key,
             blind_slot_id,
-            kind,
+            capabilities,
             replication_factor: replication_factor.max(1),
             state_seq: if encrypted_state.is_some() { 1 } else { 0 },
             nonce: nonce_bytes,
@@ -128,7 +134,6 @@ impl SealedWorkload {
             .map_err(|e| format!("Ошибка расшифровки контейнера: {:?}", e).into())
     }
 
-    /// Расшифровывает актуальное состояние базы данных (если сервис stateful)
     pub fn unseal_db_state(
         &self,
         tenant_master_key: &[u8; 32],
@@ -145,7 +150,6 @@ impl SealedWorkload {
         }
     }
 
-    /// Применяет новое зашифрованное обновление БД от лидера, если версия state_seq новее
     pub fn apply_replicated_state_update(
         &mut self,
         new_seq: u64,
