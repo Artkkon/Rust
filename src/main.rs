@@ -12,7 +12,14 @@ use std::env;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let args: Vec<String> = env::args().collect();
+    let raw_args: Vec<String> = env::args().collect();
+    let args: Vec<String> = if raw_args.len() == 1 {
+        let mut defaults = vec![raw_args[0].clone(), "p2p".to_string(), "9001".to_string()];
+        if let Ok(boot) = env::var("DECENTRALHOST_BOOTSTRAP") {
+            if !boot.trim().is_empty() { defaults.push(boot.trim().to_string()); }
+        }
+        defaults
+    } else { raw_args };
 
     if args.get(1).map(|s| s.as_str()) == Some("p2p") {
         let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(9000);
