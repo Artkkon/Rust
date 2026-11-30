@@ -54,14 +54,13 @@ pub fn apply_policy_query(query: &str, policy_state: &Arc<Mutex<EconomicPolicy>>
     }
 
     if let Ok(mut pol) = policy_state.lock() {
-        let _ = pol.update_rates(
-            storage.unwrap_or(pol.price_per_mb_storage),
-            bw.unwrap_or(pol.price_per_mb_bandwidth),
-            ram.unwrap_or(pol.price_per_mb_ram),
-            vram.unwrap_or(pol.price_per_mb_vram),
-            gpu_sec.unwrap_or(pol.price_per_gpu_second),
-            fee_bps.unwrap_or(pol.protocol_fee_bps),
-        );
+        let cur_storage = storage.unwrap_or(pol.price_per_mb_storage);
+        let cur_bw = bw.unwrap_or(pol.price_per_mb_bandwidth);
+        let cur_ram = ram.unwrap_or(pol.price_per_mb_ram);
+        let cur_vram = vram.unwrap_or(pol.price_per_mb_vram);
+        let cur_gpu = gpu_sec.unwrap_or(pol.price_per_gpu_second);
+        let cur_fee = fee_bps.unwrap_or(pol.protocol_fee_bps);
+        let _ = pol.update_rates(cur_storage, cur_bw, cur_ram, cur_vram, cur_gpu, cur_fee);
     }
 }
 
