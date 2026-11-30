@@ -1,0 +1,54 @@
+name: Build Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary (Linux)
+        run: cargo build --release
+      - name: Package Linux archive
+        run: |
+          mkdir -p dist-linux
+          cp target/release/rust dist-linux/decentralhost
+          cp install.sh dist-linux/
+          chmod +x dist-linux/install.sh
+          tar -czf decentralhost-linux-x86_64.tar.gz -C dist-linux .
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary (Windows)
+        run: cargo build --release
+      - name: Package Windows archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          Copy-Item target/release/rust.exe dist-windows/decentralhost.exe
+          Copy-Item install-windows.ps1 dist-windows/
+          Compress-Archive -Path dist-windows\* -DestinationPath decentralhost-windows-x86_64.zip -Force
+
+  publish-release:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+      - name: Upload Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            **/*.tar.gz
+            **/*.zip
