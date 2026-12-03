@@ -37,7 +37,7 @@ impl TeePolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TeePlatform {
     IntelSgx,
     IntelTdx,
@@ -61,7 +61,7 @@ impl fmt::Display for TeePlatform {
 
 /// Opaque evidence returned by a platform-specific collector.
 /// The bytes must be treated as untrusted until verified.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttestationEvidence {
     pub platform: TeePlatform,
     pub quote: Vec<u8>,
@@ -124,6 +124,7 @@ struct PendingChallenge {
 /// In-memory, single-use challenge registry. A production deployment must
 /// keep this registry alive for the full handshake and apply resource limits.
 pub struct AttestationChallengeStore {
+    max_pending: usize,
     pending: Mutex<HashMap<[u8; 32], PendingChallenge>>,
 }
 
@@ -135,7 +136,12 @@ impl Default for AttestationChallengeStore {
 
 impl AttestationChallengeStore {
     pub fn new() -> Self {
+        Self::with_capacity(1024)
+    }
+
+    pub fn with_capacity(max_pending: usize) -> Self {
         Self {
+            max_pending: max_pending.max(1),
             pending: Mutex::new(HashMap::new()),
         }
     }
@@ -165,6 +171,10 @@ impl AttestationChallengeStore {
             .pending
             .lock()
             .map_err(|_| "Attestation challenge registry is poisoned".to_string())?;
+        registry.retain(|_, challenge| challenge.expires_at > now);
+        if registry.len() >= self.max_pending {
+            return Err("Attestation challenge capacity reached".to_string());
+        }
         let nonce = loop {
             let mut candidate = [0u8; 32];
             OsRng.fill_bytes(&mut candidate);
@@ -187,6 +197,40 @@ impl AttestationChallengeStore {
         })
     }
 
+    /// Validate and consume a challenge exactly once.
+    pub fn consume(
+        &self,
+        challenge: &AttestationChallenge,
+        responder_peer_id: &str,
+        now: SystemTime,
+    ) -> Result<AttestationBinding, String> {
+        if responder_peer_id != challenge.peer_id {
+            return Err("Attestation response came from an unexpected peer".to_string());
+        }
+
+        let mut registry = self
+            .pending
+            .lock()
+            .map_err(|_| "Attestation challenge registry is poisoned".to_string())?;
+        let entry = registry.get(&challenge.nonce).ok_or_else(|| {
+            "Attestation challenge is unknown or already consumed".to_string()
+        })?;
+
+        if entry.peer_id != challenge.peer_id {
+            return Err("Attestation challenge peer identity mismatch".to_string());
+        }
+        if entry.expires_at <= now {
+            registry.remove(&challenge.nonce);
+            return Err("Attestation challenge has expired".to_string());
+        }
+
+        registry.remove(&challenge.nonce);
+        Ok(AttestationBinding {
+            nonce: challenge.nonce,
+            peer_id: challenge.peer_id.clone(),
+        })
+    }
+
     /// Consumes a valid challenge before calling the verifier, preventing
     /// concurrent or subsequent replay attempts even if verification fails.
     pub fn verify_response(
@@ -197,35 +241,13 @@ impl AttestationChallengeStore {
         verifier: &dyn AttestationVerifier,
         now: SystemTime,
     ) -> Result<VerifiedAttestation, String> {
-        if responder_peer_id != challenge.peer_id {
-            return Err("Attestation response came from an unexpected peer".to_string());
-        }
-
-        {
-            let mut registry = self
-                .pending
-                .lock()
-                .map_err(|_| "Attestation challenge registry is poisoned".to_string())?;
-            let entry = registry.get(&challenge.nonce).ok_or_else(|| {
-                "Attestation challenge is unknown or already consumed".to_string()
-            })?;
-
-            if entry.peer_id != challenge.peer_id {
-                return Err("Attestation challenge peer identity mismatch".to_string());
-            }
-            if entry.expires_at <= now {
-                registry.remove(&challenge.nonce);
-                return Err("Attestation challenge has expired".to_string());
-            }
-
-            registry.remove(&challenge.nonce);
-        };
+        let binding = self.consume(challenge, responder_peer_id, now)?;
 
         verifier.verify(
             evidence,
             &AttestationBinding {
-                nonce: challenge.nonce,
-                peer_id: challenge.peer_id.clone(),
+                nonce: binding.nonce,
+                peer_id: binding.peer_id,
             },
         )
     }
@@ -496,6 +518,19 @@ mod tests {
             .verify_response(&challenge, "peer-a", &evidence, &UnavailableVerifier, now)
             .is_err());
         assert_eq!(store.pending_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn challenge_store_enforces_capacity_and_prunes_expired_entries() {
+        let store = AttestationChallengeStore::with_capacity(1);
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let first = store.issue("peer-a", Duration::from_secs(1), now).unwrap();
+        assert!(store.issue("peer-b", Duration::from_secs(1), now).is_err());
+        let next = store
+            .issue("peer-b", Duration::from_secs(10), now + Duration::from_secs(1))
+            .unwrap();
+        assert_ne!(first.nonce, next.nonce);
+        assert_eq!(store.pending_count().unwrap(), 1);
     }
 
     #[test]
