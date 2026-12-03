@@ -220,9 +220,7 @@ impl AttestationChallengeStore {
             }
 
             registry.remove(&challenge.nonce);
-            entry.expires_at
         };
-        let _ = pending;
 
         verifier.verify(
             evidence,
