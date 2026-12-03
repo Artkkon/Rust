@@ -99,7 +99,6 @@ impl AttestationVerifier for UnavailableVerifier {
     }
 }
 
-
 /// Public challenge sent to a candidate host. The nonce must be included in
 /// the platform quote's report data by a real platform-specific collector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,7 +201,7 @@ impl AttestationChallengeStore {
             return Err("Attestation response came from an unexpected peer".to_string());
         }
 
-        let pending = {
+        {
             let mut registry = self
                 .pending
                 .lock()
@@ -250,21 +249,27 @@ pub fn evaluate_admission(
     evidence: Option<&AttestationEvidence>,
     verifier: &dyn AttestationVerifier,
 ) -> Result<AdmissionDecision, String> {
+    evaluate_admission_with_binding(policy, evidence, None, verifier)
+}
+
+/// Evaluate evidence only when it is tied to a live, peer-bound challenge.
+/// The compatibility wrapper above intentionally cannot verify supplied
+/// evidence because it has no trustworthy nonce or peer identity.
+pub fn evaluate_admission_with_binding(
+    policy: TeePolicy,
+    evidence: Option<&AttestationEvidence>,
+    binding: Option<&AttestationBinding>,
+    verifier: &dyn AttestationVerifier,
+) -> Result<AdmissionDecision, String> {
     if policy == TeePolicy::Disabled {
         return Ok(AdmissionDecision::AllowedWithoutAttestation);
     }
 
-    let verification = evidence
-        .ok_or_else(|| "No TEE attestation evidence was provided".to_string())
-        .and_then(|item| {
-            verifier.verify(
-                item,
-                &AttestationBinding {
-                    nonce: [0; 32],
-                    peer_id: String::new(),
-                },
-            )
-        });
+    let verification = match (evidence, binding) {
+        (Some(item), Some(binding)) => verifier.verify(item, binding),
+        (Some(_), None) => Err("TEE evidence requires a live challenge binding".to_string()),
+        (None, _) => Err("No TEE attestation evidence was provided".to_string()),
+    };
 
     match verification {
         Ok(attestation) => Ok(AdmissionDecision::AllowedWithAttestation(attestation)),
@@ -345,7 +350,15 @@ mod tests {
             collateral: vec![4, 5, 6],
         };
         assert!(matches!(
-            evaluate_admission(TeePolicy::Required, Some(&evidence), &AcceptingVerifier),
+            evaluate_admission_with_binding(
+                TeePolicy::Required,
+                Some(&evidence),
+                Some(&AttestationBinding {
+                    nonce: [7; 32],
+                    peer_id: "peer-a".to_string(),
+                }),
+                &AcceptingVerifier,
+            ),
             Ok(AdmissionDecision::AllowedWithAttestation(_))
         ));
     }
@@ -358,7 +371,15 @@ mod tests {
             collateral: vec![4, 5, 6],
         };
 
-        let result = evaluate_admission(TeePolicy::Required, Some(&evidence), &RejectingVerifier);
+        let result = evaluate_admission_with_binding(
+            TeePolicy::Required,
+            Some(&evidence),
+            Some(&AttestationBinding {
+                nonce: [7; 32],
+                peer_id: "peer-a".to_string(),
+            }),
+            &RejectingVerifier,
+        );
 
         assert_eq!(
             result,
@@ -375,7 +396,15 @@ mod tests {
         };
 
         assert_eq!(
-            evaluate_admission(TeePolicy::Preferred, Some(&evidence), &RejectingVerifier),
+            evaluate_admission_with_binding(
+                TeePolicy::Preferred,
+                Some(&evidence),
+                Some(&AttestationBinding {
+                    nonce: [7; 32],
+                    peer_id: "peer-a".to_string(),
+                }),
+                &RejectingVerifier,
+            ),
             Ok(AdmissionDecision::AllowedWithoutAttestation)
         );
     }
