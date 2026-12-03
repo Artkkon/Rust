@@ -509,8 +509,7 @@ pub async fn run_p2p_node(
                                         }
                                     }
                                     Err(e) => HostRpcResponse::Rejected(e.to_string()),
-                                },
-                                    ),
+                                }
                                 }
                             };
 
