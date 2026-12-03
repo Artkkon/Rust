@@ -126,6 +126,14 @@ pub fn check_node_admission() -> Result<AdmissionDecision, String> {
 mod tests {
     use super::*;
 
+    struct RejectingVerifier;
+
+    impl AttestationVerifier for RejectingVerifier {
+        fn verify(&self, _evidence: &AttestationEvidence) -> Result<VerifiedAttestation, String> {
+            Err("test signature verification failed".to_string())
+        }
+    }
+
     struct AcceptingVerifier;
 
     impl AttestationVerifier for AcceptingVerifier {
@@ -170,5 +178,57 @@ mod tests {
             evaluate_admission(TeePolicy::Required, Some(&evidence), &AcceptingVerifier),
             Ok(AdmissionDecision::AllowedWithAttestation(_))
         ));
+    }
+
+    #[test]
+    fn required_policy_rejects_unverifiable_evidence() {
+        let evidence = AttestationEvidence {
+            platform: TeePlatform::AmdSevSnp,
+            quote: vec![1, 2, 3],
+            collateral: vec![4, 5, 6],
+        };
+
+        let result = evaluate_admission(
+            TeePolicy::Required,
+            Some(&evidence),
+            &RejectingVerifier,
+        );
+
+        assert_eq!(
+            result,
+            Err("TEE attestation is required but could not be verified: test signature verification failed".to_string())
+        );
+    }
+
+    #[test]
+    fn preferred_policy_falls_back_when_evidence_is_unverifiable() {
+        let evidence = AttestationEvidence {
+            platform: TeePlatform::ArmRealm,
+            quote: vec![1, 2, 3],
+            collateral: vec![4, 5, 6],
+        };
+
+        assert_eq!(
+            evaluate_admission(
+                TeePolicy::Preferred,
+                Some(&evidence),
+                &RejectingVerifier,
+            ),
+            Ok(AdmissionDecision::AllowedWithoutAttestation)
+        );
+    }
+
+    #[test]
+    fn unavailable_verifier_never_accepts_evidence() {
+        let evidence = AttestationEvidence {
+            platform: TeePlatform::IntelSgx,
+            quote: vec![1, 2, 3],
+            collateral: vec![4, 5, 6],
+        };
+
+        assert_eq!(
+            UnavailableVerifier.verify(&evidence),
+            Err("TEE verifier is not configured on this node".to_string())
+        );
     }
 }
