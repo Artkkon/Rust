@@ -212,9 +212,9 @@ impl AttestationChallengeStore {
             .pending
             .lock()
             .map_err(|_| "Attestation challenge registry is poisoned".to_string())?;
-        let entry = registry.get(&challenge.nonce).ok_or_else(|| {
-            "Attestation challenge is unknown or already consumed".to_string()
-        })?;
+        let entry = registry
+            .get(&challenge.nonce)
+            .ok_or_else(|| "Attestation challenge is unknown or already consumed".to_string())?;
 
         if entry.peer_id != challenge.peer_id {
             return Err("Attestation challenge peer identity mismatch".to_string());
@@ -527,7 +527,11 @@ mod tests {
         let first = store.issue("peer-a", Duration::from_secs(1), now).unwrap();
         assert!(store.issue("peer-b", Duration::from_secs(1), now).is_err());
         let next = store
-            .issue("peer-b", Duration::from_secs(10), now + Duration::from_secs(1))
+            .issue(
+                "peer-b",
+                Duration::from_secs(10),
+                now + Duration::from_secs(1),
+            )
             .unwrap();
         assert_ne!(first.nonce, next.nonce);
         assert_eq!(store.pending_count().unwrap(), 1);
