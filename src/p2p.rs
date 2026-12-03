@@ -4,6 +4,7 @@ use crate::dashboard::{
 use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
+use crate::tee;
 use crate::workload::{ExecutionMode, SealedWorkload, WorkloadCapabilities};
 use ed25519_dalek::SigningKey;
 use futures::StreamExt;
@@ -463,7 +464,11 @@ pub async fn run_p2p_node(
                             );
 
                             let hw = NodeResources::collect();
-                            let response = match hw.can_host_workload(
+                            let response = match tee::check_node_admission() {
+                                Err(reason) => HostRpcResponse::Rejected(reason),
+                                Ok(decision) => {
+                                    println!("[TEE] Node admission policy: {:?}", decision);
+                                    match hw.can_host_workload(
                                 workload.memory_limit_mb,
                                 workload.capabilities.required_vram_mb,
                                 workload.ciphertext.len(),
@@ -505,6 +510,8 @@ pub async fn run_p2p_node(
                                     }
                                     Err(e) => HostRpcResponse::Rejected(e.to_string()),
                                 },
+                                    ),
+                                }
                             };
 
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
