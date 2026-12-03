@@ -4,7 +4,13 @@
 //! Platform discovery and evidence collection must be supplied by a trusted
 //! platform-specific provider before a node can satisfy the Required policy.
 
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeePolicy {
@@ -72,7 +78,11 @@ pub struct VerifiedAttestation {
 /// Implementations must validate signatures, certificate chains, revocation,
 /// TCB status, report data binding, and the expected workload measurement.
 pub trait AttestationVerifier: Send + Sync {
-    fn verify(&self, evidence: &AttestationEvidence) -> Result<VerifiedAttestation, String>;
+    fn verify(
+        &self,
+        evidence: &AttestationEvidence,
+        binding: &AttestationBinding,
+    ) -> Result<VerifiedAttestation, String>;
 }
 
 /// Placeholder until platform-specific collectors and vendor collateral
@@ -80,8 +90,154 @@ pub trait AttestationVerifier: Send + Sync {
 pub struct UnavailableVerifier;
 
 impl AttestationVerifier for UnavailableVerifier {
-    fn verify(&self, _evidence: &AttestationEvidence) -> Result<VerifiedAttestation, String> {
+    fn verify(
+        &self,
+        _evidence: &AttestationEvidence,
+        _binding: &AttestationBinding,
+    ) -> Result<VerifiedAttestation, String> {
         Err("TEE verifier is not configured on this node".to_string())
+    }
+}
+
+
+/// Public challenge sent to a candidate host. The nonce must be included in
+/// the platform quote's report data by a real platform-specific collector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestationChallenge {
+    pub nonce: [u8; 32],
+    pub peer_id: String,
+    pub expires_at_unix_secs: u64,
+}
+
+/// Values that a hardware verifier must confirm are cryptographically bound
+/// to the attestation report. A verifier must not merely compare caller input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestationBinding {
+    pub nonce: [u8; 32],
+    pub peer_id: String,
+}
+
+struct PendingChallenge {
+    peer_id: String,
+    expires_at: SystemTime,
+}
+
+/// In-memory, single-use challenge registry. A production deployment must
+/// keep this registry alive for the full handshake and apply resource limits.
+pub struct AttestationChallengeStore {
+    pending: Mutex<HashMap<[u8; 32], PendingChallenge>>,
+}
+
+impl Default for AttestationChallengeStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AttestationChallengeStore {
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn issue(
+        &self,
+        peer_id: impl Into<String>,
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Result<AttestationChallenge, String> {
+        if ttl.is_zero() {
+            return Err("Attestation challenge TTL must be greater than zero".to_string());
+        }
+        let peer_id = peer_id.into();
+        if peer_id.trim().is_empty() {
+            return Err("Attestation challenge requires a peer identity".to_string());
+        }
+        let expires_at = now
+            .checked_add(ttl)
+            .ok_or_else(|| "Attestation challenge expiry is out of range".to_string())?;
+        let expires_at_unix_secs = expires_at
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "Attestation challenge time predates Unix epoch".to_string())?
+            .as_secs();
+
+        let mut registry = self
+            .pending
+            .lock()
+            .map_err(|_| "Attestation challenge registry is poisoned".to_string())?;
+        let nonce = loop {
+            let mut candidate = [0u8; 32];
+            OsRng.fill_bytes(&mut candidate);
+            if !registry.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        registry.insert(
+            nonce,
+            PendingChallenge {
+                peer_id: peer_id.clone(),
+                expires_at,
+            },
+        );
+
+        Ok(AttestationChallenge {
+            nonce,
+            peer_id,
+            expires_at_unix_secs,
+        })
+    }
+
+    /// Consumes a valid challenge before calling the verifier, preventing
+    /// concurrent or subsequent replay attempts even if verification fails.
+    pub fn verify_response(
+        &self,
+        challenge: &AttestationChallenge,
+        responder_peer_id: &str,
+        evidence: &AttestationEvidence,
+        verifier: &dyn AttestationVerifier,
+        now: SystemTime,
+    ) -> Result<VerifiedAttestation, String> {
+        if responder_peer_id != challenge.peer_id {
+            return Err("Attestation response came from an unexpected peer".to_string());
+        }
+
+        let pending = {
+            let mut registry = self
+                .pending
+                .lock()
+                .map_err(|_| "Attestation challenge registry is poisoned".to_string())?;
+            let entry = registry
+                .get(&challenge.nonce)
+                .ok_or_else(|| "Attestation challenge is unknown or already consumed".to_string())?;
+
+            if entry.peer_id != challenge.peer_id {
+                return Err("Attestation challenge peer identity mismatch".to_string());
+            }
+            if entry.expires_at <= now {
+                registry.remove(&challenge.nonce);
+                return Err("Attestation challenge has expired".to_string());
+            }
+
+            registry.remove(&challenge.nonce);
+            entry.expires_at
+        };
+        let _ = pending;
+
+        verifier.verify(
+            evidence,
+            &AttestationBinding {
+                nonce: challenge.nonce,
+                peer_id: challenge.peer_id.clone(),
+            },
+        )
+    }
+
+    pub fn pending_count(&self) -> Result<usize, String> {
+        self.pending
+            .lock()
+            .map(|registry| registry.len())
+            .map_err(|_| "Attestation challenge registry is poisoned".to_string())
     }
 }
 
@@ -102,7 +258,15 @@ pub fn evaluate_admission(
 
     let verification = evidence
         .ok_or_else(|| "No TEE attestation evidence was provided".to_string())
-        .and_then(|item| verifier.verify(item));
+        .and_then(|item| {
+            verifier.verify(
+                item,
+                &AttestationBinding {
+                    nonce: [0; 32],
+                    peer_id: String::new(),
+                },
+            )
+        });
 
     match verification {
         Ok(attestation) => Ok(AdmissionDecision::AllowedWithAttestation(attestation)),
@@ -129,7 +293,11 @@ mod tests {
     struct RejectingVerifier;
 
     impl AttestationVerifier for RejectingVerifier {
-        fn verify(&self, _evidence: &AttestationEvidence) -> Result<VerifiedAttestation, String> {
+        fn verify(
+            &self,
+            _evidence: &AttestationEvidence,
+            _binding: &AttestationBinding,
+        ) -> Result<VerifiedAttestation, String> {
             Err("test signature verification failed".to_string())
         }
     }
@@ -137,7 +305,11 @@ mod tests {
     struct AcceptingVerifier;
 
     impl AttestationVerifier for AcceptingVerifier {
-        fn verify(&self, evidence: &AttestationEvidence) -> Result<VerifiedAttestation, String> {
+        fn verify(
+            &self,
+            evidence: &AttestationEvidence,
+            _binding: &AttestationBinding,
+        ) -> Result<VerifiedAttestation, String> {
             Ok(VerifiedAttestation {
                 platform: evidence.platform,
                 measurement: "test-measurement".to_string(),
@@ -210,6 +382,102 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn challenge_uses_unique_random_nonces_and_is_peer_bound() {
+        let store = AttestationChallengeStore::new();
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let first = store.issue("peer-a", Duration::from_secs(30), now).unwrap();
+        let second = store.issue("peer-a", Duration::from_secs(30), now).unwrap();
+        assert_ne!(first.nonce, second.nonce);
+        assert_eq!(first.peer_id, "peer-a");
+        assert_eq!(first.expires_at_unix_secs, 1_800_000_030);
+        assert_eq!(store.pending_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn challenge_rejects_wrong_peer_without_consuming_it() {
+        let store = AttestationChallengeStore::new();
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let challenge = store.issue("peer-a", Duration::from_secs(30), now).unwrap();
+        let evidence = AttestationEvidence {
+            platform: TeePlatform::IntelTdx,
+            quote: vec![1],
+            collateral: vec![2],
+        };
+        assert_eq!(
+            store.verify_response(&challenge, "peer-b", &evidence, &AcceptingVerifier, now),
+            Err("Attestation response came from an unexpected peer".to_string())
+        );
+        assert_eq!(store.pending_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn challenge_rejects_expired_response() {
+        let store = AttestationChallengeStore::new();
+        let issued = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let challenge = store.issue("peer-a", Duration::from_secs(5), issued).unwrap();
+        let evidence = AttestationEvidence {
+            platform: TeePlatform::AmdSevSnp,
+            quote: vec![1],
+            collateral: vec![2],
+        };
+        assert_eq!(
+            store.verify_response(
+                &challenge,
+                "peer-a",
+                &evidence,
+                &AcceptingVerifier,
+                issued + Duration::from_secs(5),
+            ),
+            Err("Attestation challenge has expired".to_string())
+        );
+        assert_eq!(store.pending_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn challenge_is_single_use_even_after_successful_verification() {
+        let store = AttestationChallengeStore::new();
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let challenge = store.issue("peer-a", Duration::from_secs(30), now).unwrap();
+        let evidence = AttestationEvidence {
+            platform: TeePlatform::ArmRealm,
+            quote: vec![1],
+            collateral: vec![2],
+        };
+        assert!(store
+            .verify_response(&challenge, "peer-a", &evidence, &AcceptingVerifier, now)
+            .is_ok());
+        assert_eq!(
+            store.verify_response(&challenge, "peer-a", &evidence, &AcceptingVerifier, now),
+            Err("Attestation challenge is unknown or already consumed".to_string())
+        );
+    }
+
+    #[test]
+    fn challenge_is_consumed_when_verification_fails() {
+        let store = AttestationChallengeStore::new();
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let challenge = store.issue("peer-a", Duration::from_secs(30), now).unwrap();
+        let evidence = AttestationEvidence {
+            platform: TeePlatform::IntelSgx,
+            quote: vec![1],
+            collateral: vec![2],
+        };
+        assert!(store
+            .verify_response(&challenge, "peer-a", &evidence, &UnavailableVerifier, now)
+            .is_err());
+        assert_eq!(store.pending_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn challenge_rejects_zero_ttl_and_empty_peer() {
+        let store = AttestationChallengeStore::new();
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert!(store.issue("peer-a", Duration::ZERO, now).is_err());
+        assert!(store.issue(" ", Duration::from_secs(1), now).is_err());
+    }
+
     #[test]
     fn unavailable_verifier_never_accepts_evidence() {
         let evidence = AttestationEvidence {
@@ -219,7 +487,13 @@ mod tests {
         };
 
         assert_eq!(
-            UnavailableVerifier.verify(&evidence),
+            UnavailableVerifier.verify(
+                &evidence,
+                &AttestationBinding {
+                    nonce: [0; 32],
+                    peer_id: "peer-a".to_string(),
+                },
+            ),
             Err("TEE verifier is not configured on this node".to_string())
         );
     }
