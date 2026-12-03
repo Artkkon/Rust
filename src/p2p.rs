@@ -19,14 +19,17 @@ use libp2p::{
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
+    AttestationProbe {
+        challenge: tee::AttestationChallenge,
+    },
     DeploySealed(SealedWorkload),
     FetchSealed {
         blind_slot_id: String,
@@ -42,6 +45,10 @@ pub enum HostRpcRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcResponse {
+    AttestationProbeResult {
+        challenge: tee::AttestationChallenge,
+        evidence: Option<tee::AttestationEvidence>,
+    },
     Deployed {
         blind_slot_id: String,
         stored_bytes: usize,
@@ -232,6 +239,10 @@ pub async fn run_p2p_node(
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InternalCommand>();
     let mut connected_peers: HashSet<PeerId> = HashSet::new();
+    let tee_policy = tee::TeePolicy::from_env();
+    let challenge_store = tee::AttestationChallengeStore::new();
+    let mut admitted_peers: HashSet<PeerId> = HashSet::new();
+    let mut pending_deployments: HashMap<PeerId, Vec<SealedWorkload>> = HashMap::new();
     let mut action_triggered = false;
     let mut relay_listening = false;
     let mut pending_fetch_peers: HashSet<PeerId> = HashSet::new();
@@ -271,10 +282,21 @@ pub async fn run_p2p_node(
                                 connected_peers.len()
                             );
                             for peer in &connected_peers {
-                                swarm.behaviour_mut().rpc.send_request(
-                                    peer,
-                                    HostRpcRequest::DeploySealed(workload.clone()),
-                                );
+                                if tee_policy == tee::TeePolicy::Disabled || admitted_peers.contains(peer) {
+                                    swarm.behaviour_mut().rpc.send_request(
+                                        peer,
+                                        HostRpcRequest::DeploySealed(workload.clone()),
+                                    );
+                                } else {
+                                    pending_deployments
+                                        .entry(*peer)
+                                        .or_default()
+                                        .push(workload.clone());
+                                    println!(
+                                        "[TEE] Размещение у {} отложено до завершения admission handshake",
+                                        peer
+                                    );
+                                }
                             }
                         }
                     }
@@ -287,6 +309,26 @@ pub async fn run_p2p_node(
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         connected_peers.insert(peer_id);
+                        if tee_policy == tee::TeePolicy::Disabled {
+                            admitted_peers.insert(peer_id);
+                        } else {
+                            match challenge_store.issue(
+                                peer_id.to_string(),
+                                Duration::from_secs(20),
+                                SystemTime::now(),
+                            ) {
+                                Ok(challenge) => {
+                                    swarm.behaviour_mut().rpc.send_request(
+                                        &peer_id,
+                                        HostRpcRequest::AttestationProbe { challenge },
+                                    );
+                                    println!("[TEE] Запрошено подтверждение узла {}", peer_id);
+                                }
+                                Err(reason) => {
+                                    eprintln!("[TEE] Не удалось начать admission handshake с {}: {}", peer_id, reason);
+                                }
+                            }
+                        }
                         let remote = endpoint.get_remote_address().clone();
                         println!(
                             "[+] Шифрованный канал Noise установлен с {} ({})",
@@ -388,14 +430,21 @@ pub async fn run_p2p_node(
                                 sealed.replication_factor,
                                 &sealed.blind_slot_id[..16]
                             );
-                            swarm
-                                .behaviour_mut()
-                                .rpc
-                                .send_request(&peer_id, HostRpcRequest::DeploySealed(sealed));
+                            if tee_policy == tee::TeePolicy::Disabled || admitted_peers.contains(&peer_id) {
+                                swarm
+                                    .behaviour_mut()
+                                    .rpc
+                                    .send_request(&peer_id, HostRpcRequest::DeploySealed(sealed));
+                            } else {
+                                pending_deployments.entry(peer_id).or_default().push(sealed);
+                                println!("[TEE] Запуск workload для {} ожидает admission handshake", peer_id);
+                            }
                         }
                     }
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         connected_peers.remove(&peer_id);
+                        admitted_peers.remove(&peer_id);
+                        pending_deployments.remove(&peer_id);
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::RelayClient(event)) => {
                         println!("[RELAY-CLIENT] Событие ретрансляции: {:?}", event);
@@ -418,6 +467,28 @@ pub async fn run_p2p_node(
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
                         request_response::Event::Message { peer, message },
                     )) => match message {
+                        request_response::Message::Request {
+                            request: HostRpcRequest::AttestationProbe { challenge },
+                            channel,
+                            ..
+                        } => {
+                            let response = if challenge.peer_id == local_peer_id.to_string()
+                                && challenge.expires_at_unix_secs >= SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs()
+                            {
+                                HostRpcResponse::AttestationProbeResult {
+                                    challenge,
+                                    evidence: None,
+                                }
+                            } else {
+                                HostRpcResponse::Rejected(
+                                    "TEE challenge identity mismatch or expiry".to_string(),
+                                )
+                            };
+                            let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
+                        }
                         request_response::Message::Request {
                             request: HostRpcRequest::BroadcastEconomicPolicy(signed_pol),
                             channel,
@@ -610,6 +681,40 @@ pub async fn run_p2p_node(
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
                         request_response::Message::Response { response, .. } => match response {
+                            HostRpcResponse::AttestationProbeResult { challenge, evidence } => {
+                                let binding = challenge_store.consume(
+                                    &challenge,
+                                    &peer.to_string(),
+                                    SystemTime::now(),
+                                );
+                                let admission = binding.and_then(|binding| {
+                                    tee::evaluate_admission_with_binding(
+                                        tee_policy,
+                                        evidence.as_ref(),
+                                        Some(&binding),
+                                        &tee::UnavailableVerifier,
+                                    )
+                                });
+                                match admission {
+                                    Ok(decision) => {
+                                        println!("[TEE] Узел {} прошёл admission: {:?}", peer, decision);
+                                        admitted_peers.insert(peer);
+                                        if let Some(workloads) = pending_deployments.remove(&peer) {
+                                            for workload in workloads {
+                                                swarm.behaviour_mut().rpc.send_request(
+                                                    &peer,
+                                                    HostRpcRequest::DeploySealed(workload),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        admitted_peers.remove(&peer);
+                                        pending_deployments.remove(&peer);
+                                        eprintln!("[TEE] Узел {} отклонён политикой {:?}: {}", peer, tee_policy, reason);
+                                    }
+                                }
+                            }
                             HostRpcResponse::WorkloadData {
                                 workload: sealed,
                                 receipt,
