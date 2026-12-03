@@ -188,11 +188,7 @@ mod tests {
             collateral: vec![4, 5, 6],
         };
 
-        let result = evaluate_admission(
-            TeePolicy::Required,
-            Some(&evidence),
-            &RejectingVerifier,
-        );
+        let result = evaluate_admission(TeePolicy::Required, Some(&evidence), &RejectingVerifier);
 
         assert_eq!(
             result,
@@ -209,11 +205,7 @@ mod tests {
         };
 
         assert_eq!(
-            evaluate_admission(
-                TeePolicy::Preferred,
-                Some(&evidence),
-                &RejectingVerifier,
-            ),
+            evaluate_admission(TeePolicy::Preferred, Some(&evidence), &RejectingVerifier),
             Ok(AdmissionDecision::AllowedWithoutAttestation)
         );
     }
