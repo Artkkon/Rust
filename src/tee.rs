@@ -72,10 +72,7 @@ pub struct VerifiedAttestation {
 /// Implementations must validate signatures, certificate chains, revocation,
 /// TCB status, report data binding, and the expected workload measurement.
 pub trait AttestationVerifier: Send + Sync {
-    fn verify(
-        &self,
-        evidence: &AttestationEvidence,
-    ) -> Result<VerifiedAttestation, String>;
+    fn verify(&self, evidence: &AttestationEvidence) -> Result<VerifiedAttestation, String>;
 }
 
 /// Placeholder until platform-specific collectors and vendor collateral
@@ -83,10 +80,7 @@ pub trait AttestationVerifier: Send + Sync {
 pub struct UnavailableVerifier;
 
 impl AttestationVerifier for UnavailableVerifier {
-    fn verify(
-        &self,
-        _evidence: &AttestationEvidence,
-    ) -> Result<VerifiedAttestation, String> {
+    fn verify(&self, _evidence: &AttestationEvidence) -> Result<VerifiedAttestation, String> {
         Err("TEE verifier is not configured on this node".to_string())
     }
 }
@@ -125,11 +119,7 @@ pub fn evaluate_admission(
 /// Apply the configured policy using the currently available verifier.
 /// Until a platform provider is installed, Required intentionally fails closed.
 pub fn check_node_admission() -> Result<AdmissionDecision, String> {
-    evaluate_admission(
-        TeePolicy::from_env(),
-        None,
-        &UnavailableVerifier,
-    )
+    evaluate_admission(TeePolicy::from_env(), None, &UnavailableVerifier)
 }
 
 #[cfg(test)]
@@ -139,10 +129,7 @@ mod tests {
     struct AcceptingVerifier;
 
     impl AttestationVerifier for AcceptingVerifier {
-        fn verify(
-            &self,
-            evidence: &AttestationEvidence,
-        ) -> Result<VerifiedAttestation, String> {
+        fn verify(&self, evidence: &AttestationEvidence) -> Result<VerifiedAttestation, String> {
             Ok(VerifiedAttestation {
                 platform: evidence.platform,
                 measurement: "test-measurement".to_string(),
