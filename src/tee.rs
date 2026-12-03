@@ -207,9 +207,9 @@ impl AttestationChallengeStore {
                 .pending
                 .lock()
                 .map_err(|_| "Attestation challenge registry is poisoned".to_string())?;
-            let entry = registry
-                .get(&challenge.nonce)
-                .ok_or_else(|| "Attestation challenge is unknown or already consumed".to_string())?;
+            let entry = registry.get(&challenge.nonce).ok_or_else(|| {
+                "Attestation challenge is unknown or already consumed".to_string()
+            })?;
 
             if entry.peer_id != challenge.peer_id {
                 return Err("Attestation challenge peer identity mismatch".to_string());
@@ -380,7 +380,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn challenge_uses_unique_random_nonces_and_is_peer_bound() {
         let store = AttestationChallengeStore::new();
@@ -414,7 +413,9 @@ mod tests {
     fn challenge_rejects_expired_response() {
         let store = AttestationChallengeStore::new();
         let issued = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let challenge = store.issue("peer-a", Duration::from_secs(5), issued).unwrap();
+        let challenge = store
+            .issue("peer-a", Duration::from_secs(5), issued)
+            .unwrap();
         let evidence = AttestationEvidence {
             platform: TeePlatform::AmdSevSnp,
             quote: vec![1],
