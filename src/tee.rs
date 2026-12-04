@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeePolicy {
-    /// Do not request TEE evidence. Suitable for development and broad compatibility.
+    /// Do not require TEE for standard workloads, but verify evidence when supplied so tenants can request it per workload.
     Disabled,
     /// Prefer attested nodes, but allow nodes when no supported verifier is available.
     Preferred,
@@ -284,6 +284,11 @@ pub fn evaluate_admission_with_binding(
     verifier: &dyn AttestationVerifier,
 ) -> Result<AdmissionDecision, String> {
     if policy == TeePolicy::Disabled {
+        if let (Some(item), Some(binding)) = (evidence, binding) {
+            if let Ok(attestation) = verifier.verify(item, binding) {
+                return Ok(AdmissionDecision::AllowedWithAttestation(attestation));
+            }
+        }
         return Ok(AdmissionDecision::AllowedWithoutAttestation);
     }
 
@@ -368,6 +373,29 @@ mod tests {
             evaluate_admission(TeePolicy::Disabled, None, &UnavailableVerifier),
             Ok(AdmissionDecision::AllowedWithoutAttestation)
         );
+    }
+
+    #[test]
+    fn disabled_policy_still_records_valid_attestation_when_available() {
+        let evidence = AttestationEvidence {
+            platform: TeePlatform::IntelTdx,
+            quote: vec![1],
+            collateral: vec![2],
+        };
+        let binding = AttestationBinding {
+            nonce: [8; 32],
+            peer_id: "peer-a".to_string(),
+        };
+
+        assert!(matches!(
+            evaluate_admission_with_binding(
+                TeePolicy::Disabled,
+                Some(&evidence),
+                Some(&binding),
+                &AcceptingVerifier,
+            ),
+            Ok(AdmissionDecision::AllowedWithAttestation(_))
+        ));
     }
 
     #[test]
