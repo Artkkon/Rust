@@ -129,7 +129,8 @@ impl WorkloadManifest {
         }
         if self.workload_id.is_empty()
             || self.workload_id.len() > 64
-            || !self.workload_id
+            || !self
+                .workload_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
@@ -271,8 +272,14 @@ mod tests {
     fn rejects_duplicate_and_zero_inbound_ports() {
         let mut manifest = valid_manifest();
         manifest.network.inbound = vec![
-            InboundPort { port: 8080, protocol: TransportProtocol::Tcp },
-            InboundPort { port: 8080, protocol: TransportProtocol::Tcp },
+            InboundPort {
+                port: 8080,
+                protocol: TransportProtocol::Tcp,
+            },
+            InboundPort {
+                port: 8080,
+                protocol: TransportProtocol::Tcp,
+            },
         ];
         assert_eq!(
             manifest.validate(limits()),
