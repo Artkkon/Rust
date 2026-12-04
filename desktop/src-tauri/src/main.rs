@@ -47,7 +47,8 @@ fn get_node_logs() -> Result<String, String> {
     file.read_to_string(&mut contents)
         .map_err(|error| format!("Cannot read node log: {error}"))?;
     let lines: Vec<&str> = contents.lines().collect();
-    Ok(lines.into_iter().rev().take(250).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+    let start = lines.len().saturating_sub(250);
+    Ok(lines[start..].join("\n"))
 }
 
 fn node_binary_path() -> Result<PathBuf, String> {
@@ -127,6 +128,13 @@ fn start_node(port: u16, process: State<'_, NodeProcess>) -> Result<u32, String>
     let log_path = node_log_path()?;
     let log_dir = log_path.parent().ok_or("Node log path has no parent directory")?;
     fs::create_dir_all(log_dir).map_err(|error| format!("Cannot create node log directory: {error}"))?;
+    if log_path.metadata().map(|metadata| metadata.len() > 10 * 1024 * 1024).unwrap_or(false) {
+        let rotated = log_path.with_extension("log.1");
+        if rotated.exists() {
+            fs::remove_file(&rotated).map_err(|error| format!("Cannot rotate old node log: {error}"))?;
+        }
+        fs::rename(&log_path, &rotated).map_err(|error| format!("Cannot rotate node log: {error}"))?;
+    }
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
