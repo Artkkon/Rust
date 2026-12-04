@@ -1,0 +1,81 @@
+const invoke = window.__TAURI__?.core?.invoke;
+const $ = (id) => document.getElementById(id);
+let snapshot = null;
+let toastTimer;
+
+function showToast(message) {
+  const toast = $("toast");
+  toast.textContent = message;
+  toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), 4200);
+}
+function gb(mb) { return (mb / 1024).toFixed(1); }
+function setText(id, value) { const el = $(id); if (el) el.textContent = value; }
+
+function render(data) {
+  snapshot = data;
+  setText("platform", data.platform.toUpperCase());
+  setText("security-os", data.platform);
+  setText("cpu-value", data.cpu_cores);
+  setText("ram-value", gb(data.available_ram_mb) + " GB");
+  setText("ram-foot", gb(data.available_ram_mb) + " GB доступно из " + gb(data.total_ram_mb) + " GB");
+  setText("disk-value", gb(data.available_disk_mb) + " GB");
+  setText("gpu-value", data.gpu_status);
+  setText("resource-cpu", data.cpu_cores + " логических потоков");
+  setText("resource-total-ram", gb(data.total_ram_mb) + " GB");
+  setText("resource-free-ram", gb(data.available_ram_mb) + " GB");
+  setText("resource-disk", gb(data.available_disk_mb) + " GB");
+  setText("resource-gpu", data.gpu_status);
+  setText("process-status", data.node_running ? "Работает" : "Остановлен");
+  setText("process-pid", data.node_pid ?? "—");
+  const state = $("node-state");
+  state.textContent = data.node_running ? "● Работает" : "● Остановлен";
+  state.className = "state " + (data.node_running ? "running" : "stopped");
+  $("node-toggle").textContent = data.node_running ? "Остановить узел" : "Запустить узел";
+  $("node-toggle").dataset.action = data.node_running ? "stop" : "start";
+  setText("last-updated", "Обновлено: " + new Date().toLocaleTimeString());
+}
+
+async function refresh() {
+  if (!invoke) {
+    setText("platform", "РЕЖИМ ПРЕДПРОСМОТРА");
+    showToast("Откройте приложение через Tauri, чтобы получить системную телеметрию.");
+    return;
+  }
+  try { render(await invoke("get_host_snapshot")); }
+  catch (error) { showToast("Ошибка получения состояния: " + error); }
+}
+
+async function toggleNode() {
+  if (!invoke) return showToast("Управление узлом доступно в установленном Desktop-приложении.");
+  const button = $("node-toggle");
+  button.disabled = true;
+  try {
+    if (button.dataset.action === "stop") {
+      await invoke("stop_node");
+      showToast("Команда остановки узла выполнена.");
+    } else {
+      const port = Number($("port").value);
+      const pid = await invoke("start_node", { port });
+      showToast("Узел запущен. PID: " + pid);
+    }
+    await refresh();
+  } catch (error) { showToast("Не удалось выполнить действие: " + error); }
+  finally { button.disabled = false; }
+}
+
+document.querySelectorAll(".nav-item[data-view]").forEach((button) => {
+  button.addEventListener("click", () => {
+    document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("active"));
+    button.classList.add("active");
+    document.querySelectorAll(".view").forEach((view) => view.classList.remove("active"));
+    $("view-" + button.dataset.view).classList.add("active");
+    const labels = { overview:"Обзор узла",resources:"Ресурсы оборудования",workloads:"Размещённые приложения",earnings:"Доходы и начисления",security:"Безопасность и доверие",network:"Сеть и пиры",logs:"Журнал и диагностика",settings:"Настройки узла" };
+    setText("page-title", labels[button.dataset.view]);
+  });
+});
+$("node-toggle").addEventListener("click", toggleNode);
+$("refresh").addEventListener("click", refresh);
+refresh();
+setInterval(refresh, 5000);
