@@ -17,11 +17,17 @@ cd desktop/src-tauri
 cargo tauri dev
 ```
 
-The desktop backend reads real host CPU, memory, and disk telemetry. It starts the separate node executable using `DECENTRALHOST_NODE_BIN`, or looks for `decentralhost.exe` / `decentralhost` beside the desktop application.
+The desktop backend reads real host CPU, memory, and disk telemetry. It starts the separate node executable using `DECENTRALHOST_NODE_BIN`, or looks for `decentralhost.exe` / `decentralhost` beside the desktop application and then in Tauri's bundled resources directory.
+
+## Windows installer build
+
+The Windows CI job builds the core node in release mode, stages it as a bundled resource, builds the Tauri NSIS installer, and uploads the installer as the `DecentralHost-Desktop-Windows-x64` workflow artifact. The artifact is retained for 14 days.
+
+The installer contains both the desktop shell and the node executable. The build is currently unsigned; Windows SmartScreen may show an unknown-publisher warning until a code-signing certificate is configured.
 
 ## Current integration status
 
 - Connected: host telemetry, OS detection, local node process start / stop.
 - Pending: GPU metrics, workload lifecycle, earnings, peer/network data, TEE verification, centralized logs, settings persistence, service installation, updater.
 
-The UI deliberately labels pending modules and does not invent metrics or workload records.
+The UI deliberately labels pending modules and does not invent metrics or workload records. The node currently runs as a child process of the desktop app and is stopped when the app exits; persistent background-service lifecycle is a separate planned integration.
