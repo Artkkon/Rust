@@ -44,6 +44,30 @@ verifier must validate vendor signatures and certificate chains, revocation
 and TCB status, bind report data to the node identity and workload measurement,
 and enforce an explicit trust policy.
 
+## Desktop Host Console
+
+A cross-platform desktop control plane is being developed with Tauri 2. It targets Windows and Linux and is intended to provide node lifecycle controls, live host resource telemetry, workloads, earnings, security, network, logs, and settings in one application.
+
+The current desktop preview includes:
+- Real local CPU, RAM, disk and OS telemetry.
+- Start / stop controls for the separate DecentralHost node executable.
+- Explicit integration status for modules that are not connected yet.
+
+Workloads, earnings, peer monitoring, TEE verification, GPU telemetry, and centralized logs are not yet wired to the desktop backend. The UI labels these areas as pending rather than displaying fabricated operational data.
+
+### Build the desktop preview
+
+Install Rust, the Tauri CLI, and the platform prerequisites documented by the [Tauri v2 guide](https://v2.tauri.app/start/prerequisites/). Then run from the repository root:
+
+```bash
+cargo install tauri-cli --version "^2"
+cargo tauri dev --manifest-path desktop/src-tauri/Cargo.toml
+```
+
+Build the separate node binary and place it beside the desktop executable, or set `DECENTRALHOST_NODE_BIN` to its full path. The desktop console starts and stops that node process; the desktop shell itself is not the P2P node.
+
+Windows and Linux are covered by separate CI jobs. Windows TPM / Measured Boot is not treated as AMD SEV-SNP or Intel TDX attestation. Native Windows confidential-guest evidence collection remains a separate integration task.
+
 ## Development
 
 Run the test suite and compile all targets:
