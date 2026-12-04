@@ -61,7 +61,8 @@ Install Rust, the Tauri CLI, and the platform prerequisites documented by the [T
 
 ```bash
 cargo install tauri-cli --version "^2"
-cargo tauri dev --manifest-path desktop/src-tauri/Cargo.toml
+cd desktop/src-tauri
+cargo tauri dev
 ```
 
 Build the separate node binary and place it beside the desktop executable, or set `DECENTRALHOST_NODE_BIN` to its full path. The desktop console starts and stops that node process; the desktop shell itself is not the P2P node.
