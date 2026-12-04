@@ -312,7 +312,10 @@ pub fn evaluate_admission_with_binding(
 
 /// Combine the host operator's minimum policy with the tenant's request.
 /// A tenant's Confidential requirement always wins over a weaker host setting.
-pub fn policy_for_workload(host_policy: TeePolicy, requires_hardware_attestation: bool) -> TeePolicy {
+pub fn policy_for_workload(
+    host_policy: TeePolicy,
+    requires_hardware_attestation: bool,
+) -> TeePolicy {
     if requires_hardware_attestation {
         TeePolicy::Required
     } else {
