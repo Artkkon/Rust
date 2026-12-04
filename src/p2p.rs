@@ -1043,3 +1043,83 @@ pub async fn run_p2p_node(
         }
     }
 }
+
+#[cfg(test)]
+mod privacy_placement_tests {
+    use super::*;
+    use crate::workload::PrivacyProfile;
+
+    fn peer() -> PeerId {
+        PeerId::from(Keypair::generate_ed25519().public())
+    }
+
+    fn workload(profile: PrivacyProfile) -> SealedWorkload {
+        SealedWorkload {
+            privacy_profile: profile,
+            rendezvous_key: [0; 32],
+            blind_slot_id: "test-slot".to_string(),
+            capabilities: WorkloadCapabilities::default(),
+            replication_factor: 2,
+            state_seq: 0,
+            nonce: [0; 12],
+            ciphertext: Vec::new(),
+            state_nonce: None,
+            encrypted_state: None,
+            memory_limit_mb: 64,
+        }
+    }
+
+    #[test]
+    fn preferred_profile_ranks_attested_peer_before_admitted_fallback() {
+        let attested = peer();
+        let fallback = peer();
+        let admitted = HashSet::from([attested, fallback]);
+        let attested_peers = HashSet::from([attested]);
+
+        assert_eq!(
+            peer_attestation_priority(
+                &workload(PrivacyProfile::Preferred),
+                &attested,
+                &admitted,
+                &attested_peers,
+            ),
+            0
+        );
+        assert_eq!(
+            peer_attestation_priority(
+                &workload(PrivacyProfile::Preferred),
+                &fallback,
+                &admitted,
+                &attested_peers,
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn confidential_profile_does_not_rank_unattested_peers_as_fallbacks() {
+        let attested = peer();
+        let unverified = peer();
+        let admitted = HashSet::from([attested, unverified]);
+        let attested_peers = HashSet::from([attested]);
+
+        assert_eq!(
+            peer_attestation_priority(
+                &workload(PrivacyProfile::Confidential),
+                &attested,
+                &admitted,
+                &attested_peers,
+            ),
+            0
+        );
+        assert_eq!(
+            peer_attestation_priority(
+                &workload(PrivacyProfile::Confidential),
+                &unverified,
+                &admitted,
+                &attested_peers,
+            ),
+            2
+        );
+    }
+}
