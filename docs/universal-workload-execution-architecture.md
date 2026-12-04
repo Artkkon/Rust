@@ -122,3 +122,8 @@ TEE attestation does not prove that a workload is benign. Account/workload abuse
 ## Cross-cutting privacy requirements
 
 Network anonymity, metadata minimization, and censorship resistance are separate from workload isolation and TEE placement. The requirements and current limitations are defined in [Privacy, anonymity, and censorship-resistance architecture](privacy-anonymity-censorship-resistance.md). No runtime or privacy profile may claim network anonymity until address concealment, routing behavior, leak tests, and threat-model review support that claim.
+
+
+## Independent network privacy architecture
+
+The long-term network-routing direction is the independent DecentralHost Onion Network (DHON), not integration with the public Tor network. See [DecentralHost Onion Network architecture](decentralhost-onion-network-architecture.md). Network privacy remains separate from execution confidentiality, TEE placement, and workload isolation.
