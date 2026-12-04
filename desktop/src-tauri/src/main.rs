@@ -59,10 +59,16 @@ fn node_binary_path() -> Result<PathBuf, String> {
         .map_err(|error| format!("Cannot locate desktop executable: {error}"))?;
     let directory = current.parent().ok_or("Desktop executable has no parent directory")?;
     #[cfg(target_os = "windows")]
-    let name = "decentralhost.exe";
+    let candidates = ["decentralhost.exe", "rust.exe"];
     #[cfg(not(target_os = "windows"))]
-    let name = "decentralhost";
-    Ok(directory.join(name))
+    let candidates = ["decentralhost", "rust"];
+    for name in candidates {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Ok(directory.join(candidates[0]))
 }
 
 #[tauri::command]
