@@ -84,3 +84,5 @@ branches.
 ## Workload privacy profiles
 
 Tenants choose `standard` or `confidential` per workload. See [tenant privacy profiles](docs/tenant-privacy-profiles.md) for policy precedence and current attestation limitations.
+
+Privacy profile metadata is authenticated with the workload ciphertext; changing a `confidential` profile to `standard` invalidates tenant-side decryption.
