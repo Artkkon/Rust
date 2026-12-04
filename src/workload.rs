@@ -336,11 +336,16 @@ mod privacy_profile_tests {
             PrivacyProfile::Confidential,
             1,
             b"private workload",
-            None,
+            Some(b"private state"),
             64,
         ).unwrap();
         let encoded = serde_json::to_vec(&workload).unwrap();
         let decoded: SealedWorkload = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.privacy_profile, PrivacyProfile::Confidential);
+        assert_eq!(decoded.unseal_with_key(&key).unwrap(), b"private workload");
+        assert_eq!(
+            decoded.unseal_db_state(&key).unwrap(),
+            Some(b"private state".to_vec())
+        );
     }
 }
