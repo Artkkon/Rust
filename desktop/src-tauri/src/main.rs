@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use sysinfo::{Disks, System};
-use tauri::State;
+use tauri::{Manager, State};
 
 struct NodeProcess(Mutex<Option<Child>>);
 
@@ -177,7 +177,7 @@ fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(NodeProcess(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_host_snapshot,
@@ -185,6 +185,18 @@ fn main() {
             start_node,
             stop_node
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DecentralHost desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building DecentralHost desktop");
+
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = handle.state::<NodeProcess>();
+            if let Ok(mut slot) = state.0.lock() {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    });
 }
