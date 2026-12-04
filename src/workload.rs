@@ -23,12 +23,19 @@ pub enum ExecutionMode {
 pub enum PrivacyProfile {
     #[default]
     Standard,
+    /// Prefer attested hosts; an explicitly permitted fallback may use a standard host.
+    Preferred,
+    /// Require verified hardware-backed attestation; never downgrade.
     Confidential,
 }
 
 impl PrivacyProfile {
     pub fn requires_hardware_attestation(self) -> bool {
         matches!(self, Self::Confidential)
+    }
+
+    pub fn prefers_hardware_attestation(self) -> bool {
+        matches!(self, Self::Preferred | Self::Confidential)
     }
 }
 
@@ -183,6 +190,7 @@ impl SealedWorkload {
     fn privacy_aad(profile: PrivacyProfile) -> &'static [u8] {
         match profile {
             PrivacyProfile::Standard => b"decentralhost:sealed-workload:v1:standard",
+            PrivacyProfile::Preferred => b"decentralhost:sealed-workload:v1:preferred",
             PrivacyProfile::Confidential => b"decentralhost:sealed-workload:v1:confidential",
         }
     }
@@ -278,7 +286,14 @@ mod privacy_profile_tests {
     }
 
     #[test]
+    fn preferred_profile_prefers_but_does_not_require_hardware_attestation() {
+        assert!(PrivacyProfile::Preferred.prefers_hardware_attestation());
+        assert!(!PrivacyProfile::Preferred.requires_hardware_attestation());
+    }
+
+    #[test]
     fn confidential_profile_requires_hardware_attestation() {
+        assert!(PrivacyProfile::Confidential.prefers_hardware_attestation());
         assert!(PrivacyProfile::Confidential.requires_hardware_attestation());
     }
 
