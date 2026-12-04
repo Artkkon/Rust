@@ -10,10 +10,11 @@ Prerequisites are documented in the official [Tauri v2 setup guide](https://v2.t
 cargo install tauri-cli --version "^2"
 ```
 
-Run from the repository root:
+Run from the Tauri project directory:
 
 ```powershell
-cargo tauri dev --manifest-path desktop/src-tauri/Cargo.toml
+cd desktop/src-tauri
+cargo tauri dev
 ```
 
 The desktop backend reads real host CPU, memory, and disk telemetry. It starts the separate node executable using `DECENTRALHOST_NODE_BIN`, or looks for `decentralhost.exe` / `decentralhost` beside the desktop application.
