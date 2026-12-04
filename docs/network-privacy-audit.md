@@ -185,3 +185,34 @@ Required action:
 ## Explicit non-claims
 
 This audit does not claim that current DecentralHost traffic is anonymous, that the existing relay is onion routing, that peer IP addresses are concealed, or that censorship resistance is implemented. DHON remains a proposed architecture until implemented, tested, and independently reviewed.
+
+
+## Follow-up finding: public HTTP gateway also exposes management actions
+
+A targeted re-read of the current branch's gateway handler in `src/p2p.rs` confirms that the listener bound to `0.0.0.0:8080` is not merely a dashboard page. The same listener multiplexes the hosted workload and management routes.
+
+Confirmed route behavior in the reviewed handler:
+- `GET /dashboard` renders the management dashboard.
+- `GET /api/update-policy` invokes `apply_policy_query`, signs/updates the economic policy when the query is accepted, and broadcasts it to peers.
+- `GET /api/deploy` parses query parameters into a workload and submits `InternalCommand::DeployWorkload`.
+- Other paths are forwarded to `execute_workload_in_sandbox` for the currently selected workload bundle.
+- The reviewed handler does not perform an authentication or authorization check before these management route actions.
+- The state-changing actions are triggered through GET routes, which also creates browser-driven request/CSRF risks if the service is reachable from a user's browser context.
+
+**Severity: P1 / high priority, subject to deployment reachability.** The listener binds all IPv4 interfaces. Actual internet reachability still depends on host firewall, NAT, routing, and port exposure. Do not claim that every installation is externally reachable; do treat this as a dangerous default because the code itself does not restrict the bind address.
+
+### Why a one-line localhost bind is not a safe complete fix
+
+The listener also serves the tenant's hosted HTTP workload. Changing the entire listener to loopback would likely break the current public workload-serving path. Conversely, keeping one public listener while hiding only the dashboard link does not protect the management routes.
+
+### Required remediation design
+
+1. Split the **public workload data plane** from the **host management control plane**.
+2. Keep the public workload listener limited to workload HTTP routing and strict request/resource limits. It must not expose host-management routes.
+3. Move owner/host management actions to a separate local-only management endpoint or authenticated desktop IPC. Bind any local HTTP management listener to loopback explicitly and add strong authentication/CSRF protections if browser access is retained.
+4. Replace state-changing GET routes with authenticated POST operations, anti-CSRF protections for browser sessions, strict input validation, and authorization checks.
+5. Ensure the tenant workload cannot shadow or intercept reserved management paths.
+6. Add tests proving that unauthenticated remote requests cannot update economic policy, deploy workloads, read management data, or invoke host operations.
+7. Test Windows and Linux firewall/bind behavior, IPv4 and IPv6 loopback, and confirm the public workload endpoint still works after separation.
+
+No code change is made in this audit update. The route separation must be implemented as a focused security change after mapping the full public workload routing contract and adding regression tests.
