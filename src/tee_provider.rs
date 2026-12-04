@@ -22,8 +22,8 @@ pub trait AttestationProvider: Send + Sync {
 
 /// Select the collector available for the current operating system.
 ///
-/// The Windows implementation is intentionally unavailable until a native
-/// Windows guest-attestation adapter is integrated and independently tested.
+/// The Windows adapter is a fail-closed placeholder until the pinned Azure
+/// CVM tool / JWT validation path is integrated and independently tested.
 pub fn platform_provider() -> Box<dyn AttestationProvider> {
     #[cfg(target_os = "linux")]
     {
