@@ -16,7 +16,23 @@ fi
 sudo install -m 0755 "$BIN_SRC" /usr/local/bin/decentralhost
 sudo mkdir -p /var/lib/decentralhost
 
-cat << 'UNIT' | sudo tee /etc/systemd/system/decentralhost.service >/dev/null
+if [ -f "$DESKTOP_SRC" ]; then
+  # The desktop console owns the node child process in desktop mode.
+  sudo systemctl disable --now decentralhost.service 2>/dev/null || true
+  sudo install -m 0755 "$DESKTOP_SRC" /usr/local/bin/decentralhost-desktop
+  sudo mkdir -p /usr/share/applications
+  cat << 'DESKTOP' | sudo tee /usr/share/applications/decentralhost.desktop >/dev/null
+[Desktop Entry]
+Type=Application
+Name=DecentralHost
+Comment=DecentralHost provider dashboard
+Exec=/usr/local/bin/decentralhost-desktop
+Terminal=false
+Categories=Network;System;
+DESKTOP
+  echo "Desktop dashboard installed. Start the node from the dashboard."
+else
+  cat << 'UNIT' | sudo tee /etc/systemd/system/decentralhost.service >/dev/null
 [Unit]
 Description=DecentralHost P2P Compute Node
 After=network-online.target
@@ -32,25 +48,8 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 UNIT
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now decentralhost.service
-echo "Узел установлен и запущен как systemd service."
-
-if [ -f "$DESKTOP_SRC" ]; then
-  sudo install -m 0755 "$DESKTOP_SRC" /usr/local/bin/decentralhost-desktop
-  sudo mkdir -p /usr/share/applications
-  cat << 'DESKTOP' | sudo tee /usr/share/applications/decentralhost.desktop >/dev/null
-[Desktop Entry]
-Type=Application
-Name=DecentralHost
-Comment=DecentralHost provider dashboard
-Exec=/usr/local/bin/decentralhost-desktop
-Terminal=false
-Categories=Network;System;
-DESKTOP
-  echo "Desktop dashboard installed: /usr/share/applications/decentralhost.desktop"
-else
-  echo "Desktop binary not found at $DESKTOP_SRC; installed node service only."
-  echo "Build it with: cd desktop/src-tauri && cargo tauri build"
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now decentralhost.service
+  echo "Desktop binary not found at $DESKTOP_SRC; installed node in headless systemd mode."
+  echo "Build the desktop console with: cd desktop/src-tauri && cargo tauri build"
 fi
