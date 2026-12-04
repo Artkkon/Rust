@@ -48,12 +48,19 @@ fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, St
 
     let mut child = process.0.lock().map_err(|_| "Node process lock poisoned")?;
     let mut node_pid = None;
-    if let Some(running) = child.as_mut() {
-        match running.try_wait() {
-            Ok(None) => node_pid = Some(running.id()),
-            Ok(Some(_)) => *child = None,
+    let exited = match child.as_mut() {
+        Some(running) => match running.try_wait() {
+            Ok(None) => {
+                node_pid = Some(running.id());
+                false
+            }
+            Ok(Some(_)) => true,
             Err(error) => return Err(format!("Cannot inspect node process: {error}")),
-        }
+        },
+        None => false,
+    };
+    if exited {
+        *child = None;
     }
 
     Ok(HostSnapshot {
