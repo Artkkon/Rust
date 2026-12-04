@@ -96,7 +96,9 @@ impl LinuxTsmProvider {
         let cleanup = fs::remove_dir(&report_dir);
         if let Err(cleanup_error) = cleanup {
             if result.is_ok() {
-                return Err(format!("Failed to clean up TSM report instance: {cleanup_error}"));
+                return Err(format!(
+                    "Failed to clean up TSM report instance: {cleanup_error}"
+                ));
             }
         }
         result
@@ -173,7 +175,12 @@ pub fn encode_report_data(binding: &AttestationBinding) -> [u8; 64] {
 }
 
 fn platform_from_provider(provider: &str) -> Result<TeePlatform, String> {
-    match provider.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+    match provider
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .as_str()
+    {
         "sev_guest" => Ok(TeePlatform::AmdSevSnp),
         "tdx_guest" => Ok(TeePlatform::IntelTdx),
         other => Err(format!("Unsupported Linux TSM provider: {other}")),
