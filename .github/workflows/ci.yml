@@ -55,11 +55,16 @@ jobs:
         run: cargo check --locked --all-targets
       - name: Check desktop app
         run: cargo check --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Build host node executable
+        run: cargo build --release --locked
+      - name: Include host node in Desktop installer
+        shell: pwsh
+        run: ./scripts/prepare-windows-package.ps1
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
       - name: Build Windows NSIS installer
         working-directory: desktop/src-tauri
-        run: cargo tauri build --bundles nsis
+        run: cargo tauri build --config tauri.windows.conf.json --bundles nsis
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
