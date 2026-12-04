@@ -5,6 +5,7 @@ use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::tee;
+use crate::tee_provider::{AttestationProvider, LinuxTsmProvider};
 use crate::workload::{ExecutionMode, SealedWorkload, WorkloadCapabilities};
 use ed25519_dalek::SigningKey;
 use futures::StreamExt;
@@ -482,7 +483,7 @@ pub async fn run_p2p_node(
                                     nonce: challenge.nonce,
                                     peer_id: challenge.peer_id.clone(),
                                 };
-                                let evidence = tee_provider::LinuxTsmProvider::default()
+                                let evidence = LinuxTsmProvider::default()
                                     .collect(&binding)
                                     .map_err(|reason| {
                                         eprintln!("[TEE] Не удалось получить аппаратное доказательство: {reason}");
