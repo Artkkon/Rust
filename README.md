@@ -65,7 +65,7 @@ cd desktop/src-tauri
 cargo tauri dev
 ```
 
-Build the separate node binary and place it beside the desktop executable, or set `DECENTRALHOST_NODE_BIN` to its full path. The desktop console starts and stops that node process; the desktop shell itself is not the P2P node.
+Build the separate node binary and place it beside the desktop executable, or set `DECENTRALHOST_NODE_BIN` to its full path. On Windows, `install-windows.ps1` installs both binaries and creates a Start Menu shortcut. On Linux, `install.sh` installs the desktop entry when the Tauri binary is supplied as its second argument; without it, the installer configures headless systemd mode. The desktop console starts and stops its managed node process; the desktop shell itself is not the P2P node.
 
 Windows and Linux are covered by separate CI jobs. Windows TPM / Measured Boot is not treated as AMD SEV-SNP or Intel TDX attestation. Native Windows confidential-guest evidence collection remains a separate integration task.
 
