@@ -20,6 +20,21 @@ pub trait AttestationProvider: Send + Sync {
     fn collect(&self, binding: &AttestationBinding) -> Result<AttestationEvidence, String>;
 }
 
+/// Select the collector available for the current operating system.
+///
+/// The Windows implementation is intentionally unavailable until a native
+/// Windows guest-attestation adapter is integrated and independently tested.
+pub fn platform_provider() -> Box<dyn AttestationProvider> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(LinuxTsmProvider::default())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Box::new(UnavailableProvider)
+    }
+}
+
 /// Used on unsupported systems. It never fabricates evidence.
 pub struct UnavailableProvider;
 
