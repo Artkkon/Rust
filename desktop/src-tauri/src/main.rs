@@ -1,0 +1,129 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use sysinfo::{Disks, System};
+use tauri::State;
+
+struct NodeProcess(Mutex<Option<Child>>);
+
+#[derive(Serialize)]
+struct HostSnapshot {
+    platform: String,
+    cpu_cores: usize,
+    total_ram_mb: u64,
+    available_ram_mb: u64,
+    available_disk_mb: u64,
+    node_running: bool,
+    node_pid: Option<u32>,
+    gpu_status: String,
+}
+
+fn node_binary_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("DECENTRALHOST_NODE_BIN") {
+        return Ok(PathBuf::from(path));
+    }
+    let current = std::env::current_exe()
+        .map_err(|error| format!("Cannot locate desktop executable: {error}"))?;
+    let directory = current.parent().ok_or("Desktop executable has no parent directory")?;
+    #[cfg(target_os = "windows")]
+    let name = "decentralhost.exe";
+    #[cfg(not(target_os = "windows"))]
+    let name = "decentralhost";
+    Ok(directory.join(name))
+}
+
+#[tauri::command]
+fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, String> {
+    let mut system = System::new_all();
+    system.refresh_all();
+    let disks = Disks::new_with_refreshed_list();
+    let available_disk_mb = disks
+        .iter()
+        .map(|disk| disk.available_space() / (1024 * 1024))
+        .max()
+        .unwrap_or(0);
+
+    let mut child = process.0.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut node_pid = None;
+    if let Some(running) = child.as_mut() {
+        match running.try_wait() {
+            Ok(None) => node_pid = Some(running.id()),
+            Ok(Some(_)) => *child = None,
+            Err(error) => return Err(format!("Cannot inspect node process: {error}")),
+        }
+    }
+
+    Ok(HostSnapshot {
+        platform: std::env::consts::OS.to_string(),
+        cpu_cores: system.cpus().len().max(1),
+        total_ram_mb: system.total_memory() / (1024 * 1024),
+        available_ram_mb: system.available_memory() / (1024 * 1024),
+        available_disk_mb,
+        node_running: node_pid.is_some(),
+        node_pid,
+        gpu_status: "GPU telemetry adapter not connected".to_string(),
+    })
+}
+
+#[tauri::command]
+fn start_node(port: u16, process: State<'_, NodeProcess>) -> Result<u32, String> {
+    if port == 0 {
+        return Err("Port must be between 1 and 65535".to_string());
+    }
+    let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
+    if let Some(child) = slot.as_mut() {
+        if child.try_wait().map_err(|error| error.to_string())?.is_none() {
+            return Ok(child.id());
+        }
+        *slot = None;
+    }
+
+    let executable = node_binary_path()?;
+    if !executable.is_file() {
+        return Err(format!(
+            "Node binary not found at {}. Set DECENTRALHOST_NODE_BIN to its full path.",
+            executable.display()
+        ));
+    }
+    let mut command = Command::new(executable);
+    command
+        .arg("p2p")
+        .arg(port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(bootstrap) = std::env::var("DECENTRALHOST_BOOTSTRAP") {
+        if !bootstrap.trim().is_empty() {
+            command.arg(bootstrap.trim());
+        }
+    }
+    let child = command.spawn().map_err(|error| format!("Cannot start node: {error}"))?;
+    let pid = child.id();
+    *slot = Some(child);
+    Ok(pid)
+}
+
+#[tauri::command]
+fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
+    let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
+    if let Some(mut child) = slot.take() {
+        child.kill().map_err(|error| format!("Cannot stop node: {error}"))?;
+        child.wait().map_err(|error| format!("Cannot reap node process: {error}"))?;
+    }
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .manage(NodeProcess(Mutex::new(None)))
+        .invoke_handler(tauri::generate_handler![
+            get_host_snapshot,
+            start_node,
+            stop_node
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running DecentralHost desktop");
+}
