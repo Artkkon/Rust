@@ -75,7 +75,18 @@ document.querySelectorAll(".nav-item[data-view]").forEach((button) => {
     setText("page-title", labels[button.dataset.view]);
   });
 });
+async function loadLogs() {
+  if (!invoke) {
+    setText("node-logs", "Журнал доступен после запуска через Tauri.");
+    return;
+  }
+  try { setText("node-logs", await invoke("get_node_logs")); }
+  catch (error) { setText("node-logs", "Ошибка чтения журнала: " + error); }
+}
+
 $("node-toggle").addEventListener("click", toggleNode);
 $("refresh").addEventListener("click", refresh);
+$("reload-logs").addEventListener("click", loadLogs);
+document.querySelector('[data-view="logs"]').addEventListener("click", loadLogs);
 refresh();
 setInterval(refresh, 5000);
