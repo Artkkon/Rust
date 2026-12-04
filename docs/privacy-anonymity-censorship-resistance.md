@@ -121,3 +121,12 @@ The current project must not be described as anonymous or censorship-resistant:
 - No silent privacy downgrade.
 - No collection of additional identity or traffic metadata merely because it may be useful later.
 - No production claim until implementation, leak tests, adversarial tests, and independent review support it.
+
+
+## Independent DecentralHost Onion Network
+
+The proposed long-term routing direction is an independent DecentralHost network, **DHON**. DHON may adopt established onion-routing principles, but it must not depend on, join, route through, or interoperate with the public Tor network. Its relay roles, discovery, certification, rendezvous, and transport adapters are DecentralHost components.
+
+DHON's first milestone is private connectivity to DecentralHost-hosted services without requiring public inbound host ports. Public-internet egress gateways are deferred to a separate security, abuse, legal, and operational review. Relay participation is opt-in and requires explicit host-operator consent; certification is earned through separate host-reputation and technical-qualification checks. The full proposed architecture, threat model, certification requirements, and phased delivery plan are defined in [DecentralHost Onion Network architecture](decentralhost-onion-network-architecture.md).
+
+DHON is not implemented by this document. No anonymity or censorship-resistance claim may be made until the protocol is independently reviewed and Windows/Linux leak, downgrade, adversarial, and operational tests pass.
