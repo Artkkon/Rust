@@ -19,7 +19,7 @@ A platform may support the runtime and desktop application while reporting hardw
 The core Rust modules must not contain OS-specific system calls. Use traits and target-specific adapters:
 
 - Linux: configfs TSM report interface for SEV-SNP / TDX guest evidence where the kernel, firmware, and confidential-VM environment expose it.
-- Windows confidential guests: use a dedicated Windows guest-attestation adapter. Microsoft's Azure CVM attestation tooling publishes a Windows binary and configs for both AMD SEV-SNP and Intel TDX guests; its flow returns an Azure Attestation JWT. The adapter must validate the JWT signature, issuer, audience, expiry, compliance claims, and challenge payload before accepting it. Windows TPM / Measured Boot on an ordinary PC can be reported as a separate device-health signal, not as proof of SEV-SNP or TDX.
+- Windows confidential guests: use the integration described in [windows-tee-attestation.md](windows-tee-attestation.md). Microsoft's Azure CVM tooling publishes a Windows binary for SEV-SNP and TDX guest flows and returns an Azure Attestation JWT; DecentralHost must verify the JWT and challenge claims before accepting it. Windows TPM / Measured Boot on an ordinary PC is a separate device-health signal, not proof of SEV-SNP or TDX.
 - Unsupported OS / hardware: return a typed Unsupported result. No fake quote, no silent security downgrade when policy is required.
 
 SEV-SNP and TDX are confidential-guest technologies. A Windows bare-metal host without a confidential guest does not become an SNP/TDX TEE merely because it has a TPM or virtualization enabled. Likewise, a provider machine and a confidential guest workload are different trust domains and must be represented separately.
