@@ -123,6 +123,23 @@ fn peer_can_host_workload(
     }
 }
 
+fn peer_attestation_priority(
+    workload: &SealedWorkload,
+    peer: &PeerId,
+    admitted_peers: &HashSet<PeerId>,
+    attested_peers: &HashSet<PeerId>,
+) -> u8 {
+    if attested_peers.contains(peer) {
+        0
+    } else if workload.privacy_profile == crate::workload::PrivacyProfile::Preferred
+        && admitted_peers.contains(peer)
+    {
+        1
+    } else {
+        2
+    }
+}
+
 fn spawn_background_worker_if_needed(workload: &SealedWorkload) {
     let slot_short = &workload.blind_slot_id[..16];
     match &workload.capabilities.execution_mode {
@@ -297,15 +314,29 @@ pub async fn run_p2p_node(
                                 &workload.blind_slot_id[..16],
                                 connected_peers.len()
                             );
-                            for peer in &connected_peers {
-                                if peer_can_host_workload(&workload, peer, tee_policy, &admitted_peers, &attested_peers) {
-                                    swarm.behaviour_mut().rpc.send_request(
+                            let mut candidates: Vec<PeerId> = connected_peers.iter().copied().collect();
+                            if workload.privacy_profile.prefers_hardware_attestation() {
+                                candidates.sort_by_key(|peer| {
+                                    peer_attestation_priority(
+                                        &workload,
                                         peer,
+                                        &admitted_peers,
+                                        &attested_peers,
+                                    )
+                                });
+                            }
+                            for peer in candidates
+                                .into_iter()
+                                .take(workload.replication_factor.max(1) as usize)
+                            {
+                                if peer_can_host_workload(&workload, &peer, tee_policy, &admitted_peers, &attested_peers) {
+                                    swarm.behaviour_mut().rpc.send_request(
+                                        &peer,
                                         HostRpcRequest::DeploySealed(workload.clone()),
                                     );
                                 } else {
                                     pending_deployments
-                                        .entry(*peer)
+                                        .entry(peer)
                                         .or_default()
                                         .push(workload.clone());
                                     println!(
