@@ -197,3 +197,8 @@ The initial source-level metadata and network-exposure findings for the existing
 ## First private-service protocol design brief
 
 The first DHON milestone's actors, trust boundaries, conceptual client/service-connector flow, intended information exposure, required security properties, open protocol decisions, threat tests, and prototype acceptance criteria are tracked in [DHON Protocol Design Brief](dhon-protocol-design-brief.md). The brief intentionally does not select a wire format or cryptographic handshake; those require a dedicated reviewed protocol specification.
+
+
+## Service discovery and rendezvous
+
+The detailed service discovery and rendezvous information model is recorded in [DHON Service Discovery and Rendezvous ADR](dhon-service-discovery-rendezvous-adr.md). It defines identity separation, rotating opaque introduction material, directory responsibilities, failure behavior, metadata limits, and required tests. It does not select a wire protocol or authorize implementation.
