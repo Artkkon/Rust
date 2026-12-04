@@ -109,6 +109,20 @@ fn is_local_only_addr(addr: &Multiaddr) -> bool {
     false
 }
 
+fn peer_can_host_workload(
+    workload: &SealedWorkload,
+    peer: &PeerId,
+    host_policy: tee::TeePolicy,
+    admitted_peers: &HashSet<PeerId>,
+    attested_peers: &HashSet<PeerId>,
+) -> bool {
+    if workload.privacy_profile.requires_hardware_attestation() {
+        attested_peers.contains(peer)
+    } else {
+        host_policy == tee::TeePolicy::Disabled || admitted_peers.contains(peer)
+    }
+}
+
 fn spawn_background_worker_if_needed(workload: &SealedWorkload) {
     let slot_short = &workload.blind_slot_id[..16];
     match &workload.capabilities.execution_mode {
@@ -243,6 +257,7 @@ pub async fn run_p2p_node(
     let tee_policy = tee::TeePolicy::from_env();
     let challenge_store = tee::AttestationChallengeStore::new();
     let mut admitted_peers: HashSet<PeerId> = HashSet::new();
+    let mut attested_peers: HashSet<PeerId> = HashSet::new();
     let mut pending_deployments: HashMap<PeerId, Vec<SealedWorkload>> = HashMap::new();
     let mut action_triggered = false;
     let mut relay_listening = false;
@@ -283,7 +298,7 @@ pub async fn run_p2p_node(
                                 connected_peers.len()
                             );
                             for peer in &connected_peers {
-                                if tee_policy == tee::TeePolicy::Disabled || admitted_peers.contains(peer) {
+                                if peer_can_host_workload(&workload, peer, tee_policy, &admitted_peers, &attested_peers) {
                                     swarm.behaviour_mut().rpc.send_request(
                                         peer,
                                         HostRpcRequest::DeploySealed(workload.clone()),
@@ -310,24 +325,20 @@ pub async fn run_p2p_node(
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         connected_peers.insert(peer_id);
-                        if tee_policy == tee::TeePolicy::Disabled {
-                            admitted_peers.insert(peer_id);
-                        } else {
-                            match challenge_store.issue(
-                                peer_id.to_string(),
-                                Duration::from_secs(20),
-                                SystemTime::now(),
-                            ) {
-                                Ok(challenge) => {
-                                    swarm.behaviour_mut().rpc.send_request(
-                                        &peer_id,
-                                        HostRpcRequest::AttestationProbe { challenge },
-                                    );
-                                    println!("[TEE] Запрошено подтверждение узла {}", peer_id);
-                                }
-                                Err(reason) => {
-                                    eprintln!("[TEE] Не удалось начать admission handshake с {}: {}", peer_id, reason);
-                                }
+                        match challenge_store.issue(
+                            peer_id.to_string(),
+                            Duration::from_secs(20),
+                            SystemTime::now(),
+                        ) {
+                            Ok(challenge) => {
+                                swarm.behaviour_mut().rpc.send_request(
+                                    &peer_id,
+                                    HostRpcRequest::AttestationProbe { challenge },
+                                );
+                                println!("[TEE] Запрошено подтверждение узла {}", peer_id);
+                            }
+                            Err(reason) => {
+                                eprintln!("[TEE] Не удалось начать admission handshake с {}: {}", peer_id, reason);
                             }
                         }
                         let remote = endpoint.get_remote_address().clone();
@@ -431,7 +442,7 @@ pub async fn run_p2p_node(
                                 sealed.replication_factor,
                                 &sealed.blind_slot_id[..16]
                             );
-                            if tee_policy == tee::TeePolicy::Disabled || admitted_peers.contains(&peer_id) {
+                            if peer_can_host_workload(&sealed, &peer_id, tee_policy, &admitted_peers, &attested_peers) {
                                 swarm
                                     .behaviour_mut()
                                     .rpc
@@ -445,6 +456,7 @@ pub async fn run_p2p_node(
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         connected_peers.remove(&peer_id);
                         admitted_peers.remove(&peer_id);
+                        attested_peers.remove(&peer_id);
                         pending_deployments.remove(&peer_id);
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::RelayClient(event)) => {
@@ -547,7 +559,9 @@ pub async fn run_p2p_node(
                             );
 
                             let hw = NodeResources::collect();
-                            let response = match tee::check_node_admission() {
+                            let response = match tee::check_node_admission_for_workload(
+                                workload.privacy_profile.requires_hardware_attestation(),
+                            ) {
                                 Err(reason) => HostRpcResponse::Rejected(reason),
                                 Ok(decision) => {
                                     println!("[TEE] Node admission policy: {:?}", decision);
@@ -711,17 +725,37 @@ pub async fn run_p2p_node(
                                     Ok(decision) => {
                                         println!("[TEE] Узел {} прошёл admission: {:?}", peer, decision);
                                         admitted_peers.insert(peer);
+                                        if matches!(&decision, tee::AdmissionDecision::AllowedWithAttestation(_)) {
+                                            attested_peers.insert(peer);
+                                        } else {
+                                            attested_peers.remove(&peer);
+                                        }
                                         if let Some(workloads) = pending_deployments.remove(&peer) {
+                                            let mut still_pending = Vec::new();
                                             for workload in workloads {
-                                                swarm.behaviour_mut().rpc.send_request(
+                                                if peer_can_host_workload(
+                                                    &workload,
                                                     &peer,
-                                                    HostRpcRequest::DeploySealed(workload),
-                                                );
+                                                    tee_policy,
+                                                    &admitted_peers,
+                                                    &attested_peers,
+                                                ) {
+                                                    swarm.behaviour_mut().rpc.send_request(
+                                                        &peer,
+                                                        HostRpcRequest::DeploySealed(workload),
+                                                    );
+                                                } else {
+                                                    still_pending.push(workload);
+                                                }
+                                            }
+                                            if !still_pending.is_empty() {
+                                                pending_deployments.insert(peer, still_pending);
                                             }
                                         }
                                     }
                                     Err(reason) => {
                                         admitted_peers.remove(&peer);
+                                        attested_peers.remove(&peer);
                                         pending_deployments.remove(&peer);
                                         eprintln!("[TEE] Узел {} отклонён политикой {:?}: {}", peer, tee_policy, reason);
                                     }
