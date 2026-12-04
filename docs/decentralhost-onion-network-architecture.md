@@ -165,3 +165,25 @@ No design can guarantee operation during complete network isolation, power loss,
 - Clear user-facing guarantees and limitations.
 
 Until these conditions are met, DHON remains a proposed architecture and must not be advertised as implemented, anonymous, or censorship-resistant.
+
+
+## Initial review of the existing P2P implementation
+
+A first-pass source review of `src/p2p.rs` found the following baseline. These are observations about the current code, not DHON capabilities:
+
+- The node builds libp2p TCP and WebSocket transports with Noise and Yamux, and enables libp2p relay client/server behaviours, DCUtR, AutoNAT, Identify, Ping, and Kademlia.
+- It listens on wildcard IPv4 addresses (`0.0.0.0`) for TCP and WebSocket. The effective externally reachable addresses therefore depend on host firewall, NAT, and libp2p address discovery.
+- Identify-reported listen addresses are added to the Kademlia routing table unless the current IPv4-only local-address helper rejects them. That helper checks IPv4 loopback and link-local addresses; IPv6 loopback/link-local handling is not covered by that check.
+- On connection establishment, the remote multiaddress is printed to the node log. New listen addresses are also printed. These logs should be included in the future metadata inventory and retention review.
+- Kademlia is configured in server mode with an in-memory store. The code publishes provider records for workload rendezvous keys and queries providers.
+- The current relay behaviour is libp2p Circuit Relay functionality. It is not onion routing: it does not implement DHON layered multi-hop encryption, DHON circuit selection, or DHON service rendezvous semantics.
+- The current code can dial a bootstrap multiaddress directly and includes a direct peer-dial fallback in the gateway path. These behaviours must be reviewed before any strict network-privacy mode is introduced.
+- The current peer identity is derived from a libp2p keypair and is printed at startup. Stable peer identity and address advertisement are therefore part of the current observable metadata surface.
+
+### Immediate implications
+
+1. Do not describe the current P2P network as anonymous or as implementing onion routing.
+2. Keep the existing libp2p relay path separate from DHON protocol design; it may remain useful for ordinary connectivity, but it is not a substitute for DHON.
+3. Before adding a privacy mode, define address-advertisement policy, IPv4/IPv6 filtering, log redaction, bootstrap privacy, peer-identity scoping/rotation, and explicit direct-route fallback semantics.
+4. Add regression tests for IPv4 and IPv6 local/private address classification and for any future policy that prevents direct dialing when a workload requires DHON.
+5. Review the exact libp2p version and transport behaviours before deciding whether any current component can safely be reused behind a DHON adapter.
