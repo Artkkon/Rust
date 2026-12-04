@@ -303,11 +303,18 @@ pub async fn run_p2p_node(
                         let dht_key = RecordKey::new(&workload.rendezvous_key);
                         let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
                         if connected_peers.is_empty() {
-                            let _ = workload.store_blindly_on_host();
-                            println!(
-                                "[TENANT -> LOCAL] Слот {}... зашифрован и сохранён локально.",
-                                &workload.blind_slot_id[..16]
-                            );
+                            if workload.privacy_profile.requires_hardware_attestation() {
+                                println!(
+                                    "[TEE] Конфиденциальный workload {}... не размещён: нет подключённого узла с подтверждённой аппаратной аттестацией.",
+                                    &workload.blind_slot_id[..16]
+                                );
+                            } else {
+                                let _ = workload.store_blindly_on_host();
+                                println!(
+                                    "[TENANT -> LOCAL] Слот {}... зашифрован и сохранён локально.",
+                                    &workload.blind_slot_id[..16]
+                                );
+                            }
                         } else {
                             println!(
                                 "[TENANT -> P2P] Отправляем зашифрованный слот {}... ({} пирам)...",
