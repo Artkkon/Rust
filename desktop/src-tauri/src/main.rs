@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -19,6 +21,33 @@ struct HostSnapshot {
     node_running: bool,
     node_pid: Option<u32>,
     gpu_status: String,
+}
+
+fn node_log_path() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or("LOCALAPPDATA is not available")?;
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .ok_or("Neither XDG_STATE_HOME nor HOME is available")?;
+    Ok(base.join("DecentralHost").join("logs").join("node.log"))
+}
+
+#[tauri::command]
+fn get_node_logs() -> Result<String, String> {
+    let path = node_log_path()?;
+    if !path.exists() {
+        return Ok("Логи узла пока отсутствуют. Запустите узел из раздела «Обзор».".to_string());
+    }
+    let mut file = File::open(path).map_err(|error| format!("Cannot open node log: {error}"))?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|error| format!("Cannot read node log: {error}"))?;
+    let lines: Vec<&str> = contents.lines().collect();
+    Ok(lines.into_iter().rev().take(250).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
 }
 
 fn node_binary_path() -> Result<PathBuf, String> {
@@ -95,13 +124,23 @@ fn start_node(port: u16, process: State<'_, NodeProcess>) -> Result<u32, String>
             executable.display()
         ));
     }
+    let log_path = node_log_path()?;
+    let log_dir = log_path.parent().ok_or("Node log path has no parent directory")?;
+    fs::create_dir_all(log_dir).map_err(|error| format!("Cannot create node log directory: {error}"))?;
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|error| format!("Cannot open node log: {error}"))?;
+    let stderr_file = log_file.try_clone().map_err(|error| format!("Cannot clone node log handle: {error}"))?;
+
     let mut command = Command::new(executable);
     command
         .arg("p2p")
         .arg(port.to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(stderr_file));
     if let Ok(bootstrap) = std::env::var("DECENTRALHOST_BOOTSTRAP") {
         if !bootstrap.trim().is_empty() {
             command.arg(bootstrap.trim());
@@ -128,6 +167,7 @@ fn main() {
         .manage(NodeProcess(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_host_snapshot,
+            get_node_logs,
             start_node,
             stop_node
         ])
