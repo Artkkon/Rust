@@ -61,7 +61,7 @@ impl LinuxTsmProvider {
 
         let report_dir = self.create_report_instance()?;
         let result = self.collect_in_instance(&report_dir, binding);
-        let cleanup = fs::remove_dir_all(&report_dir);
+        let cleanup = fs::remove_dir(&report_dir);
         if let Err(cleanup_error) = cleanup {
             if result.is_ok() {
                 return Err(format!("Failed to clean up TSM report instance: {cleanup_error}"));
