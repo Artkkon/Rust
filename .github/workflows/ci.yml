@@ -22,6 +22,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Generate Tauri icon resource
+        run: python3 scripts/generate-windows-icon.py
       - name: Install Tauri system dependencies
         run: |
           sudo apt-get update
@@ -44,9 +46,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Generate Windows application icon
-        shell: pwsh
-        run: ./scripts/generate-windows-icon.ps1
+      - name: Generate Tauri icon resource
+        run: python scripts/generate-windows-icon.py
       - name: Check desktop frontend syntax
         run: node --check desktop/ui/app.js
       - name: Run core tests
