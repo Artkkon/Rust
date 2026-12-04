@@ -325,6 +325,9 @@ pub async fn run_p2p_node(
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         connected_peers.insert(peer_id);
+                        if tee_policy == tee::TeePolicy::Disabled {
+                            admitted_peers.insert(peer_id);
+                        }
                         match challenge_store.issue(
                             peer_id.to_string(),
                             Duration::from_secs(20),
