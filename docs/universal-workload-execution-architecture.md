@@ -117,3 +117,8 @@ TEE attestation does not prove that a workload is benign. Account/workload abuse
 - Treating a container as a security boundary equivalent to a VM.
 - Shipping unlicensed proprietary OS images.
 - Claiming production-grade sandboxing, TEE, GPU confidentiality, or abuse prevention before corresponding tests and operational controls exist.
+
+
+## Cross-cutting privacy requirements
+
+Network anonymity, metadata minimization, and censorship resistance are separate from workload isolation and TEE placement. The requirements and current limitations are defined in [Privacy, anonymity, and censorship-resistance architecture](privacy-anonymity-censorship-resistance.md). No runtime or privacy profile may claim network anonymity until address concealment, routing behavior, leak tests, and threat-model review support that claim.
