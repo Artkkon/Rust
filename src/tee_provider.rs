@@ -29,9 +29,26 @@ pub fn platform_provider() -> Box<dyn AttestationProvider> {
     {
         Box::new(LinuxTsmProvider::default())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(WindowsGuestAttestationProvider)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Box::new(UnavailableProvider)
+    }
+}
+
+/// Explicit Windows boundary. A native confidential-guest collector is not
+/// wired yet; Windows TPM / Measured Boot is a separate device-health signal
+/// and must not be presented as SEV-SNP or TDX evidence.
+#[cfg(target_os = "windows")]
+pub struct WindowsGuestAttestationProvider;
+
+#[cfg(target_os = "windows")]
+impl AttestationProvider for WindowsGuestAttestationProvider {
+    fn collect(&self, _binding: &AttestationBinding) -> Result<AttestationEvidence, String> {
+        Err("Windows confidential-guest attestation adapter is not integrated; TPM health data is not SEV-SNP/TDX evidence".to_string())
     }
 }
 
