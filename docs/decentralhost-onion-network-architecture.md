@@ -192,3 +192,8 @@ A first-pass source review of `src/p2p.rs` found the following baseline. These a
 ## Related source audit
 
 The initial source-level metadata and network-exposure findings for the existing libp2p implementation are tracked in [Network Privacy Audit](network-privacy-audit.md). The audit identifies current address/PeerId disclosure, incomplete address classification, DHT provider metadata, plaintext node-key storage, routine log metadata, direct-route fallback, and an all-interface HTTP dashboard listener. These are current-code observations and are not DHON functionality.
+
+
+## First private-service protocol design brief
+
+The first DHON milestone's actors, trust boundaries, conceptual client/service-connector flow, intended information exposure, required security properties, open protocol decisions, threat tests, and prototype acceptance criteria are tracked in [DHON Protocol Design Brief](dhon-protocol-design-brief.md). The brief intentionally does not select a wire format or cryptographic handshake; those require a dedicated reviewed protocol specification.
