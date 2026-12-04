@@ -19,7 +19,7 @@ A platform may support the runtime and desktop application while reporting hardw
 The core Rust modules must not contain OS-specific system calls. Use traits and target-specific adapters:
 
 - Linux: configfs TSM report interface for SEV-SNP / TDX guest evidence where the kernel, firmware, and confidential-VM environment expose it.
-- Windows: a dedicated Windows guest-attestation adapter. Investigate the Microsoft Confidential VM guest attestation client/library for SEV-SNP and the supported TDX guest flow. Windows TPM / Measured Boot can be reported as a separate device-health signal, not as proof of SEV-SNP or TDX.
+- Windows confidential guests: use a dedicated Windows guest-attestation adapter. Microsoft's Azure CVM attestation tooling publishes a Windows binary and configs for both AMD SEV-SNP and Intel TDX guests; its flow returns an Azure Attestation JWT. The adapter must validate the JWT signature, issuer, audience, expiry, compliance claims, and challenge payload before accepting it. Windows TPM / Measured Boot on an ordinary PC can be reported as a separate device-health signal, not as proof of SEV-SNP or TDX.
 - Unsupported OS / hardware: return a typed Unsupported result. No fake quote, no silent security downgrade when policy is required.
 
 SEV-SNP and TDX are confidential-guest technologies. A Windows bare-metal host without a confidential guest does not become an SNP/TDX TEE merely because it has a TPM or virtualization enabled. Likewise, a provider machine and a confidential guest workload are different trust domains and must be represented separately.
@@ -28,7 +28,7 @@ SEV-SNP and TDX are confidential-guest technologies. A Windows bare-metal host w
 
 Every provider returns opaque, bounded evidence plus an explicit platform and evidence format. The verifier—not the collector—must extract signed report data and validate it against the live challenge. Required checks include vendor trust roots, signature, collateral freshness, revocation, TCB status, platform identity, report-data binding, and approved measurements.
 
-Windows support is not complete until the native collector and verifier pass the same shared fixture suite as Linux and are exercised on actual supported confidential Windows guests. TPM health attestation is an additional signal and must have a separate type and policy.
+Windows confidential-guest support is not complete until the Azure CVM token adapter validates issuer/JWKS/signature, expiry, expected TEE type, compliance status, and a hardware-bound challenge payload, passes shared negative fixtures, and is exercised on actual supported confidential Windows guests. TPM health attestation is an additional signal and must have a separate type and policy.
 
 ## Desktop application
 
