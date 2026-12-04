@@ -1,5 +1,5 @@
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, OsRng},
+    aead::{Aead, KeyInit, OsRng, Payload},
     ChaCha20Poly1305, Nonce,
 };
 use rand::RngCore;
@@ -103,14 +103,45 @@ impl SealedWorkload {
         initial_db_state: Option<&[u8]>,
         memory_limit_mb: u32,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::seal_with_privacy_profile(
+            tenant_master_key,
+            epoch_salt,
+            capabilities,
+            PrivacyProfile::Standard,
+            replication_factor,
+            plaintext_payload,
+            initial_db_state,
+            memory_limit_mb,
+        )
+    }
+
+    /// Seal a workload with the tenant's explicit privacy choice. The profile
+    /// is authenticated as AEAD associated data to prevent downgrade tampering.
+    pub fn seal_with_privacy_profile(
+        tenant_master_key: &[u8; 32],
+        epoch_salt: &[u8],
+        capabilities: WorkloadCapabilities,
+        privacy_profile: PrivacyProfile,
+        replication_factor: u8,
+        plaintext_payload: &[u8],
+        initial_db_state: Option<&[u8]>,
+        memory_limit_mb: u32,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let cipher = ChaCha20Poly1305::new(tenant_master_key.into());
+        let aad = Self::privacy_aad(privacy_profile);
 
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let ciphertext = cipher
-            .encrypt(nonce, plaintext_payload)
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext_payload,
+                    aad,
+                },
+            )
             .map_err(|e| format!("Ошибка шифрования контейнера: {:?}", e))?;
 
         let (state_nonce, encrypted_state) = match initial_db_state {
@@ -118,7 +149,13 @@ impl SealedWorkload {
                 let mut s_nonce = [0u8; 12];
                 OsRng.fill_bytes(&mut s_nonce);
                 let enc_db = cipher
-                    .encrypt(Nonce::from_slice(&s_nonce), db_bytes)
+                    .encrypt(
+                        Nonce::from_slice(&s_nonce),
+                        Payload {
+                            msg: db_bytes,
+                            aad,
+                        },
+                    )
                     .map_err(|e| format!("Ошибка шифрования БД: {:?}", e))?;
                 (Some(s_nonce), Some(enc_db))
             }
@@ -129,7 +166,7 @@ impl SealedWorkload {
         let blind_slot_id = hex::encode(blake3::hash(&rendezvous_key).as_bytes());
 
         Ok(Self {
-            privacy_profile: PrivacyProfile::Standard,
+            privacy_profile,
             rendezvous_key,
             blind_slot_id,
             capabilities,
@@ -143,28 +180,11 @@ impl SealedWorkload {
         })
     }
 
-    /// Seal a workload with the tenant's explicit privacy choice.
-    pub fn seal_with_privacy_profile(
-        tenant_master_key: &[u8; 32],
-        epoch_salt: &[u8],
-        capabilities: WorkloadCapabilities,
-        privacy_profile: PrivacyProfile,
-        replication_factor: u8,
-        plaintext_payload: &[u8],
-        initial_db_state: Option<&[u8]>,
-        memory_limit_mb: u32,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut workload = Self::seal_with_capabilities(
-            tenant_master_key,
-            epoch_salt,
-            capabilities,
-            replication_factor,
-            plaintext_payload,
-            initial_db_state,
-            memory_limit_mb,
-        )?;
-        workload.privacy_profile = privacy_profile;
-        Ok(workload)
+    fn privacy_aad(profile: PrivacyProfile) -> &'static [u8] {
+        match profile {
+            PrivacyProfile::Standard => b"decentralhost:sealed-workload:v1:standard",
+            PrivacyProfile::Confidential => b"decentralhost:sealed-workload:v1:confidential",
+        }
     }
 
     pub fn unseal_with_key(
@@ -173,9 +193,21 @@ impl SealedWorkload {
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
         let cipher = ChaCha20Poly1305::new(tenant_master_key.into());
         let nonce = Nonce::from_slice(&self.nonce);
-        cipher
-            .decrypt(nonce, self.ciphertext.as_ref())
-            .map_err(|e| format!("Ошибка расшифровки контейнера: {:?}", e).into())
+        match cipher.decrypt(
+            nonce,
+            Payload {
+                msg: self.ciphertext.as_ref(),
+                aad: Self::privacy_aad(self.privacy_profile),
+            },
+        ) {
+            Ok(plaintext) => Ok(plaintext),
+            // Preserve compatibility with legacy standard workloads that were
+            // encrypted before privacy-profile AAD was introduced.
+            Err(_) if self.privacy_profile == PrivacyProfile::Standard => cipher
+                .decrypt(nonce, self.ciphertext.as_ref())
+                .map_err(|e| format!("Ошибка расшифровки контейнера: {:?}", e).into()),
+            Err(error) => Err(format!("Ошибка расшифровки контейнера: {:?}", error).into()),
+        }
     }
 
     pub fn unseal_db_state(
@@ -185,9 +217,22 @@ impl SealedWorkload {
         match (&self.state_nonce, &self.encrypted_state) {
             (Some(s_nonce), Some(enc_db)) => {
                 let cipher = ChaCha20Poly1305::new(tenant_master_key.into());
-                let plain = cipher
-                    .decrypt(Nonce::from_slice(s_nonce), enc_db.as_ref())
-                    .map_err(|e| format!("Ошибка расшифровки БД: {:?}", e))?;
+                let nonce = Nonce::from_slice(s_nonce);
+                let plain = match cipher.decrypt(
+                    nonce,
+                    Payload {
+                        msg: enc_db.as_ref(),
+                        aad: Self::privacy_aad(self.privacy_profile),
+                    },
+                ) {
+                    Ok(plaintext) => plaintext,
+                    Err(_) if self.privacy_profile == PrivacyProfile::Standard => cipher
+                        .decrypt(nonce, enc_db.as_ref())
+                        .map_err(|e| format!("Ошибка расшифровки БД: {:?}", e))?,
+                    Err(error) => {
+                        return Err(format!("Ошибка расшифровки БД: {:?}", error).into());
+                    }
+                };
                 Ok(Some(plain))
             }
             _ => Ok(None),
@@ -235,6 +280,50 @@ mod privacy_profile_tests {
     #[test]
     fn confidential_profile_requires_hardware_attestation() {
         assert!(PrivacyProfile::Confidential.requires_hardware_attestation());
+    }
+
+    #[test]
+    fn changing_confidential_profile_to_standard_breaks_decryption() {
+        let key = [9u8; 32];
+        let mut workload = SealedWorkload::seal_with_privacy_profile(
+            &key,
+            b"downgrade-test",
+            WorkloadCapabilities::default(),
+            PrivacyProfile::Confidential,
+            1,
+            b"secret",
+            None,
+            64,
+        )
+        .unwrap();
+
+        workload.privacy_profile = PrivacyProfile::Standard;
+        assert!(workload.unseal_with_key(&key).is_err());
+    }
+
+    #[test]
+    fn legacy_standard_ciphertext_remains_decryptable() {
+        let key = [3u8; 32];
+        let nonce_bytes = [5u8; 12];
+        let cipher = ChaCha20Poly1305::new((&key).into());
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), b"legacy payload".as_ref())
+            .unwrap();
+        let workload = SealedWorkload {
+            privacy_profile: PrivacyProfile::Standard,
+            rendezvous_key: SealedWorkload::derive_rendezvous_key(&key, b"legacy"),
+            blind_slot_id: "legacy-slot".to_string(),
+            capabilities: WorkloadCapabilities::default(),
+            replication_factor: 1,
+            state_seq: 0,
+            nonce: nonce_bytes,
+            ciphertext,
+            state_nonce: None,
+            encrypted_state: None,
+            memory_limit_mb: 64,
+        };
+
+        assert_eq!(workload.unseal_with_key(&key).unwrap(), b"legacy payload");
     }
 
     #[test]
