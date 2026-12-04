@@ -305,6 +305,25 @@ pub fn evaluate_admission_with_binding(
     }
 }
 
+/// Combine the host operator's minimum policy with the tenant's request.
+/// A tenant's Confidential requirement always wins over a weaker host setting.
+pub fn policy_for_workload(host_policy: TeePolicy, requires_hardware_attestation: bool) -> TeePolicy {
+    if requires_hardware_attestation {
+        TeePolicy::Required
+    } else {
+        host_policy
+    }
+}
+
+/// Apply the effective policy for one workload. The verifier remains fail-closed
+/// until a real local quote collector and verifier are integrated.
+pub fn check_node_admission_for_workload(
+    requires_hardware_attestation: bool,
+) -> Result<AdmissionDecision, String> {
+    let policy = policy_for_workload(TeePolicy::from_env(), requires_hardware_attestation);
+    evaluate_admission(policy, None, &UnavailableVerifier)
+}
+
 /// Apply the configured policy using the currently available verifier.
 /// Until a platform provider is installed, Required intentionally fails closed.
 pub fn check_node_admission() -> Result<AdmissionDecision, String> {
@@ -562,6 +581,47 @@ mod tests {
                 },
             ),
             Err("TEE verifier is not configured on this node".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod workload_policy_tests {
+    use super::*;
+
+    #[test]
+    fn confidential_tenant_requirement_overrides_disabled_host_policy() {
+        assert_eq!(
+            policy_for_workload(TeePolicy::Disabled, true),
+            TeePolicy::Required
+        );
+    }
+
+    #[test]
+    fn confidential_tenant_requirement_overrides_preferred_host_policy() {
+        assert_eq!(
+            policy_for_workload(TeePolicy::Preferred, true),
+            TeePolicy::Required
+        );
+    }
+
+    #[test]
+    fn host_can_enforce_stricter_policy_for_standard_workloads() {
+        assert_eq!(
+            policy_for_workload(TeePolicy::Required, false),
+            TeePolicy::Required
+        );
+    }
+
+    #[test]
+    fn standard_workload_keeps_host_policy_when_host_does_not_require_tee() {
+        assert_eq!(
+            policy_for_workload(TeePolicy::Disabled, false),
+            TeePolicy::Disabled
+        );
+        assert_eq!(
+            policy_for_workload(TeePolicy::Preferred, false),
+            TeePolicy::Preferred
         );
     }
 }
