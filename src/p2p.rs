@@ -478,9 +478,20 @@ pub async fn run_p2p_node(
                                     .unwrap_or_default()
                                     .as_secs()
                             {
+                                let binding = tee::AttestationBinding {
+                                    nonce: challenge.nonce,
+                                    peer_id: challenge.peer_id.clone(),
+                                };
+                                let evidence = tee_provider::LinuxTsmProvider::default()
+                                    .collect(&binding)
+                                    .map_err(|reason| {
+                                        eprintln!("[TEE] Не удалось получить аппаратное доказательство: {reason}");
+                                        reason
+                                    })
+                                    .ok();
                                 HostRpcResponse::AttestationProbeResult {
                                     challenge,
-                                    evidence: None,
+                                    evidence,
                                 }
                             } else {
                                 HostRpcResponse::Rejected(
