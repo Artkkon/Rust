@@ -5,6 +5,7 @@ mod p2p;
 mod runtime;
 mod telemetry;
 mod tee;
+mod tee_provider;
 mod workload;
 
 use identity::NodeIdentity;
