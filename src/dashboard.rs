@@ -1,7 +1,7 @@
 use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
 use crate::runtime::build_demo_wasm_app;
 use crate::telemetry::{NodeResources, ServiceReceipt};
-use crate::workload::{ExecutionMode, SealedWorkload, WorkloadCapabilities};
+use crate::workload::{ExecutionMode, PrivacyProfile, SealedWorkload, WorkloadCapabilities};
 use ed25519_dalek::SigningKey;
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -523,6 +523,12 @@ pub fn build_workload_from_query(query: &str) -> Result<SealedWorkload, String> 
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     let epoch_tag = parse_param(query, "slot_tag").unwrap_or("epoch-1");
+    let privacy_profile = match parse_param(query, "privacy").unwrap_or("standard") {
+        "standard" => PrivacyProfile::Standard,
+        "preferred" => PrivacyProfile::Preferred,
+        "confidential" => PrivacyProfile::Confidential,
+        other => return Err(format!("Unknown privacy profile: {other}")),
+    };
 
     let (caps, initial_db): (WorkloadCapabilities, Option<&[u8]>) = match profile {
         "bot" => (
@@ -561,10 +567,11 @@ pub fn build_workload_from_query(query: &str) -> Result<SealedWorkload, String> 
 
     let tenant_key = [42u8; 32];
     let payload = build_demo_wasm_app();
-    SealedWorkload::seal_with_capabilities(
+    SealedWorkload::seal_with_privacy_profile(
         &tenant_key,
         epoch_tag.as_bytes(),
         caps,
+        privacy_profile,
         replicas,
         &payload,
         initial_db,
@@ -705,6 +712,12 @@ pub fn render_dashboard_html(
         <option value="web">{opt_web}</option>
         <option value="bot">{opt_bot}</option>
         <option value="ai">{opt_ai}</option>
+      </select>
+      <label>Уровень приватности / Privacy level:</label>
+      <select name="privacy">
+        <option value="standard">Обычный — стандартные узлы / Standard</option>
+        <option value="preferred">Повышенная приватность — предпочитать TEE / Prefer TEE</option>
+        <option value="confidential">Максимальная приватность — только проверенный TEE / Require verified TEE</option>
       </select>
       <label>{l_slot_tag}</label>
       <input type="text" name="slot_tag" value="app-prod-1">
