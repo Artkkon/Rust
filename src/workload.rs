@@ -15,6 +15,23 @@ pub enum ExecutionMode {
     AiInferenceJob { engine: String },
 }
 
+/// Privacy requirements are selected by the tenant for each workload.
+/// Standard keeps broad host compatibility; Confidential requires verified
+/// hardware-backed attestation before the workload may be placed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyProfile {
+    #[default]
+    Standard,
+    Confidential,
+}
+
+impl PrivacyProfile {
+    pub fn requires_hardware_attestation(self) -> bool {
+        matches!(self, Self::Confidential)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkloadCapabilities {
     pub execution_mode: ExecutionMode,
@@ -38,6 +55,8 @@ impl Default for WorkloadCapabilities {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealedWorkload {
+    #[serde(default)]
+    pub privacy_profile: PrivacyProfile,
     pub rendezvous_key: [u8; 32],
     pub blind_slot_id: String,
     pub capabilities: WorkloadCapabilities,
@@ -110,6 +129,7 @@ impl SealedWorkload {
         let blind_slot_id = hex::encode(blake3::hash(&rendezvous_key).as_bytes());
 
         Ok(Self {
+            privacy_profile: PrivacyProfile::Standard,
             rendezvous_key,
             blind_slot_id,
             capabilities,
@@ -121,6 +141,30 @@ impl SealedWorkload {
             encrypted_state,
             memory_limit_mb,
         })
+    }
+
+    /// Seal a workload with the tenant's explicit privacy choice.
+    pub fn seal_with_privacy_profile(
+        tenant_master_key: &[u8; 32],
+        epoch_salt: &[u8],
+        capabilities: WorkloadCapabilities,
+        privacy_profile: PrivacyProfile,
+        replication_factor: u8,
+        plaintext_payload: &[u8],
+        initial_db_state: Option<&[u8]>,
+        memory_limit_mb: u32,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut workload = Self::seal_with_capabilities(
+            tenant_master_key,
+            epoch_salt,
+            capabilities,
+            replication_factor,
+            plaintext_payload,
+            initial_db_state,
+            memory_limit_mb,
+        )?;
+        workload.privacy_profile = privacy_profile;
+        Ok(workload)
     }
 
     pub fn unseal_with_key(
@@ -175,5 +219,39 @@ impl SealedWorkload {
         let serialized = serde_json::to_vec(self)?;
         fs::write(&file_path, serialized)?;
         Ok(file_path)
+    }
+}
+#[cfg(test)]
+mod privacy_profile_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_workload_defaults_to_standard_privacy() {
+        let profile = PrivacyProfile::default();
+        assert_eq!(profile, PrivacyProfile::Standard);
+        assert!(!profile.requires_hardware_attestation());
+    }
+
+    #[test]
+    fn confidential_profile_requires_hardware_attestation() {
+        assert!(PrivacyProfile::Confidential.requires_hardware_attestation());
+    }
+
+    #[test]
+    fn privacy_profile_survives_serialization() {
+        let key = [7u8; 32];
+        let workload = SealedWorkload::seal_with_privacy_profile(
+            &key,
+            b"privacy-test",
+            WorkloadCapabilities::default(),
+            PrivacyProfile::Confidential,
+            1,
+            b"private workload",
+            None,
+            64,
+        ).unwrap();
+        let encoded = serde_json::to_vec(&workload).unwrap();
+        let decoded: SealedWorkload = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.privacy_profile, PrivacyProfile::Confidential);
     }
 }
