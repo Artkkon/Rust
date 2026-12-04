@@ -150,4 +150,4 @@ It must demonstrate:
 
 The current libp2p Noise transport and Circuit Relay behaviours may remain useful for ordinary P2P connectivity or as transport building blocks after review. They do not implement this design. Existing Kademlia provider records, stable PeerIds, direct dialing, and address advertisement must not be reused as DHON discovery or routing semantics without privacy redesign.
 
-See [Network Privacy Audit](network-privacy-audit.md) for the current-code findings and [DHON Architecture](decentralhost-onion-network-architecture.md) for the overall system direction.
+See [Network Privacy Audit](network-privacy-audit.md) for the current-code findings, [DHON Architecture](decentralhost-onion-network-architecture.md) for the overall system direction, and [DHON Service Discovery and Rendezvous ADR](dhon-service-discovery-rendezvous-adr.md) for the discovery/rendezvous information model.
