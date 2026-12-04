@@ -187,3 +187,8 @@ A first-pass source review of `src/p2p.rs` found the following baseline. These a
 3. Before adding a privacy mode, define address-advertisement policy, IPv4/IPv6 filtering, log redaction, bootstrap privacy, peer-identity scoping/rotation, and explicit direct-route fallback semantics.
 4. Add regression tests for IPv4 and IPv6 local/private address classification and for any future policy that prevents direct dialing when a workload requires DHON.
 5. Review the exact libp2p version and transport behaviours before deciding whether any current component can safely be reused behind a DHON adapter.
+
+
+## Related source audit
+
+The initial source-level metadata and network-exposure findings for the existing libp2p implementation are tracked in [Network Privacy Audit](network-privacy-audit.md). The audit identifies current address/PeerId disclosure, incomplete address classification, DHT provider metadata, plaintext node-key storage, routine log metadata, direct-route fallback, and an all-interface HTTP dashboard listener. These are current-code observations and are not DHON functionality.
