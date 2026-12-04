@@ -51,7 +51,7 @@ fn get_node_logs() -> Result<String, String> {
     Ok(lines[start..].join("\n"))
 }
 
-fn node_binary_path() -> Result<PathBuf, String> {
+fn node_binary_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("DECENTRALHOST_NODE_BIN") {
         return Ok(PathBuf::from(path));
     }
@@ -64,6 +64,16 @@ fn node_binary_path() -> Result<PathBuf, String> {
     let candidates = ["decentralhost", "rust"];
     for name in candidates {
         let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let resource_directory = app
+        .path()
+        .resource_dir()
+        .map_err(|error| format!("Cannot locate bundled resources: {error}"))?;
+    for name in candidates {
+        let candidate = resource_directory.join(name);
         if candidate.is_file() {
             return Ok(candidate);
         }
@@ -112,7 +122,7 @@ fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, St
 }
 
 #[tauri::command]
-fn start_node(port: u16, process: State<'_, NodeProcess>) -> Result<u32, String> {
+fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>) -> Result<u32, String> {
     if port == 0 {
         return Err("Port must be between 1 and 65535".to_string());
     }
@@ -124,7 +134,7 @@ fn start_node(port: u16, process: State<'_, NodeProcess>) -> Result<u32, String>
         *slot = None;
     }
 
-    let executable = node_binary_path()?;
+    let executable = node_binary_path(&app)?;
     if !executable.is_file() {
         return Err(format!(
             "Node binary not found at {}. Set DECENTRALHOST_NODE_BIN to its full path.",
