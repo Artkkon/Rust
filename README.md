@@ -35,11 +35,9 @@ Example:
 DECENTRALHOST_TEE_POLICY=preferred cargo run -- p2p 9001
 ```
 
-The current TEE module defines the policy, evidence model, verifier interface. On Linux, a configfs TSM collector can request raw SEV-SNP or TDX evidence and bind it to the live challenge; it does not verify that evidence. The current P2P probe returns collected evidence when the kernel provider is available. The current TEE module defines the policy, evidence model, verifier interface,
-and admission tests. It does **not** yet collect or cryptographically verify
-hardware quotes. The configured verifier is intentionally unavailable, so
-`required` rejects admission until a real platform provider is integrated.
-Do not describe a node as hardware-attested based only on this policy setting.
+The TEE module defines the policy, evidence model, verifier interface, and admission checks. On Linux, a configfs TSM collector can request raw SEV-SNP or TDX evidence and bind it to the live challenge. The P2P probe returns that evidence when the matching kernel provider is available.
+
+Collection is not verification. The configured verifier is intentionally unavailable, so `required` still rejects admission; `preferred` may continue without verified TEE evidence. Do not describe a node as hardware-attested based only on evidence collection or this policy setting.
 
 Planned providers include Intel SGX/TDX, AMD SEV-SNP and Arm CCA. A production
 verifier must validate vendor signatures and certificate chains, revocation
