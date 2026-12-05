@@ -1,0 +1,414 @@
+use crate::economy::HostOffer;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+const SCHEMA_VERSION: u32 = 1;
+const MAX_STORE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_REMOTE_PUBLISHERS: usize = 4096;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedState {
+    schema_version: u32,
+    local_offer: HostOffer,
+    remote_offers: BTreeMap<String, HostOffer>,
+}
+
+pub struct HostOfferStore {
+    state_dir: PathBuf,
+    state: PersistedState,
+    _process_lock: File,
+}
+
+impl HostOfferStore {
+    pub fn open_default() -> Result<Self, String> {
+        Self::open(state_directory()?)
+    }
+
+    fn open(state_dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&state_dir)
+            .map_err(|error| format!("cannot create node state directory: {error}"))?;
+        set_private_directory_permissions(&state_dir)?;
+        let state_dir = fs::canonicalize(&state_dir)
+            .map_err(|error| format!("cannot resolve node state directory: {error}"))?;
+
+        let lock_path = state_dir.join("host-offers.lock");
+        let mut lock_options = OpenOptions::new();
+        lock_options.write(true).create_new(true);
+        set_private_file_options(&mut lock_options);
+        let mut process_lock = lock_options.open(&lock_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "node state is already locked ({}); ensure no other node uses this state directory.                      If the previous process crashed, verify it is stopped before removing the stale lock file",
+                    lock_path.display()
+                )
+            } else {
+                format!("cannot acquire node state lock: {error}")
+            }
+        })?;
+        writeln!(process_lock, "pid={}", std::process::id())
+            .and_then(|_| process_lock.sync_all())
+            .map_err(|error| format!("cannot persist node state lock: {error}"))?;
+
+        let state_path = state_dir.join("host-offers.json");
+        let mut state = if state_path.exists() {
+            let metadata = fs::symlink_metadata(&state_path)
+                .map_err(|error| format!("cannot inspect host offer store: {error}"))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err("host offer store must be a regular file, not a symlink".to_string());
+            }
+            if metadata.len() > MAX_STORE_BYTES {
+                return Err("host offer store exceeds the maximum supported size".to_string());
+            }
+            let mut file = File::open(&state_path)
+                .map_err(|error| format!("cannot open host offer store: {error}"))?;
+            let mut encoded = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_STORE_BYTES + 1)
+                .read_to_end(&mut encoded)
+                .map_err(|error| format!("cannot read host offer store: {error}"))?;
+            if encoded.len() as u64 > MAX_STORE_BYTES {
+                return Err("host offer store exceeds the maximum supported size".to_string());
+            }
+            serde_json::from_slice::<PersistedState>(&encoded)
+                .map_err(|error| format!("host offer store is corrupt; refusing unsafe reset: {error}"))?
+        } else {
+            PersistedState {
+                schema_version: SCHEMA_VERSION,
+                local_offer: HostOffer::default(),
+                remote_offers: BTreeMap::new(),
+            }
+        };
+
+        if state.schema_version != SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported host offer store schema {}; expected {}; refusing unsafe reset",
+                state.schema_version, SCHEMA_VERSION
+            ));
+        }
+
+        let now = unix_now();
+        state.local_offer.validate_at(now)
+            .map_err(|reason| format!("persisted local host offer is invalid: {reason}"))?;
+        if state.remote_offers.len() > MAX_REMOTE_PUBLISHERS {
+            return Err("persisted remote host offer catalogue exceeds its configured bound".to_string());
+        }
+        for (peer_id, offer) in &state.remote_offers {
+            if peer_id.is_empty() || peer_id.len() > 128 {
+                return Err("persisted remote host offer has an invalid publisher id".to_string());
+            }
+            offer.validate_at(now)
+                .map_err(|reason| format!("persisted remote offer from {peer_id} is invalid: {reason}"))?;
+        }
+
+        let first_run = !state_path.exists();
+        let expired_remote_count = state.remote_offers.len();
+        state.remote_offers.retain(|_, offer| offer.expires_at_unix > now);
+        let changed = first_run || state.remote_offers.len() != expired_remote_count;
+        let mut store = Self {
+            state_dir,
+            state,
+            _process_lock: process_lock,
+        };
+        if changed {
+            store.persist()?;
+        }
+        Ok(store)
+    }
+
+    pub fn local_offer(&self) -> HostOffer {
+        self.state.local_offer.clone()
+    }
+
+    pub fn remote_offers(&self) -> BTreeMap<String, HostOffer> {
+        self.state.remote_offers.clone()
+    }
+
+    pub fn update_local_prices(
+        &mut self,
+        storage: u64,
+        bandwidth: u64,
+        ram: u64,
+        vram: u64,
+        gpu_second: u64,
+        now: u64,
+    ) -> Result<HostOffer, String> {
+        let mut next = self.state.clone();
+        next.local_offer.update_prices(storage, bandwidth, ram, vram, gpu_second, now)?;
+        next.local_offer.validate_at(now)
+            .map_err(|reason| format!("updated local host offer is invalid: {reason}"))?;
+        self.commit(next)?;
+        Ok(self.state.local_offer.clone())
+    }
+
+    pub fn renew_local_offer(&mut self, now: u64) -> Result<HostOffer, String> {
+        let mut next = self.state.clone();
+        next.local_offer.renew(now)?;
+        next.local_offer.validate_at(now)
+            .map_err(|reason| format!("renewed local host offer is invalid: {reason}"))?;
+        self.commit(next)?;
+        Ok(self.state.local_offer.clone())
+    }
+
+    pub fn store_remote_offer(
+        &mut self,
+        authenticated_peer_id: &str,
+        offer: HostOffer,
+        now: u64,
+    ) -> Result<u64, &'static str> {
+        if authenticated_peer_id.is_empty() || authenticated_peer_id.len() > 128 {
+            return Err("invalid_publisher_id");
+        }
+        offer.validate_at(now)?;
+        let current = self.state.remote_offers.get(authenticated_peer_id);
+        match current {
+            Some(existing) if offer.offer_version < existing.offer_version => {
+                return Err("stale_offer_version");
+            }
+            Some(existing) if offer.offer_version == existing.offer_version && *existing == offer => {
+                return Ok(existing.offer_version);
+            }
+            Some(existing) if offer.offer_version == existing.offer_version => {
+                return Err("conflicting_offer_version");
+            }
+            _ => {}
+        }
+        if current.is_none() && self.state.remote_offers.len() >= MAX_REMOTE_PUBLISHERS {
+            return Err("offer_store_full");
+        }
+
+        let version = offer.offer_version;
+        let mut next = self.state.clone();
+        next.remote_offers.insert(authenticated_peer_id.to_string(), offer);
+        self.commit(next).map_err(|_| "offer_persistence_failed")?;
+        Ok(version)
+    }
+
+    pub fn prune_expired_remote(&mut self, now: u64) -> Result<usize, String> {
+        let mut next = self.state.clone();
+        let before = next.remote_offers.len();
+        next.remote_offers.retain(|_, offer| offer.expires_at_unix > now);
+        let removed = before - next.remote_offers.len();
+        if removed > 0 {
+            self.commit(next)?;
+        }
+        Ok(removed)
+    }
+
+    fn commit(&mut self, next: PersistedState) -> Result<(), String> {
+        self.persist_state(&next)?;
+        self.state = next;
+        Ok(())
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        self.persist_state(&self.state)
+    }
+
+    fn persist_state(&self, state: &PersistedState) -> Result<(), String> {
+        let encoded = serde_json::to_vec(state)
+            .map_err(|error| format!("cannot serialize host offer store: {error}"))?;
+        if encoded.len() as u64 > MAX_STORE_BYTES {
+            return Err("host offer store would exceed the maximum supported size".to_string());
+        }
+        let target = self.state_dir.join("host-offers.json");
+        let temporary = self.state_dir.join(format!("host-offers.{}.tmp", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        set_private_file_options(&mut options);
+        let mut file = options.open(&temporary)
+            .map_err(|error| format!("cannot create temporary host offer store: {error}"))?;
+        let write_result = file.write_all(&encoded).and_then(|_| file.sync_all());
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("cannot flush temporary host offer store: {error}"));
+        }
+        drop(file);
+        if let Err(error) = atomic_replace(&temporary, &target) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("cannot atomically replace host offer store: {error}"));
+        }
+        File::open(&self.state_dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("host offer store committed but directory sync failed: {error}"))?;
+        Ok(())
+    }
+}
+
+impl Drop for HostOfferStore {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.state_dir.join("host-offers.lock"));
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn state_directory() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let root = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .ok_or("LOCALAPPDATA/APPDATA is not configured")?;
+        return Ok(PathBuf::from(root).join("DecentralHost").join("node-state"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or("HOME is not configured")?;
+        return Ok(PathBuf::from(home).join("Library").join("Application Support").join("DecentralHost").join("node-state"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
+            return Ok(PathBuf::from(root).join("decentralhost").join("node"));
+        }
+        let home = std::env::var_os("HOME").ok_or("HOME is not configured")?;
+        return Ok(PathBuf::from(home).join(".local").join("state").join("decentralhost").join("node"));
+    }
+    #[allow(unreachable_code)]
+    Err("unsupported operating system for node state directory".to_string())
+}
+
+#[cfg(unix)]
+fn set_private_directory_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("cannot restrict node state directory permissions: {error}"))
+}
+
+#[cfg(not(unix))]
+fn set_private_directory_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_file_options(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+}
+
+#[cfg(not(unix))]
+fn set_private_file_options(_options: &mut OpenOptions) {}
+
+#[cfg(not(windows))]
+fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::os::windows::ffi::OsStrExt as _;
+    #[link(name = "Kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing_name: *const u16, new_name: *const u16, flags: u32) -> i32;
+    }
+    let source_wide: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination_wide: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+    let result = unsafe {
+        MoveFileExW(source_wide.as_ptr(), destination_wide.as_ptr(), 0x1 | 0x8)
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        let _ = ptr::null::<u8>();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+
+    fn test_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "decentralhost-host-offer-store-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn first_open_persists_default_and_restart_preserves_version() {
+        let dir = test_dir();
+        let first_version;
+        {
+            let store = HostOfferStore::open(dir.clone()).unwrap();
+            first_version = store.local_offer().offer_version;
+            assert_eq!(first_version, 1);
+        }
+        {
+            let store = HostOfferStore::open(dir.clone()).unwrap();
+            assert_eq!(store.local_offer().offer_version, first_version);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_update_is_durable_before_return_and_advances_after_restart() {
+        let dir = test_dir();
+        {
+            let mut store = HostOfferStore::open(dir.clone()).unwrap();
+            let updated = store.update_local_prices(100, 50, 20, 10, 5, unix_now()).unwrap();
+            assert_eq!(updated.offer_version, 2);
+            assert_eq!(updated.price_per_mb_storage, 100);
+        }
+        {
+            let mut store = HostOfferStore::open(dir.clone()).unwrap();
+            assert_eq!(store.local_offer().offer_version, 2);
+            let renewed = store.renew_local_offer(unix_now()).unwrap();
+            assert_eq!(renewed.offer_version, 3);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_offers_survive_restart_and_keep_version_rules() {
+        let dir = test_dir();
+        let peer = "12D3KooWTestPublisher";
+        let offer = HostOffer::new_default(unix_now());
+        {
+            let mut store = HostOfferStore::open(dir.clone()).unwrap();
+            assert_eq!(store.store_remote_offer(peer, offer.clone(), unix_now()), Ok(1));
+        }
+        {
+            let mut store = HostOfferStore::open(dir.clone()).unwrap();
+            assert_eq!(store.remote_offers().get(peer), Some(&offer));
+            assert_eq!(store.store_remote_offer(peer, offer.clone(), unix_now()), Ok(1));
+            let mut conflict = offer.clone();
+            conflict.price_per_mb_storage += 1;
+            assert_eq!(store.store_remote_offer(peer, conflict, unix_now()), Err("conflicting_offer_version"));
+            let stale = HostOffer::new_default(unix_now());
+            assert_eq!(store.store_remote_offer(peer, stale, unix_now()), Ok(1));
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_store_fails_closed_instead_of_resetting_version() {
+        let dir = test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("host-offers.json"), b"{not-json").unwrap();
+        assert!(HostOfferStore::open(dir.clone()).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn second_process_lock_attempt_is_rejected() {
+        let dir = test_dir();
+        let first = HostOfferStore::open(dir.clone()).unwrap();
+        assert!(HostOfferStore::open(dir.clone()).is_err());
+        drop(first);
+        assert!(HostOfferStore::open(dir.clone()).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
