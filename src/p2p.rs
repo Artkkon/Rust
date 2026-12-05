@@ -1,6 +1,3 @@
-use crate::dashboard::{
-    apply_policy_query, build_workload_from_query, render_dashboard_html, UiLang,
-};
 use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
@@ -24,7 +21,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
@@ -70,11 +66,6 @@ pub enum HostRpcResponse {
     Rejected(String),
 }
 
-enum InternalCommand {
-    BroadcastPolicy(SignedEconomicPolicy),
-    DeployWorkload(SealedWorkload),
-}
-
 #[derive(NetworkBehaviour)]
 pub struct HostingBehaviour {
     pub kademlia: kad::Behaviour<MemoryStore>,
@@ -107,6 +98,10 @@ fn is_local_only_addr(addr: &Multiaddr) -> bool {
         }
     }
     false
+}
+
+fn is_reserved_management_path(path: &str) -> bool {
+    matches!(path, "/dashboard" | "/api/update-policy" | "/api/deploy")
 }
 
 fn peer_can_host_workload(
@@ -269,7 +264,6 @@ pub async fn run_p2p_node(
         None => None,
     };
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InternalCommand>();
     let mut connected_peers: HashSet<PeerId> = HashSet::new();
     let tee_policy = tee::TeePolicy::from_env();
     let challenge_store = tee::AttestationChallengeStore::new();
@@ -284,78 +278,6 @@ pub async fn run_p2p_node(
 
     loop {
         tokio::select! {
-            Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    InternalCommand::BroadcastPolicy(signed_pol) => {
-                        println!(
-                            "[OWNER -> P2P] Рассылаем подписанную политику v{} ({} пирам)...",
-                            signed_pol.policy.policy_version,
-                            connected_peers.len()
-                        );
-                        for peer in &connected_peers {
-                            swarm.behaviour_mut().rpc.send_request(
-                                peer,
-                                HostRpcRequest::BroadcastEconomicPolicy(signed_pol.clone()),
-                            );
-                        }
-                    }
-                    InternalCommand::DeployWorkload(workload) => {
-                        let dht_key = RecordKey::new(&workload.rendezvous_key);
-                        let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
-                        if connected_peers.is_empty() {
-                            if workload.privacy_profile.requires_hardware_attestation() {
-                                println!(
-                                    "[TEE] Конфиденциальный workload {}... не размещён: нет подключённого узла с подтверждённой аппаратной аттестацией.",
-                                    &workload.blind_slot_id[..16]
-                                );
-                            } else {
-                                let _ = workload.store_blindly_on_host();
-                                println!(
-                                    "[TENANT -> LOCAL] Слот {}... зашифрован и сохранён локально.",
-                                    &workload.blind_slot_id[..16]
-                                );
-                            }
-                        } else {
-                            println!(
-                                "[TENANT -> P2P] Отправляем зашифрованный слот {}... ({} пирам)...",
-                                &workload.blind_slot_id[..16],
-                                connected_peers.len()
-                            );
-                            let mut candidates: Vec<PeerId> = connected_peers.iter().copied().collect();
-                            if workload.privacy_profile.prefers_hardware_attestation() {
-                                candidates.sort_by_key(|peer| {
-                                    peer_attestation_priority(
-                                        &workload,
-                                        peer,
-                                        &admitted_peers,
-                                        &attested_peers,
-                                    )
-                                });
-                            }
-                            for peer in candidates
-                                .into_iter()
-                                .take(workload.replication_factor.max(1) as usize)
-                            {
-                                if peer_can_host_workload(&workload, &peer, tee_policy, &admitted_peers, &attested_peers) {
-                                    swarm.behaviour_mut().rpc.send_request(
-                                        &peer,
-                                        HostRpcRequest::DeploySealed(workload.clone()),
-                                    );
-                                } else {
-                                    pending_deployments
-                                        .entry(peer)
-                                        .or_default()
-                                        .push(workload.clone());
-                                    println!(
-                                        "[TEE] Размещение у {} отложено до завершения admission handshake",
-                                        peer
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             event = swarm.select_next_some() => {
                 match event {
                     SwarmEvent::NewListenAddr { address, .. } => {
@@ -823,25 +745,24 @@ pub async fn run_p2p_node(
                                 }
 
                                 let mem_limit = sealed.memory_limit_mb;
-                                let pol_for_http = policy_state.clone();
-                                let key_for_http = signing_key_arc.clone();
-                                let tx_for_http = cmd_tx.clone();
                                 match sealed.unseal_with_key(&tenant_key) {
                                     Ok(wasm_bundle) if !gateway_bound => {
                                         gateway_bound = true;
                                         println!(
-                                            "[GATEWAY] HTTP-шлюз и личные кабинеты слушают 0.0.0.0:8080 (/dashboard)"
+                                            "[GATEWAY] Публичный HTTP-шлюз workload слушает 0.0.0.0:8080; management routes disabled"
                                         );
                                         tokio::spawn(async move {
-                                            if let Ok(listener) =
-                                                tokio::net::TcpListener::bind("0.0.0.0:8080").await
-                                            {
-                                                loop {
-                                                    if let Ok((mut stream, _)) = listener.accept().await {
+                                            let listener = match tokio::net::TcpListener::bind("0.0.0.0:8080").await {
+                                                Ok(listener) => listener,
+                                                Err(error) => {
+                                                    eprintln!("[GATEWAY] Не удалось запустить публичный listener: {}", error);
+                                                    return;
+                                                }
+                                            };
+                                            loop {
+                                                match listener.accept().await {
+                                                    Ok((mut stream, _)) => {
                                                         let bundle = wasm_bundle.clone();
-                                                        let pol_ref = pol_for_http.clone();
-                                                        let key_ref = key_for_http.clone();
-                                                        let tx_ref = tx_for_http.clone();
                                                         tokio::spawn(async move {
                                                             let mut req_buf = [0u8; 2048];
                                                             let n = stream.read(&mut req_buf).await.unwrap_or(0);
@@ -851,82 +772,40 @@ pub async fn run_p2p_node(
                                                                 .next()
                                                                 .and_then(|line| line.split_whitespace().nth(1))
                                                                 .unwrap_or("/");
+                                                            let (path, _) = full_path
+                                                                .split_once('?')
+                                                                .unwrap_or((full_path, ""));
 
-                                                            let (path, query) = match full_path.split_once('?') {
-                                                                Some((p, q)) => (p, q),
-                                                                None => (full_path, ""),
-                                                            };
-                                                            let lang = UiLang::from_query(query);
-
-                                                            if path == "/api/update-policy" {
-                                                                if let Some(signed) = apply_policy_query(query, &pol_ref, &key_ref) {
-                                                                    let _ = tx_ref.send(InternalCommand::BroadcastPolicy(signed));
-                                                                }
-                                                                let msg = if lang == UiLang::En {
-                                                                    "Policy+signed+and+broadcasted+to+peers"
-                                                                } else {
-                                                                    "Тарифы+подписаны+и+разосланы+в+сеть"
-                                                                };
-                                                                let redirect = format!(
-                                                                    "HTTP/1.1 302 Found\r\nLocation: /dashboard?lang={}&notice={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                                                    lang.code(),
-                                                                    msg
+                                                            if is_reserved_management_path(path) {
+                                                                let body = b"Not Found";
+                                                                let header = format!(
+                                                                    "HTTP/1.1 404 Not Found\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: {}\\r\\nCache-Control: no-store\\r\\nConnection: close\\r\\n\\r\\n",
+                                                                    body.len()
                                                                 );
-                                                                let _ = stream.write_all(redirect.as_bytes()).await;
+                                                                let _ = stream.write_all(header.as_bytes()).await;
+                                                                let _ = stream.write_all(body).await;
                                                                 return;
                                                             }
 
-                                                            if path == "/api/deploy" {
-                                                                let msg = match build_workload_from_query(query) {
-                                                                    Ok(w) => {
-                                                                        let slot_short = w.blind_slot_id[..12].to_string();
-                                                                        let _ = tx_ref.send(InternalCommand::DeployWorkload(w));
-                                                                        if lang == UiLang::En {
-                                                                            format!("Encrypted+slot+{}...+dispatched+to+swarm", slot_short)
-                                                                        } else {
-                                                                            format!("Зашифрованный+слот+{}...+отправлен+в+рой", slot_short)
-                                                                        }
-                                                                    }
-                                                                    Err(e) => format!("Error:+{}", e.replace(' ', "+")),
-                                                                };
-                                                                let redirect = format!(
-                                                                    "HTTP/1.1 302 Found\r\nLocation: /dashboard?lang={}&notice={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                                                    lang.code(),
-                                                                    msg
-                                                                );
-                                                                let _ = stream.write_all(redirect.as_bytes()).await;
-                                                                return;
-                                                            }
-
-                                                            let body = if path == "/dashboard" {
-                                                                let notice_text = query
-                                                                    .split('&')
-                                                                    .find_map(|p| p.strip_prefix("notice="))
-                                                                    .map(|s| s.replace('+', " "));
-                                                                render_dashboard_html(
-                                                                    &pol_ref,
-                                                                    lang,
-                                                                    notice_text.as_deref(),
-                                                                )
-                                                                .into_bytes()
-                                                            } else {
-                                                                match execute_workload_in_sandbox(
-                                                                    &bundle,
-                                                                    path,
-                                                                    mem_limit,
-                                                                ) {
-                                                                    Ok(out) => out,
-                                                                    Err(e) => format!("Sandbox error: {}", e).into_bytes(),
-                                                                }
+                                                            let body = match execute_workload_in_sandbox(
+                                                                &bundle,
+                                                                path,
+                                                                mem_limit,
+                                                            ) {
+                                                                Ok(out) => out,
+                                                                Err(error) => format!("Sandbox error: {}", error).into_bytes(),
                                                             };
-
                                                             let header = format!(
-                                                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                                                "HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=utf-8\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n",
                                                                 body.len()
                                                             );
                                                             let _ = stream.write_all(header.as_bytes()).await;
                                                             let _ = stream.write_all(&body).await;
                                                         });
+                                                    }
+                                                    Err(error) => {
+                                                        eprintln!("[GATEWAY] Ошибка accept: {}", error);
+                                                        break;
                                                     }
                                                 }
                                             }
@@ -1073,6 +952,20 @@ mod privacy_placement_tests {
             state_nonce: None,
             encrypted_state: None,
             memory_limit_mb: 64,
+        }
+    }
+
+    #[test]
+    fn public_gateway_blocks_management_routes() {
+        for path in ["/dashboard", "/api/update-policy", "/api/deploy"] {
+            assert!(is_reserved_management_path(path), "{path} must stay private");
+        }
+    }
+
+    #[test]
+    fn public_gateway_allows_application_paths() {
+        for path in ["/", "/index.html", "/health", "/api/public"] {
+            assert!(!is_reserved_management_path(path), "{path} is an application path");
         }
     }
 
