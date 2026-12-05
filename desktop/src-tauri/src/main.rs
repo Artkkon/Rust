@@ -145,7 +145,7 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
     if port == 0 {
         return Err("Port must be between 1 and 65535".to_string());
     }
-    let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
     if let Some(node) = slot.as_mut() {
         if node.child.try_wait().map_err(|error| error.to_string())?.is_none() {
             return Ok(node.child.id());
@@ -291,7 +291,7 @@ fn get_control_events(process: State<'_, NodeProcess>) -> Result<Vec<ControlEven
 
 #[tauri::command]
 fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
-    let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
     if let Some(mut node) = slot.take() {
         node.child.kill().map_err(|error| format!("Cannot stop node: {error}"))?;
         node.child.wait().map_err(|error| format!("Cannot reap node process: {error}"))?;
@@ -316,7 +316,7 @@ fn main() {
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<NodeProcess>();
-            if let Ok(mut slot) = state.0.lock() {
+            if let Ok(mut slot) = state.node.lock() {
                 if let Some(mut node) = slot.take() {
                     let _ = node.child.kill();
                     let _ = node.child.wait();
