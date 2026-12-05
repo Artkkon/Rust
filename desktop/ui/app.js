@@ -52,6 +52,7 @@ async function refresh() {
 
 async function updateNodePolicy() {
   if (!invoke) return showToast("Управление тарифами доступно в установленном Desktop-приложении.");
+  if (pendingControlCommands.size > 0) return showToast("Дождитесь завершения предыдущего обновления политики.");
   const fields = [
     ["fee_bps", "policy-fee-bps", 5000],
     ["storage", "policy-storage", Number.MAX_SAFE_INTEGER],
@@ -100,9 +101,20 @@ function renderPolicyPeerProgress(pending, timedOut = false) {
   if (counts.disconnected) parts.push("отключились: " + counts.disconnected);
   if (counts.transport_failed) parts.push("ошибка связи: " + counts.transport_failed);
   if (waiting) parts.push((timedOut ? "без результата: " : "ожидаются: ") + waiting);
+  const statusLabels = {
+    accepted: "принял",
+    rejected: "отклонил",
+    timeout: "тайм-аут",
+    disconnected: "отключился",
+    transport_failed: "ошибка связи"
+  };
+  const peerDetails = Array.from(pending.outcomes.entries())
+    .map(([peerId, status]) => peerId.slice(0, 18) + "…: " + (statusLabels[status] || status))
+    .join("\\n");
   setText("policy-peer-status", target === 0
     ? "Нет подключённых пиров для распространения политики."
-    : "Ответы пиров (" + received + "/" + target + "): " + (parts.join("; ") || "ожидание"));
+    : "Ответы пиров (" + received + "/" + target + "): " + (parts.join("; ") || "ожидание") +
+      (peerDetails ? "\\n" + peerDetails : ""));
 }
 
 async function pollControlEvents() {
