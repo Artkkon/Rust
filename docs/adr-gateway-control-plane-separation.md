@@ -34,7 +34,7 @@ Separate the public workload data plane from the local management control plane.
 - The public Gateway reserves `/dashboard`, `/api/update-policy`, and `/api/deploy`; these paths return 404 and do not reach workload execution.
 - The Desktop process starts the node with an inherited stdin pipe. This creates no TCP listener and exposes no new network port.
 - The node reads newline-delimited, size-bounded JSON control messages from stdin. The enabled command is `update_host_offer`.
-- Both Tauri and the node validate the policy query. The node updates only its local HostOffer and publishes a distinct HostOffer message to currently connected peers. The receiving peer scopes the offer to the authenticated libp2p PeerId; the offer payload contains no asserted publisher identity.
+- Both Tauri and the node validate the host-offer query. The node updates only its local HostOffer and publishes a distinct HostOffer message to currently connected peers. The receiving peer scopes the offer to the authenticated libp2p PeerId; the offer payload contains no asserted publisher identity.
 - The Desktop UI distinguishes command submission from the node's local acknowledgement. It does not claim that remote peers accepted the update.
 - Workload deployment remains disabled. The legacy query builder creates a demo WASM workload and uses a hard-coded test tenant key; it is not suitable for production deployment.
 
@@ -42,7 +42,7 @@ The inherited pipe is a parent-child prototype, not final IPC for a persistent s
 
 ### Implemented acknowledgement increment
 
-- Desktop sends protocol version 1 envelopes with a UUID command ID and the allow-listed `update_policy` command.
+- Desktop sends protocol version 1 envelopes with a UUID command ID and the allow-listed `update_host_offer` command.
 - The node validates the envelope, command ID, protocol version, command name, and host-offer price fields independently.
 - The node emits a framed `DH_CONTROL_RESPONSE:` JSON line on stdout only after local host-offer application or rejection. Ordinary stdout diagnostics are collected into the node log; stderr remains directed to the same log.
 - Desktop reads stdout on a dedicated background thread, correlates responses by command ID, and exposes a bounded in-memory event queue to the UI.
@@ -103,7 +103,7 @@ The current first increment reports per-peer outcomes in memory. Those outcomes 
 ### Audit events and UI
 
 - Record command submitted, node accepted/rejected, local application result, and peer outcomes as separate events.
-- Include timestamp, command ID, actor context available from the trusted Desktop process, result code, and policy version where relevant.
+- Include timestamp, command ID, actor context available from the trusted Desktop process, result code, and host-offer / protocol-policy versions where relevant.
 - Do not log private payloads, credentials, signing keys, tenant content, or unnecessary peer metadata.
 - The UI must label a successful pipe write as `sent`, not `applied`; it must display node acknowledgement separately.
 - A local audit log is diagnostic evidence, not tamper-proof non-repudiation. Protect file permissions and define retention before production.
