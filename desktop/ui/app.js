@@ -2,6 +2,7 @@ const invoke = window.__TAURI__?.core?.invoke;
 const $ = (id) => document.getElementById(id);
 let snapshot = null;
 let toastTimer;
+let activeCommandId = null;
 
 function showToast(message) {
   const toast = $("toast");
@@ -70,12 +71,43 @@ async function updateNodePolicy() {
   const button = $("save-policy");
   button.disabled = true;
   try {
-    await invoke("update_node_policy", { query: pairs.join("&") });
-    showToast("Команда передана узлу. Проверьте журнал для результата применения и ответов пиров.");
+    activeCommandId = await invoke("update_node_policy", { query: pairs.join("&") });
+    setText("policy-status", "Команда отправлена узлу (ID: " + activeCommandId + "). Ожидается подтверждение локального применения.");
+    showToast("Команда отправлена. Ожидаем подтверждение узла.");
   } catch (error) {
     showToast("Не удалось передать тарифную политику: " + error);
   } finally {
     button.disabled = false;
+  }
+}
+
+async function pollControlEvents() {
+  if (!invoke) return;
+  try {
+    const events = await invoke("get_control_events");
+    for (const event of events) {
+      if (event.command_id !== activeCommandId) continue;
+      if (event.status === "applied_locally") {
+        const peers = Number(event.peers_targeted || 0);
+        setText("policy-status",
+          "Узел подтвердил локальное применение политики v" + event.policy_version +
+          ". Запросы отправлены пирами: " + peers +
+          ". Подтверждение удалённых пиров пока не получено.");
+      } else {
+        const errors = {
+          invalid_command_id: "Некорректный ID команды",
+          command_id_reused: "ID команды повторно использован с другим содержимым",
+          unsupported_protocol_version: "Версия протокола не поддерживается",
+          unknown_command: "Неизвестная команда",
+          invalid_policy: "Политика отклонена проверкой узла",
+          policy_application_failed: "Узел не смог применить политику"
+        };
+        setText("policy-status", "Узел отклонил команду: " +
+          (errors[event.error_code] || event.error_code || "неизвестная ошибка") + ".");
+      }
+    }
+  } catch (error) {
+    setText("policy-status", "Не удалось получить подтверждение узла: " + error);
   }
 }
 
@@ -123,3 +155,4 @@ $("reload-logs").addEventListener("click", loadLogs);
 document.querySelector('[data-view="logs"]').addEventListener("click", loadLogs);
 refresh();
 setInterval(refresh, 5000);
+setInterval(pollControlEvents, 700);
