@@ -1,8 +1,7 @@
-use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
+use crate::economy::{EconomicPolicy, HostOffer};
 use crate::runtime::build_demo_wasm_app;
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::workload::{ExecutionMode, PrivacyProfile, SealedWorkload, WorkloadCapabilities};
-use ed25519_dalek::SigningKey;
 use std::fs;
 use std::sync::{Arc, Mutex};
 
@@ -482,12 +481,10 @@ fn parse_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-pub fn apply_policy_query(
+pub fn apply_host_offer_query(
     query: &str,
     policy_state: &Arc<Mutex<EconomicPolicy>>,
-    signing_key: &SigningKey,
-) -> Option<SignedEconomicPolicy> {
-    let fee_bps = parse_param(query, "fee_bps").and_then(|v| v.parse().ok());
+) -> Option<HostOffer> {
     let storage = parse_param(query, "storage").and_then(|v| v.parse().ok());
     let bw = parse_param(query, "bw").and_then(|v| v.parse().ok());
     let ram = parse_param(query, "ram").and_then(|v| v.parse().ok());
@@ -500,12 +497,12 @@ pub fn apply_policy_query(
         let cur_ram = ram.unwrap_or(pol.price_per_mb_ram);
         let cur_vram = vram.unwrap_or(pol.price_per_mb_vram);
         let cur_gpu = gpu_sec.unwrap_or(pol.price_per_gpu_second);
-        let cur_fee = fee_bps.unwrap_or(pol.protocol_fee_bps);
-        if pol
-            .update_rates(cur_storage, cur_bw, cur_ram, cur_vram, cur_gpu, cur_fee)
-            .is_ok()
-        {
-            return SignedEconomicPolicy::sign(pol.clone(), signing_key).ok();
+        if pol.update_host_rates(cur_storage, cur_bw, cur_ram, cur_vram, cur_gpu).is_ok() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            return Some(HostOffer::from_local_policy(&pol, now));
         }
     }
     None
