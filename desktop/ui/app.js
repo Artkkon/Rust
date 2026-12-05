@@ -50,11 +50,10 @@ async function refresh() {
   catch (error) { showToast("Ошибка получения состояния: " + error); }
 }
 
-async function updateNodePolicy() {
+async function updateHostOffer() {
   if (!invoke) return showToast("Управление тарифами доступно в установленном Desktop-приложении.");
   if (pendingControlCommands.size > 0) return showToast("Дождитесь завершения предыдущего обновления политики.");
   const fields = [
-    ["fee_bps", "policy-fee-bps", 5000],
     ["storage", "policy-storage", Number.MAX_SAFE_INTEGER],
     ["bw", "policy-bandwidth", Number.MAX_SAFE_INTEGER],
     ["ram", "policy-ram", Number.MAX_SAFE_INTEGER],
@@ -70,16 +69,16 @@ async function updateNodePolicy() {
     }
     pairs.push(key + "=" + raw);
   }
-  if (pairs.length === 0) return showToast("Укажите хотя бы один параметр тарифной политики.");
+  if (pairs.length === 0) return showToast("Укажите хотя бы один параметр предложения хоста.");
   const button = $("save-policy");
   button.disabled = true;
   try {
-    activeCommandId = await invoke("update_node_policy", { query: pairs.join("&") });
+    activeCommandId = await invoke("update_node_host_offer", { query: pairs.join("&") });
     pendingControlCommands.set(activeCommandId, { sentAt: Date.now(), peersTargeted: null, outcomes: new Map() });
     setText("policy-status", "Команда отправлена узлу (ID: " + activeCommandId + "). Ожидается подтверждение локального применения.");
     showToast("Команда отправлена. Ожидаем подтверждение узла.");
   } catch (error) {
-    showToast("Не удалось передать тарифную политику: " + error);
+    showToast("Не удалось передать предложение хоста: " + error);
   } finally {
     button.disabled = false;
   }
@@ -134,7 +133,7 @@ async function pollControlEvents() {
       const pending = pendingControlCommands.get(event.command_id);
       if (event.status === "applied_locally") {
         pending.peersTargeted = Number(event.peers_targeted || 0);
-        setText("policy-status", "Узел подтвердил локальное применение политики v" + event.policy_version + ".");
+        setText("policy-status", "Узел подтвердил локальное применение предложения v" + event.offer_version + ".");
         renderPolicyPeerProgress(pending);
         if (pending.peersTargeted === 0) pendingControlCommands.delete(event.command_id);
       } else if (event.status === "peer_outcome" && event.peer_id) {
@@ -151,8 +150,8 @@ async function pollControlEvents() {
           command_id_reused: "ID команды повторно использован с другим содержимым",
           unsupported_protocol_version: "Версия протокола не поддерживается",
           unknown_command: "Неизвестная команда",
-          invalid_policy: "Политика отклонена проверкой узла",
-          policy_application_failed: "Узел не смог применить политику"
+          invalid_policy: "Предложение хоста отклонено проверкой узла",
+          policy_application_failed: "Узел не смог применить предложение хоста"
         };
         setText("policy-status", "Узел отклонил команду: " +
           (errors[event.error_code] || event.error_code || "неизвестная ошибка") + ".");
@@ -215,7 +214,7 @@ async function loadLogs() {
 }
 
 $("node-toggle").addEventListener("click", toggleNode);
-$("save-policy").addEventListener("click", updateNodePolicy);
+$("save-policy").addEventListener("click", updateHostOffer);
 $("refresh").addEventListener("click", refresh);
 $("reload-logs").addEventListener("click", loadLogs);
 document.querySelector('[data-view="logs"]').addEventListener("click", loadLogs);
