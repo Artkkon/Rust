@@ -512,6 +512,13 @@ pub async fn run_p2p_node(
                                                     deadline: Instant::now() + Duration::from_secs(20),
                                                 },
                                             );
+                                            emit_policy_peer_outcome(
+                                                &request.command_id,
+                                                &peer,
+                                                "pending",
+                                                version,
+                                                None,
+                                            );
                                         }
                                         eprintln!("[LOCAL-CONTROL] Локально применена тарифная политика v{}", version);
                                         LocalControlResponse {
