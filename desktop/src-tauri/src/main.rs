@@ -211,7 +211,7 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
                     if let Some(payload) = trimmed.strip_prefix("DH_CONTROL_RESPONSE:") {
                         if let Ok(event) = serde_json::from_str::<ControlEvent>(payload) {
                             if let Ok(mut queue) = events.lock() {
-                                if queue.len() >= 128 { queue.pop_front(); }
+                                if queue.len() >= 1024 { queue.pop_front(); }
                                 queue.push_back(event);
                             }
                         }
