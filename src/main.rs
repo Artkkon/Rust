@@ -4,6 +4,7 @@ mod identity;
 mod host_offer_store;
 mod manifest;
 mod p2p;
+mod placement;
 mod runtime;
 mod telemetry;
 mod tee;
