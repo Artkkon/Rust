@@ -80,10 +80,10 @@ Implemented on `feat/tee-node-admission-foundation`:
 
 ## Prototype limitations — not production-ready
 
-- The remote offer store is in memory only. It is lost on receiver restart. New publishers are rejected when the 4096-entry store is full.
+- Local and remote host offers are now persisted in a bounded, versioned JSON snapshot using atomic replacement and a single-process lock. The implementation is an interim stage; SQLite remains a production-hardening decision. The remote offer catalogue is capped at 4096 publishers.
 - The host offer version currently starts from the in-process default and is not durably persisted. Restart-safe monotonic versioning is required before production.
 - Offers are not periodically renewed on long-lived connections yet. The current offer lifetime is one hour. The node renews and republishes it when 15 minutes or less remain, and a reconnect also republishes the current offer.
-- Remote offers are not yet connected to tenant placement or resource selection.
+- Remote offers and short-lived capacity snapshots are not yet wired into tenant placement or resource selection. Capacity snapshots are self-reported advisory data, kept in memory only, and expire after 90 seconds.
 - Capability lists are currently empty in locally generated offers; they are schema placeholders, not attested claims.
 - The current channel-authentication approach does not provide detached offer signatures or verifiable provenance after export/persistence.
 - Protocol governance updates are not implemented. The runtime protocol policy is local startup configuration only.
