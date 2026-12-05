@@ -20,7 +20,7 @@ struct NodeProcess {
 struct ControlEvent {
     command_id: String,
     status: String,
-    policy_version: Option<u64>,
+    offer_version: Option<u64>,
     peers_targeted: Option<usize>,
     error_code: Option<String>,
     #[serde(default)]
@@ -241,12 +241,6 @@ fn validate_control_query(query: &str) -> Result<(), String> {
             return Err("Policy parameters must be non-empty and unique".to_string());
         }
         match key {
-            "fee_bps" => {
-                let fee = value.parse::<u16>().map_err(|_| "fee_bps must be an integer")?;
-                if fee > 5000 {
-                    return Err("fee_bps cannot exceed 5000".to_string());
-                }
-            }
             "storage" | "bw" | "ram" | "vram" | "gpu_sec" => {
                 value.parse::<u64>().map_err(|_| "Price parameters must be unsigned integers")?;
             }
@@ -283,8 +277,8 @@ fn send_node_control(
 }
 
 #[tauri::command]
-fn update_node_policy(query: String, process: State<'_, NodeProcess>) -> Result<String, String> {
-    send_node_control(process, "update_policy", query)
+fn update_node_host_offer(query: String, process: State<'_, NodeProcess>) -> Result<String, String> {
+    send_node_control(process, "update_host_offer", query)
 }
 
 #[tauri::command]
@@ -310,7 +304,7 @@ fn main() {
             get_host_snapshot,
             get_node_logs,
             start_node,
-            update_node_policy,
+            update_node_host_offer,
             get_control_events,
             stop_node
         ])
