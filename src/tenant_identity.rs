@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 const DESCRIPTOR_VERSION: u32 = 1;
 const DESCRIPTOR_DOMAIN: &[u8] = b"decentralhost:tenant-identity-descriptor:v1\0";
+const DEVICE_AUTHORIZATION_VERSION: u32 = 1;
+const DEVICE_AUTHORIZATION_DOMAIN: &[u8] = b"decentralhost:tenant-device-authorization:v1\0";
 
 /// Random, permanent owner-side identifier. Do not expose it in host-visible
 /// workload metadata or network messages.
@@ -36,7 +38,7 @@ impl TenantId {
 /// This descriptor is signed, but it is not an authorization for workload
 /// operations and must not be treated as a public identity document. Its
 /// self-signature proves internal consistency, not who supplied the file.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TenantIdentityDescriptor {
     version: u32,
@@ -71,6 +73,47 @@ impl TenantIdentityDescriptor {
         public_key
             .verify_strict(&transcript, &signature)
             .map_err(|_| "tenant identity descriptor signature is invalid")
+    }
+}
+
+/// Owner-only proof that the tenant root enrolled a device signing key.
+/// Keep it in the encrypted owner vault; it is not a host RPC credential and
+/// does not grant workload-scoped authority by itself.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAuthorization {
+    version: u32,
+    device_signing_public_key: [u8; 32],
+    root_signature: Vec<u8>,
+}
+
+impl DeviceAuthorization {
+    pub fn device_signing_public_key(&self) -> &[u8; 32] {
+        &self.device_signing_public_key
+    }
+
+    /// Verify enrollment against a previously verified owner descriptor.
+    /// This confirms root enrollment only; revocation freshness and
+    /// workload-scoped permissions are enforced by later protocol stages.
+    pub fn verify(&self, owner: &TenantIdentityDescriptor) -> Result<(), &'static str> {
+        owner.verify()?;
+        if self.version != DEVICE_AUTHORIZATION_VERSION {
+            return Err("unsupported device authorization version");
+        }
+        VerifyingKey::from_bytes(&self.device_signing_public_key)
+            .map_err(|_| "invalid device signing public key")?;
+        if self.device_signing_public_key == *owner.root_public_key() {
+            return Err("device signing key must be distinct from tenant root key");
+        }
+        let root_key = VerifyingKey::from_bytes(owner.root_public_key())
+            .map_err(|_| "invalid tenant root public key")?;
+        let signature = Signature::from_slice(&self.root_signature)
+            .map_err(|_| "invalid device authorization signature length")?;
+        let transcript =
+            device_authorization_transcript(self.version, &self.device_signing_public_key);
+        root_key
+            .verify_strict(&transcript, &signature)
+            .map_err(|_| "device authorization signature is invalid")
     }
 }
 
@@ -111,6 +154,28 @@ impl TenantIdentity {
             root_signature,
         }
     }
+
+    /// Enroll a device signing key under the tenant root. The returned proof
+    /// is owner-only and is not sufficient to authorize a workload RPC.
+    pub fn authorize_device(
+        &self,
+        device_signing_public_key: [u8; 32],
+    ) -> Result<DeviceAuthorization, &'static str> {
+        VerifyingKey::from_bytes(&device_signing_public_key)
+            .map_err(|_| "invalid device signing public key")?;
+        if device_signing_public_key == self.root_signing_key.verifying_key().to_bytes() {
+            return Err("device signing key must be distinct from tenant root key");
+        }
+        let transcript = device_authorization_transcript(
+            DEVICE_AUTHORIZATION_VERSION,
+            &device_signing_public_key,
+        );
+        Ok(DeviceAuthorization {
+            version: DEVICE_AUTHORIZATION_VERSION,
+            device_signing_public_key,
+            root_signature: self.root_signing_key.sign(&transcript).to_bytes().to_vec(),
+        })
+    }
 }
 
 fn descriptor_transcript(
@@ -126,6 +191,14 @@ fn descriptor_transcript(
     transcript
 }
 
+fn device_authorization_transcript(version: u32, device_signing_public_key: &[u8; 32]) -> Vec<u8> {
+    let mut transcript = Vec::with_capacity(DEVICE_AUTHORIZATION_DOMAIN.len() + 4 + 32);
+    transcript.extend_from_slice(DEVICE_AUTHORIZATION_DOMAIN);
+    transcript.extend_from_slice(&version.to_be_bytes());
+    transcript.extend_from_slice(device_signing_public_key);
+    transcript
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,7 +208,7 @@ mod tests {
         let first = TenantIdentity::generate();
         let second = TenantIdentity::generate();
 
-        assert_ne!(first.tenant_id(), second.tenant_id());
+        assert!(first.tenant_id() != second.tenant_id());
         let first_descriptor = first.descriptor();
         let second_descriptor = second.descriptor();
         assert_ne!(
@@ -153,7 +226,7 @@ mod tests {
         let encoded = serde_json::to_vec(&descriptor).unwrap();
         let decoded: TenantIdentityDescriptor = serde_json::from_slice(&encoded).unwrap();
         decoded.verify().unwrap();
-        assert_eq!(decoded.tenant_id(), identity.tenant_id());
+        assert!(decoded.tenant_id() == identity.tenant_id());
     }
 
     #[test]
@@ -203,5 +276,117 @@ mod tests {
             &[0x22; 32]
         );
         assert_eq!(transcript.len(), expected_prefix.len() + 64);
+    }
+
+    #[test]
+    fn descriptor_signature_matches_known_answer_vector() {
+        // Fixed test-only seed: this is a protocol vector, never a runtime key.
+        let seed = std::array::from_fn(|index| (index + 1) as u8);
+        let signing_key = SigningKey::from_bytes(&seed);
+        let tenant_id = TenantId([0x11; 32]);
+        let root_public_key = signing_key.verifying_key().to_bytes();
+        let transcript = descriptor_transcript(1, &tenant_id, &root_public_key);
+        let signature = signing_key.sign(&transcript);
+
+        assert_eq!(
+            hex::encode(root_public_key),
+            "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+        );
+        assert_eq!(
+            hex::encode(signature.to_bytes()),
+            "5135ef68600da75299ec59a1fcc558f159078d1b38a1cf75a553507aa4009f588c044a8b7a3b654e26781f41497664865032f7a1a83c551704d17c471c03b903"
+        );
+
+        let descriptor = TenantIdentityDescriptor {
+            version: 1,
+            tenant_id,
+            root_public_key,
+            root_signature: signature.to_bytes().to_vec(),
+        };
+        descriptor.verify().unwrap();
+    }
+
+    #[test]
+    fn root_can_enroll_a_device_signing_key() {
+        let owner = TenantIdentity::generate();
+        let device_key = SigningKey::generate(&mut OsRng);
+        let authorization = owner
+            .authorize_device(device_key.verifying_key().to_bytes())
+            .unwrap();
+
+        authorization.verify(&owner.descriptor()).unwrap();
+        assert_eq!(
+            authorization.device_signing_public_key(),
+            &device_key.verifying_key().to_bytes()
+        );
+        assert_ne!(
+            authorization.device_signing_public_key(),
+            owner.descriptor().root_public_key()
+        );
+    }
+
+    #[test]
+    fn tenant_root_key_cannot_be_reused_as_a_device_key() {
+        let owner = TenantIdentity::generate();
+        let root_public_key = owner.descriptor().root_public_key().to_owned();
+
+        assert!(matches!(
+            owner.authorize_device(root_public_key),
+            Err("device signing key must be distinct from tenant root key")
+        ));
+    }
+
+    #[test]
+    fn device_authorization_is_bound_to_device_key_and_owner_root() {
+        let owner = TenantIdentity::generate();
+        let other_owner = TenantIdentity::generate();
+        let device_key = SigningKey::generate(&mut OsRng);
+        let authorization = owner
+            .authorize_device(device_key.verifying_key().to_bytes())
+            .unwrap();
+        let owner_descriptor = owner.descriptor();
+
+        authorization.verify(&owner_descriptor).unwrap();
+        assert!(authorization.verify(&other_owner.descriptor()).is_err());
+
+        let mut changed_key = authorization.clone();
+        changed_key.device_signing_public_key[0] ^= 1;
+        assert!(changed_key.verify(&owner_descriptor).is_err());
+    }
+
+    #[test]
+    fn device_authorization_rejects_bad_signatures_and_versions() {
+        let owner = TenantIdentity::generate();
+        let device_key = SigningKey::generate(&mut OsRng);
+        let mut authorization = owner
+            .authorize_device(device_key.verifying_key().to_bytes())
+            .unwrap();
+        let owner_descriptor = owner.descriptor();
+
+        authorization.root_signature[0] ^= 1;
+        assert!(authorization.verify(&owner_descriptor).is_err());
+
+        let mut authorization = owner
+            .authorize_device(device_key.verifying_key().to_bytes())
+            .unwrap();
+        authorization.version += 1;
+        assert_eq!(
+            authorization.verify(&owner_descriptor),
+            Err("unsupported device authorization version")
+        );
+    }
+
+    #[test]
+    fn device_authorization_round_trips_as_owner_vault_data() {
+        let owner = TenantIdentity::generate();
+        let device_key = SigningKey::generate(&mut OsRng);
+        let authorization = owner
+            .authorize_device(device_key.verifying_key().to_bytes())
+            .unwrap();
+        let owner_descriptor = owner.descriptor();
+
+        let encoded = serde_json::to_vec(&authorization).unwrap();
+        let decoded: DeviceAuthorization = serde_json::from_slice(&encoded).unwrap();
+        decoded.verify(&owner_descriptor).unwrap();
     }
 }

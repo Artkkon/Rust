@@ -45,9 +45,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Some("gateway") => p2p::NodeAction::GatewayProxy,
             _ => p2p::NodeAction::ListenOnly,
         };
-        let key_file = format!("node_{}.key", port);
+        let legacy_key_file = format!("node_{}.key", port);
 
-        let identity = NodeIdentity::load_or_generate(&key_file)?;
+        let identity = NodeIdentity::load_or_generate_for_node(
+            &port.to_string(),
+            std::path::Path::new(&legacy_key_file),
+        )?;
         let keypair: Keypair = identity.to_libp2p_keypair()?;
         let hw = telemetry::NodeResources::collect();
         let gpu_label = hw
