@@ -11,6 +11,7 @@ mod runtime;
 mod telemetry;
 mod tee;
 mod tee_provider;
+mod tenant_identity;
 mod workload;
 
 use identity::NodeIdentity;
