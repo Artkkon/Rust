@@ -1,99 +1,107 @@
 # ADR: Separate Host Offers from Protocol Economic Policy
 
-Status: proposed; implementation is not yet authorized by this ADR alone.
+Status: proposed; a limited prototype implementation exists, but production approval is not implied.
 
 Date: 2026-12-05
 
 ## Context
 
-The current `EconomicPolicy` combines several values with different authorities and scopes:
+The previous `EconomicPolicy` model combined values with different authorities and scopes:
 
 - host-controlled resource prices (storage, bandwidth, RAM, VRAM, GPU time);
 - protocol-level fee basis points;
 - a protocol treasury address.
 
-The current `BroadcastEconomicPolicy` request sends this combined object to peers. A receiving node verifies a configured root owner key and then writes the received object into its own local `policy_state`.
+The previous `BroadcastEconomicPolicy` message propagated this combined object and allowed a receiving node to overwrite its own local policy state. That conflated a host's commercial offer with protocol governance.
 
-This conflates at least two distinct concepts:
+A peer must never overwrite its own host pricing configuration merely because another peer published an offer. An individual host must not be able to change protocol-wide fee or treasury settings through a host offer.
 
-1. A host's offer to tenants and other discovery participants.
-2. Protocol-wide economic parameters governed by a designated protocol authority.
+## Decision
 
-A peer must never overwrite its own host pricing configuration merely because another peer published an offer. Conversely, an individual host must not be able to change protocol-wide fee or treasury settings by signing a host offer.
-
-## Decision direction
-
-Separate the models and authorities before enabling multi-node economic policy propagation.
+Use distinct domain models, state stores, and update paths.
 
 ### Host offer
 
-A host offer describes what one specific host is willing to provide and at what prices. It should contain only host-scoped fields, for example:
+`HostOffer` contains only host-scoped fields:
 
-- host identity / authenticated PeerId binding;
 - monotonically increasing offer version;
 - resource price schedule;
-- supported workload and execution capabilities;
-- privacy / attestation capabilities;
-- issue and expiry timestamps;
-- optional availability and capacity hints, clearly marked as volatile.
+- supported workload and execution capability labels;
+- privacy / attestation capability labels;
+- issue and expiry timestamps.
 
-The offer is published by its host and stored by recipients in a peer-indexed offer/discovery store. Receiving an offer must never mutate the recipient's own local host configuration.
+It contains no protocol fee, treasury address, or publisher-supplied identity field.
 
-The host's offer signing identity must be cryptographically bound to the authenticated libp2p PeerId. A free-form public-key string plus an asserted PeerId is not sufficient.
+The publisher identity is derived from the authenticated remote `PeerId` on the libp2p request-response event. The transport is configured with Noise, so the receiving node uses the authenticated peer for publisher scoping rather than trusting an identity string inside the offer payload. This is channel authentication, not a detached signature on an offer; persisted or forwarded offers will need a defined verifiable provenance format before they can be trusted outside that authenticated session.
+
+Recipients store offers in a peer-indexed store. Receiving an offer must never mutate the recipient's own local host offer or pricing state.
 
 ### Protocol economic policy
 
-Protocol-wide parameters are a separate object, governed by an explicitly designated authority or governance mechanism. This object may contain:
+`ProtocolEconomicPolicy` contains only protocol-wide parameters:
 
 - protocol fee basis points;
 - treasury destination;
-- protocol-wide fee rules and effective version;
-- activation/effective time and policy expiry where applicable.
+- protocol policy version.
 
-Only a signature from the configured protocol authority may update this state. Host resource prices are not part of this object.
+The runtime currently loads the fee from `PROTOCOL_FEE_BPS` at startup and otherwise uses the development default. There is deliberately no peer message that can update this state. A production protocol-authority key, governance process, activation rules, and signed update protocol remain future work. The current default treasury string is a development placeholder, not a production treasury configuration.
+
+### Billing
+
+Billing combines a host offer and protocol policy only at the point where a receipt is calculated. The resulting `BillingSplit` records both `host_offer_version` and `protocol_policy_version`; neither source object can overwrite the other.
 
 ### Trust and versioning
 
 - Host-offer trust and protocol-governance trust are independent.
-- Host offers are scoped to their authenticated publisher.
-- Protocol policy is scoped to the protocol authority.
-- Versions are monotonic within each publisher/authority scope; a version number from one host has no meaning for another host.
-- Same-version/same-content retries may be idempotently acknowledged.
-- Same-version/different-content updates must be rejected.
-- Expired offers must not be treated as current capacity or pricing.
-- A successful transport response means only that the receiving node accepted and stored the offer; it does not mean that the host has capacity or that a tenant deployment is authorized.
+- Host offers are scoped to the authenticated publisher PeerId.
+- Protocol policy is scoped to the protocol authority/configuration.
+- Versions are scoped independently; a version number from one host has no meaning for another host.
+- Same-version/same-content retries are idempotently acknowledged.
+- Same-version/different-content updates are rejected.
+- Lower versions are rejected.
+- Expired offers are removed from the in-memory store and are not eligible for future placement integration.
+- A successful response means only that the receiving node accepted and stored the offer; it does not mean that the host has capacity or that a tenant deployment is authorized.
 
-## Immediate safety requirement
+## Prototype implementation status
 
-The existing `BroadcastEconomicPolicy` path is a prototype and must not be treated as a production multi-host offer-distribution protocol. Before production multi-node use, replace it with distinct message types and state stores. Until then, do not rely on peer policy broadcasts as authoritative tenant pricing or protocol governance.
+Implemented on `feat/tee-node-admission-foundation`:
 
-The existing local policy UI must also label local application separately from remote publication. A host changing its own rates must not be described as changing other hosts' rates.
+1. Added a host-only `HostOffer` type and a separate `ProtocolEconomicPolicy` type. The former contains no fee or treasury fields.
+2. Removed the legacy combined `BroadcastEconomicPolicy` message and its root-owner-key receive path.
+3. Added `PublishHostOffer` and `HostOfferAccepted` P2P messages.
+4. The receiver keys the offer by the authenticated libp2p sender PeerId; there is no publisher identity field to spoof inside the payload.
+5. Added expiry, version monotonicity, idempotent retry, and conflicting same-version checks.
+6. Added a bounded capability-label validation rule.
+7. Host offer changes update only local host prices. Protocol fee remains separate and cannot be changed through the Desktop host-offer command.
+8. Billing receipts now carry the host-offer version and protocol-policy version separately.
+9. Desktop labels the controls as the current host's offer and no longer submits a protocol fee field.
+10. Added tests proving that Host A's offer is stored under A's PeerId without changing Host B's own offer, plus tests for stale/conflicting versions, duplicate delivery, expiry, protocol fee bounds, and billing separation.
 
-## Migration plan
+## Prototype limitations — not production-ready
 
-1. Introduce separate domain types for host offers and protocol policy.
-2. Bind signed host offers to the authenticated PeerId and validate publisher ownership on receipt.
-3. Store received offers in a peer-indexed, versioned store with explicit expiry.
-4. Keep protocol policy updates behind a separate authority key and validation path.
-5. Add multi-node tests proving that publishing an offer never changes the receiving host's own price schedule.
-6. Add tests for forged publisher identity, invalid signature, stale offer, same-version conflict, expiry, duplicate delivery, and peer disconnect.
-7. Update Desktop UI to show local host offer, remote peer offers, and protocol fee policy as distinct views.
-8. Remove the legacy combined broadcast path only after the replacement is covered by tests and migration compatibility is defined.
+- The remote offer store is in memory only. It is lost on receiver restart.
+- The host offer version currently starts from the in-process default and is not durably persisted. Restart-safe monotonic versioning is required before production.
+- Offers are not automatically renewed or republished yet. The current offer lifetime is one hour.
+- Remote offers are not yet connected to tenant placement or resource selection.
+- Capability lists are currently empty in locally generated offers; they are schema placeholders, not attested claims.
+- The current channel-authentication approach does not provide detached offer signatures or verifiable provenance after export/persistence.
+- Protocol governance updates are not implemented. The runtime protocol policy is local startup configuration only.
+- The development treasury value must be replaced with a validated production configuration.
+- No production payment, escrow, or settlement behavior is implied.
 
-## Required tests
+## Required next steps
 
-- Publishing Host A's offer to Host B does not mutate Host B's own host offer or local pricing.
-- Host B stores Host A's offer under Host A's authenticated PeerId.
-- An offer signed by a key not bound to the sending PeerId is rejected.
-- An invalid signature is rejected.
-- A lower version is rejected; an identical same-version retry is idempotent; conflicting same-version content is rejected.
-- An expired offer is not eligible for placement decisions.
-- Host offer messages cannot change protocol fee or treasury configuration.
-- Host signatures cannot authorize protocol-wide fee changes.
-- Protocol authority signatures cannot silently rewrite a host's resource offer.
+1. Persist local host-offer version state and define restart-safe monotonicity.
+2. Define offer renewal and republishing, including peer reconnect behavior.
+3. Add a bounded, durable peer-indexed offer store and explicit expiry semantics.
+4. Connect validated offers to tenant placement and capacity selection.
+5. Define protocol-authority identity, governance, signed protocol-policy updates, and activation rules independently of host identity.
+6. Define detached offer provenance only if offers must be trusted after leaving the authenticated P2P session.
+7. Add multi-node tests for connection identity, reconnect, restart, expiry, persistence, and placement behavior.
+8. Define migration handling for existing serialized billing receipts before treating the new receipt schema as durable.
 
 ## Non-goals
 
 - This ADR does not select a cryptocurrency, payment provider, custody model, or settlement network.
 - This ADR does not authorize public relay or exit-gateway behavior.
-- This ADR does not claim that current economic policy propagation is production-ready.
+- This ADR does not claim that current host-offer propagation, protocol governance, or billing is production-ready.
