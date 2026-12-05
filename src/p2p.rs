@@ -1,5 +1,5 @@
-use crate::dashboard::apply_policy_query;
-use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
+use crate::dashboard::apply_host_offer_query;
+use crate::economy::{EconomicPolicy, HostOffer};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::tee;
@@ -38,7 +38,7 @@ pub enum HostRpcRequest {
         new_nonce: [u8; 12],
         new_encrypted_state: Vec<u8>,
     },
-    BroadcastEconomicPolicy(SignedEconomicPolicy),
+    PublishHostOffer(HostOffer),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,8 +61,8 @@ pub enum HostRpcResponse {
         applied_seq: u64,
         receipt: ServiceReceipt,
     },
-    PolicyAccepted {
-        policy_version: u64,
+    HostOfferAccepted {
+        offer_version: u64,
     },
     Rejected(String),
 }
@@ -98,7 +98,7 @@ struct LocalControlCommand {
 struct LocalControlResponse {
     command_id: String,
     status: String,
-    policy_version: Option<u64>,
+    offer_version: Option<u64>,
     peers_targeted: Option<usize>,
     error_code: Option<String>,
 }
@@ -130,15 +130,15 @@ struct LocalControlPeerEvent {
     status: &'static str,
     peer_id: String,
     peer_status: &'static str,
-    policy_version: u64,
+    offer_version: u64,
     error_code: Option<String>,
 }
 
-fn emit_policy_peer_outcome(
+fn emit_host_offer_peer_outcome(
     command_id: &str,
     peer_id: &PeerId,
     peer_status: &'static str,
-    policy_version: u64,
+    offer_version: u64,
     error_code: Option<String>,
 ) {
     const PREFIX: &str = "DH_CONTROL_RESPONSE:";
@@ -147,7 +147,7 @@ fn emit_policy_peer_outcome(
         status: "peer_outcome",
         peer_id: peer_id.to_string(),
         peer_status,
-        policy_version,
+        offer_version,
         error_code,
     };
     if let Ok(encoded) = serde_json::to_string(&event) {
@@ -157,11 +157,32 @@ fn emit_policy_peer_outcome(
     }
 }
 
-struct PendingPolicyPeer {
+struct PendingHostOfferPeer {
     command_id: String,
     peer_id: PeerId,
-    policy_version: u64,
+    offer_version: u64,
     deadline: Instant,
+}
+
+fn store_host_offer(
+    offers: &mut HashMap<PeerId, HostOffer>,
+    authenticated_publisher: PeerId,
+    offer: HostOffer,
+    now_unix: u64,
+) -> Result<u64, &'static str> {
+    offer.validate_at(now_unix)?;
+    match offers.get(&authenticated_publisher) {
+        Some(current) if offer.offer_version < current.offer_version => Err("stale_offer_version"),
+        Some(current) if offer.offer_version == current.offer_version && *current == offer => {
+            Ok(current.offer_version)
+        }
+        Some(current) if offer.offer_version == current.offer_version => Err("conflicting_offer_version"),
+        _ => {
+            let version = offer.offer_version;
+            offers.insert(authenticated_publisher, offer);
+            Ok(version)
+        }
+    }
 }
 
 fn parse_local_control_command(line: &str) -> Result<LocalControlCommand, String> {
@@ -184,12 +205,6 @@ fn validate_local_policy_query(query: &str) -> Result<(), String> {
             return Err("Policy parameters must be non-empty and unique".to_string());
         }
         match key {
-            "fee_bps" => {
-                let fee = value.parse::<u16>().map_err(|_| "fee_bps must be an integer")?;
-                if fee > 5000 {
-                    return Err("fee_bps cannot exceed 5000".to_string());
-                }
-            }
             "storage" | "bw" | "ram" | "vram" | "gpu_sec" => {
                 value.parse::<u64>().map_err(|_| "Price parameters must be unsigned integers")?;
             }
@@ -320,7 +335,7 @@ pub async fn run_p2p_node(
     }
     println!(
         "[ECONOMY] Тарифная политика v{}: комиссия владельца {} bps ({:.2}%), казна: {}",
-        initial_policy.policy_version,
+        initial_policy.offer_version,
         initial_policy.protocol_fee_bps,
         (initial_policy.protocol_fee_bps as f64) / 100.0,
         initial_policy.treasury_address
@@ -408,7 +423,8 @@ pub async fn run_p2p_node(
     let mut control_stdin_open = true;
     let mut control_cache: HashMap<String, (String, LocalControlResponse, Instant)> = HashMap::new();
     let mut control_cache_order: VecDeque<String> = VecDeque::new();
-    let mut pending_policy_peers: HashMap<request_response::OutboundRequestId, PendingPolicyPeer> = HashMap::new();
+    let mut pending_host_offer_peers: HashMap<request_response::OutboundRequestId, PendingHostOfferPeer> = HashMap::new();
+    let mut host_offers: HashMap<PeerId, HostOffer> = HashMap::new();
     let mut policy_peer_timeout = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(500),
         Duration::from_millis(500),
@@ -418,19 +434,21 @@ pub async fn run_p2p_node(
         tokio::select! {
             _ = policy_peer_timeout.tick() => {
                 let now = Instant::now();
-                let expired: Vec<_> = pending_policy_peers
+                let now_unix = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                host_offers.retain(|_, offer| offer.expires_at_unix > now_unix);
+                let expired: Vec<_> = pending_host_offer_peers
                     .iter()
                     .filter_map(|(request_id, pending)| {
                         (pending.deadline <= now).then_some(request_id.clone())
                     })
                     .collect();
                 for request_id in expired {
-                    if let Some(pending) = pending_policy_peers.remove(&request_id) {
-                        emit_policy_peer_outcome(
+                    if let Some(pending) = pending_host_offer_peers.remove(&request_id) {
+                        emit_host_offer_peer_outcome(
                             &pending.command_id,
                             &pending.peer_id,
                             "timeout",
-                            pending.policy_version,
+                            pending.offer_version,
                             Some("peer_response_timeout".to_string()),
                         );
                     }
@@ -450,7 +468,7 @@ pub async fn run_p2p_node(
                                     LocalControlResponse {
                                         command_id: request.command_id.clone(),
                                         status: "rejected".to_string(),
-                                        policy_version: None,
+                                        offer_version: None,
                                         peers_targeted: None,
                                         error_code: Some("invalid_command_id".to_string()),
                                     }
@@ -463,7 +481,7 @@ pub async fn run_p2p_node(
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "rejected".to_string(),
-                                            policy_version: None,
+                                            offer_version: None,
                                             peers_targeted: None,
                                             error_code: Some("command_id_reused".to_string()),
                                         }
@@ -473,15 +491,15 @@ pub async fn run_p2p_node(
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "rejected".to_string(),
-                                            policy_version: None,
+                                            offer_version: None,
                                             peers_targeted: None,
                                             error_code: Some("unsupported_protocol_version".to_string()),
                                         }
-                                    } else if request.command != "update_policy" {
+                                    } else if request.command != "update_host_offer" {
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "rejected".to_string(),
-                                            policy_version: None,
+                                            offer_version: None,
                                             peers_targeted: None,
                                             error_code: Some("unknown_command".to_string()),
                                         }
@@ -489,30 +507,30 @@ pub async fn run_p2p_node(
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "rejected".to_string(),
-                                            policy_version: None,
+                                            offer_version: None,
                                             peers_targeted: None,
                                             error_code: Some("invalid_policy".to_string()),
                                         }
-                                    } else if let Some(signed_policy) =
-                                        apply_policy_query(&request.payload.query, &policy_state, &signing_key_arc)
+                                    } else if let Some(offer) =
+                                        apply_host_offer_query(&request.payload.query, &policy_state)
                                     {
-                                        let version = signed_policy.policy.policy_version;
+                                        let version = offer.offer_version;
                                         let peers_targeted = connected_peers.len();
                                         for peer in connected_peers.iter().copied() {
                                             let request_id = swarm.behaviour_mut().rpc.send_request(
                                                 &peer,
-                                                HostRpcRequest::BroadcastEconomicPolicy(signed_policy.clone()),
+                                                HostRpcRequest::PublishHostOffer(offer.clone()),
                                             );
-                                            pending_policy_peers.insert(
+                                            pending_host_offer_peers.insert(
                                                 request_id,
-                                                PendingPolicyPeer {
+                                                PendingHostOfferPeer {
                                                     command_id: request.command_id.clone(),
                                                     peer_id: peer,
-                                                    policy_version: version,
+                                                    offer_version: version,
                                                     deadline: Instant::now() + Duration::from_secs(20),
                                                 },
                                             );
-                                            emit_policy_peer_outcome(
+                                            emit_host_offer_peer_outcome(
                                                 &request.command_id,
                                                 &peer,
                                                 "pending",
@@ -524,7 +542,7 @@ pub async fn run_p2p_node(
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "applied_locally".to_string(),
-                                            policy_version: Some(version),
+                                            offer_version: Some(version),
                                             peers_targeted: Some(peers_targeted),
                                             error_code: None,
                                         }
@@ -532,7 +550,7 @@ pub async fn run_p2p_node(
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "rejected".to_string(),
-                                            policy_version: None,
+                                            offer_version: None,
                                             peers_targeted: None,
                                             error_code: Some("policy_application_failed".to_string()),
                                         }
@@ -718,24 +736,24 @@ pub async fn run_p2p_node(
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
                         request_response::Event::OutboundFailure { peer, request_id, error, .. },
                     )) => {
-                        let is_policy_request = if let Some(pending) = pending_policy_peers.remove(&request_id) {
+                        let is_host_offer_request = if let Some(pending) = pending_host_offer_peers.remove(&request_id) {
                             let (peer_status, error_code) = match &error {
                                 request_response::OutboundFailure::Timeout => ("timeout", "peer_response_timeout"),
                                 request_response::OutboundFailure::ConnectionClosed => ("disconnected", "peer_disconnected"),
                                 _ => ("transport_failed", "peer_transport_failure"),
                             };
-                            emit_policy_peer_outcome(
+                            emit_host_offer_peer_outcome(
                                 &pending.command_id,
                                 &pending.peer_id,
                                 peer_status,
-                                pending.policy_version,
+                                pending.offer_version,
                                 Some(error_code.to_string()),
                             );
                             true
                         } else {
                             false
                         };
-                        if !is_policy_request {
+                        if !is_host_offer_request {
                             eprintln!(
                                 "[FAILOVER] Ошибка связи с репликой {} ({:?}). Пробуем следующую реплику...",
                                 peer, error
@@ -783,47 +801,33 @@ pub async fn run_p2p_node(
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
                         request_response::Message::Request {
-                            request: HostRpcRequest::BroadcastEconomicPolicy(signed_pol),
+                            request: HostRpcRequest::PublishHostOffer(offer),
                             channel,
                             ..
                         } => {
-                            let allowed_owner = std::env::var("ROOT_OWNER_PUBKEY").ok();
-                            let owner_matches = policy_owner_matches(
-                                allowed_owner.as_deref(),
-                                &signed_pol.owner_pubkey_hex,
-                            );
-                            let response = if !owner_matches {
-                                HostRpcResponse::Rejected("Ключ не совпадает с ROOT_OWNER_PUBKEY".to_string())
-                            } else if signed_pol.verify() {
-                                match policy_state.lock() {
-                                    Ok(mut pol) if signed_pol.policy.policy_version > pol.policy_version => {
-                                        *pol = signed_pol.policy.clone();
-                                        println!(
-                                            "[HOST -> ECONOMY] Принята подписанная тарифная политика v{} от {}",
-                                            pol.policy_version,
-                                            &signed_pol.owner_pubkey_hex[..16]
-                                        );
-                                        HostRpcResponse::PolicyAccepted {
-                                            policy_version: pol.policy_version,
-                                        }
-                                    }
-                                    Ok(pol)
-                                        if signed_pol.policy.policy_version == pol.policy_version
-                                            && signed_pol.policy == *pol =>
-                                    {
-                                        HostRpcResponse::PolicyAccepted {
-                                            policy_version: pol.policy_version,
-                                        }
-                                    }
-                                    Ok(_) => HostRpcResponse::Rejected(
-                                        "Получена устаревшая или конфликтующая версия тарифной политики".to_string(),
-                                    ),
-                                    Err(_) => HostRpcResponse::Rejected(
-                                        "Состояние тарифной политики недоступно".to_string(),
-                                    ),
+                            // The request-response stream is authenticated by libp2p Noise.
+                            // The authenticated sender is the publisher identity; it is never
+                            // accepted from an untrusted field inside the offer payload.
+                            let now_unix = SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let response = match store_host_offer(
+                                &mut host_offers,
+                                peer,
+                                offer,
+                                now_unix,
+                            ) {
+                                Ok(offer_version) => {
+                                    println!(
+                                        "[HOST-OFFER] Принято предложение v{} от аутентифицированного пира {}",
+                                        offer_version, peer
+                                    );
+                                    HostRpcResponse::HostOfferAccepted { offer_version }
                                 }
-                            } else {
-                                HostRpcResponse::Rejected("Неверная криптографическая подпись владельца".to_string())
+                                Err(reason) => HostRpcResponse::Rejected(
+                                    format!("Host offer rejected: {reason}")
+                                ),
                             };
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
@@ -990,18 +994,18 @@ pub async fn run_p2p_node(
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
                         request_response::Message::Response { request_id, response } => match response {
-                            HostRpcResponse::PolicyAccepted { policy_version } => {
-                                if let Some(pending) = pending_policy_peers.remove(&request_id) {
-                                    let accepted = policy_version == pending.policy_version;
-                                    emit_policy_peer_outcome(
+                            HostRpcResponse::HostOfferAccepted { offer_version } => {
+                                if let Some(pending) = pending_host_offer_peers.remove(&request_id) {
+                                    let accepted = offer_version == pending.offer_version;
+                                    emit_host_offer_peer_outcome(
                                         &pending.command_id,
                                         &pending.peer_id,
                                         if accepted { "accepted" } else { "rejected" },
-                                        pending.policy_version,
-                                        (!accepted).then(|| "policy_version_mismatch".to_string()),
+                                        pending.offer_version,
+                                        (!accepted).then(|| "offer_version_mismatch".to_string()),
                                     );
                                 } else {
-                                    println!("[ECONOMY] Получено неподтверждённое или устаревшее PolicyAccepted от {}", peer);
+                                    println!("[ECONOMY] Получено неподтверждённое или устаревшее HostOfferAccepted от {}", peer);
                                 }
                             }
                             HostRpcResponse::AttestationProbeResult { challenge, evidence } => {
@@ -1150,12 +1154,12 @@ pub async fn run_p2p_node(
                                 }
                             }
                             HostRpcResponse::Rejected(reason) => {
-                                if let Some(pending) = pending_policy_peers.remove(&request_id) {
-                                    emit_policy_peer_outcome(
+                                if let Some(pending) = pending_host_offer_peers.remove(&request_id) {
+                                    emit_host_offer_peer_outcome(
                                         &pending.command_id,
                                         &pending.peer_id,
                                         "rejected",
-                                        pending.policy_version,
+                                        pending.offer_version,
                                         Some("remote_peer_rejected".to_string()),
                                     );
                                     eprintln!("[ECONOMY] Пир {} отклонил тарифную политику: {}", peer, reason);
@@ -1302,11 +1306,11 @@ mod privacy_placement_tests {
 
     #[test]
     fn local_control_accepts_versioned_envelopes_and_rejects_unknown_fields() {
-        let valid = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","payload":{"query":"fee_bps=250"}}"#;
+        let valid = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_host_offer","payload":{"query":"fee_bps=250"}}"#;
         assert!(parse_local_control_command(valid).is_ok());
-        let unknown_field = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","payload":{"query":"fee_bps=1"},"extra":true}"#;
+        let unknown_field = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_host_offer","payload":{"query":"fee_bps=1"},"extra":true}"#;
         assert!(parse_local_control_command(unknown_field).is_err());
-        assert!(parse_local_control_command(r#"{"command":"update_policy","payload":{"query":"fee_bps=1"}}"#).is_err());
+        assert!(parse_local_control_command(r#"{"command":"update_host_offer","payload":{"query":"fee_bps=1"}}"#).is_err());
     }
 
     #[test]
@@ -1328,7 +1332,7 @@ mod privacy_placement_tests {
     #[test]
     fn local_control_rejects_oversized_messages() {
         let oversized = format!(
-            r#"{{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","payload":{{"query":"{}"}}}}"#,
+            r#"{{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_host_offer","payload":{{"query":"{}"}}}}"#,
             "x".repeat(4100)
         );
         assert!(parse_local_control_command(&oversized).is_err());
