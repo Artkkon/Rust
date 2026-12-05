@@ -1,15 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::thread;
 use sysinfo::{Disks, System};
 use tauri::{Manager, State};
 
-struct NodeProcess(Mutex<Option<ManagedNode>>);
+struct NodeProcess {
+    node: Mutex<Option<ManagedNode>>,
+    events: Arc<Mutex<VecDeque<ControlEvent>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ControlEvent {
+    command_id: String,
+    status: String,
+    policy_version: Option<u64>,
+    peers_targeted: Option<usize>,
+    error_code: Option<String>,
+}
 
 struct ManagedNode {
     child: Child,
@@ -97,7 +111,7 @@ fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, St
         .max()
         .unwrap_or(0);
 
-    let mut child = process.0.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut child = process.node.lock().map_err(|_| "Node process lock poisoned")?;
     let mut node_pid = None;
     let exited = match child.as_mut() {
         Some(running) => match running.child.try_wait() {
@@ -168,7 +182,7 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
         .arg("p2p")
         .arg(port.to_string())
         .stdin(Stdio::piped())
-        .stdout(Stdio::from(log_file))
+        .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr_file));
     if let Ok(bootstrap) = std::env::var("DECENTRALHOST_BOOTSTRAP") {
         if !bootstrap.trim().is_empty() {
@@ -178,6 +192,33 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
     let mut child = command.spawn().map_err(|error| format!("Cannot start node: {error}"))?;
     let pid = child.id();
     let control_stdin = child.stdin.take().ok_or("Node control pipe was not created")?;
+    let stdout: ChildStdout = child.stdout.take().ok_or("Node response pipe was not created")?;
+    let events = process.events.clone();
+    let reader_log_path = log_path.clone();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if let Some(payload) = trimmed.strip_prefix("DH_CONTROL_RESPONSE:") {
+                        if let Ok(event) = serde_json::from_str::<ControlEvent>(payload) {
+                            if let Ok(mut queue) = events.lock() {
+                                if queue.len() >= 128 { queue.pop_front(); }
+                                queue.push_back(event);
+                            }
+                        }
+                    } else if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(&reader_log_path) {
+                        let _ = writeln!(log, "{}", trimmed);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
     *slot = Some(ManagedNode { child, control_stdin });
     Ok(pid)
 }
@@ -215,11 +256,17 @@ fn send_node_control(
     process: State<'_, NodeProcess>,
     command: &str,
     query: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     validate_control_query(&query)?;
-    let payload = serde_json::json!({ "command": command, "query": query });
+    let command_id = uuid::Uuid::new_v4().to_string();
+    let payload = serde_json::json!({
+        "protocol_version": 1,
+        "command_id": command_id,
+        "command": command,
+        "query": query
+    });
     let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
-    let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
     let node = slot.as_mut().ok_or("Node is not running")?;
     if node.child.try_wait().map_err(|error| error.to_string())?.is_some() {
         *slot = None;
@@ -228,12 +275,18 @@ fn send_node_control(
     node.control_stdin.write_all(&encoded).map_err(|error| format!("Cannot write to node control pipe: {error}"))?;
     node.control_stdin.write_all(b"\n").map_err(|error| format!("Cannot delimit node control message: {error}"))?;
     node.control_stdin.flush().map_err(|error| format!("Cannot flush node control pipe: {error}"))?;
-    Ok(())
+    Ok(command_id)
 }
 
 #[tauri::command]
-fn update_node_policy(query: String, process: State<'_, NodeProcess>) -> Result<(), String> {
+fn update_node_policy(query: String, process: State<'_, NodeProcess>) -> Result<String, String> {
     send_node_control(process, "update_policy", query)
+}
+
+#[tauri::command]
+fn get_control_events(process: State<'_, NodeProcess>) -> Result<Vec<ControlEvent>, String> {
+    let mut events = process.events.lock().map_err(|_| "Control event queue lock poisoned")?;
+    Ok(events.drain(..).collect())
 }
 
 #[tauri::command]
@@ -248,12 +301,13 @@ fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
 
 fn main() {
     let app = tauri::Builder::default()
-        .manage(NodeProcess(Mutex::new(None)))
+        .manage(NodeProcess { node: Mutex::new(None), events: Arc::new(Mutex::new(VecDeque::new())) })
         .invoke_handler(tauri::generate_handler![
             get_host_snapshot,
             get_node_logs,
             start_node,
             update_node_policy,
+            get_control_events,
             stop_node
         ])
         .build(tauri::generate_context!())
