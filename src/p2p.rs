@@ -80,16 +80,49 @@ pub struct HostingBehaviour {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-enum LocalControlCommand {
-    UpdatePolicy { query: String },
+#[serde(deny_unknown_fields)]
+struct LocalControlCommand {
+    protocol_version: u16,
+    command_id: String,
+    command: String,
+    query: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LocalControlResponse {
+    command_id: String,
+    status: String,
+    policy_version: Option<u64>,
+    peers_targeted: Option<usize>,
+    error_code: Option<String>,
+}
+
+fn valid_control_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if [8, 13, 18, 23].contains(&index) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn emit_control_response(response: &LocalControlResponse) {
+    const PREFIX: &str = "DH_CONTROL_RESPONSE:";
+    if let Ok(encoded) = serde_json::to_string(response) {
+        println!("{PREFIX}{encoded}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
 }
 
 fn parse_local_control_command(line: &str) -> Result<LocalControlCommand, String> {
     if line.len() > 4096 {
         return Err("Local control message exceeds 4096 bytes".to_string());
     }
-    serde_json::from_str(line).map_err(|error| format!("Invalid local control message: {error}"))
+    serde_json::from_str(line).map_err(|_| "invalid_envelope".to_string())
 }
 
 fn validate_local_policy_query(query: &str) -> Result<(), String> {
@@ -327,32 +360,113 @@ pub async fn run_p2p_node(
     let mut gateway_bound = false;
     let mut control_lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut control_stdin_open = true;
+    let mut control_cache: HashMap<String, (String, LocalControlResponse)> = HashMap::new();
+    let mut control_cache_order: VecDeque<String> = VecDeque::new();
 
     loop {
         tokio::select! {
             control_line = control_lines.next_line(), if control_stdin_open => {
                 match control_line {
-                    Ok(Some(line)) => match parse_local_control_command(&line) {
-                        Ok(LocalControlCommand::UpdatePolicy { query }) => {
-                            match validate_local_policy_query(&query) {
-                                Ok(()) => match apply_policy_query(&query, &policy_state, &signing_key_arc) {
-                                    Some(signed_policy) => {
+                    Ok(Some(line)) => {
+                        match parse_local_control_command(&line) {
+                            Ok(request) => {
+                                let fingerprint = blake3::hash(
+                                    format!("{}:{}", request.command, request.query).as_bytes()
+                                ).to_hex().to_string();
+                                let response = if !valid_control_id(&request.command_id) {
+                                    LocalControlResponse {
+                                        command_id: request.command_id.clone(),
+                                        status: "rejected".to_string(),
+                                        policy_version: None,
+                                        peers_targeted: None,
+                                        error_code: Some("invalid_command_id".to_string()),
+                                    }
+                                } else if let Some((previous_fingerprint, previous_response)) =
+                                    control_cache.get(&request.command_id)
+                                {
+                                    if previous_fingerprint == &fingerprint {
+                                        previous_response.clone()
+                                    } else {
+                                        LocalControlResponse {
+                                            command_id: request.command_id.clone(),
+                                            status: "rejected".to_string(),
+                                            policy_version: None,
+                                            peers_targeted: None,
+                                            error_code: Some("command_id_reused".to_string()),
+                                        }
+                                    }
+                                } else {
+                                    let mut result = if request.protocol_version != 1 {
+                                        LocalControlResponse {
+                                            command_id: request.command_id.clone(),
+                                            status: "rejected".to_string(),
+                                            policy_version: None,
+                                            peers_targeted: None,
+                                            error_code: Some("unsupported_protocol_version".to_string()),
+                                        }
+                                    } else if request.command != "update_policy" {
+                                        LocalControlResponse {
+                                            command_id: request.command_id.clone(),
+                                            status: "rejected".to_string(),
+                                            policy_version: None,
+                                            peers_targeted: None,
+                                            error_code: Some("unknown_command".to_string()),
+                                        }
+                                    } else if validate_local_policy_query(&request.query).is_err() {
+                                        LocalControlResponse {
+                                            command_id: request.command_id.clone(),
+                                            status: "rejected".to_string(),
+                                            policy_version: None,
+                                            peers_targeted: None,
+                                            error_code: Some("invalid_policy".to_string()),
+                                        }
+                                    } else if let Some(signed_policy) =
+                                        apply_policy_query(&request.query, &policy_state, &signing_key_arc)
+                                    {
                                         let version = signed_policy.policy.policy_version;
+                                        let peers_targeted = connected_peers.len();
                                         for peer in connected_peers.iter().copied() {
                                             swarm.behaviour_mut().rpc.send_request(
                                                 &peer,
                                                 HostRpcRequest::BroadcastEconomicPolicy(signed_policy.clone()),
                                             );
                                         }
-                                        println!("[LOCAL-CONTROL] Тарифная политика обновлена до версии {}", version);
+                                        eprintln!("[LOCAL-CONTROL] Локально применена тарифная политика v{}", version);
+                                        LocalControlResponse {
+                                            command_id: request.command_id.clone(),
+                                            status: "applied_locally".to_string(),
+                                            policy_version: Some(version),
+                                            peers_targeted: Some(peers_targeted),
+                                            error_code: None,
+                                        }
+                                    } else {
+                                        LocalControlResponse {
+                                            command_id: request.command_id.clone(),
+                                            status: "rejected".to_string(),
+                                            policy_version: None,
+                                            peers_targeted: None,
+                                            error_code: Some("policy_application_failed".to_string()),
+                                        }
+                                    };
+                                    control_cache.insert(
+                                        request.command_id.clone(),
+                                        (fingerprint, result.clone()),
+                                    );
+                                    control_cache_order.push_back(request.command_id.clone());
+                                    while control_cache_order.len() > 256 {
+                                        if let Some(expired) = control_cache_order.pop_front() {
+                                            control_cache.remove(&expired);
+                                        }
                                     }
-                                    None => eprintln!("[LOCAL-CONTROL] Отклонено некорректное обновление тарифной политики"),
-                                },
-                                Err(error) => eprintln!("[LOCAL-CONTROL] Отклонена тарифная политика: {}", error),
+                                    result
+                                };
+                                emit_control_response(&response);
+                            }
+                            Err(error_code) => {
+                                eprintln!("[LOCAL-CONTROL] Отклонён управляющий кадр: {}", error_code);
                             }
                         }
-                        Err(error) => eprintln!("[LOCAL-CONTROL] {}", error),
-                    },
+                    }
                     Ok(None) => control_stdin_open = false,
                     Err(error) => {
                         eprintln!("[LOCAL-CONTROL] Ошибка чтения управляющего канала: {}", error);
