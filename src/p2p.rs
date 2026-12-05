@@ -1,5 +1,5 @@
 use crate::dashboard::apply_host_offer_query;
-use crate::economy::{EconomicPolicy, HostOffer};
+use crate::economy::{HostOffer, ProtocolEconomicPolicy};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::tee;
@@ -320,27 +320,23 @@ pub async fn run_p2p_node(
     let local_peer_id = PeerId::from(keypair.public());
     let ws_port = listen_port + 1000;
 
-    let mut initial_policy = EconomicPolicy::default();
+    let host_offer = HostOffer::default();
+    let mut protocol_policy = ProtocolEconomicPolicy::default();
     if let Ok(fee_env) = std::env::var("PROTOCOL_FEE_BPS") {
         if let Ok(bps) = fee_env.parse::<u16>() {
-            let _ = initial_policy.update_rates(
-                initial_policy.price_per_mb_storage,
-                initial_policy.price_per_mb_bandwidth,
-                initial_policy.price_per_mb_ram,
-                initial_policy.price_per_mb_vram,
-                initial_policy.price_per_gpu_second,
-                bps,
-            );
+            let _ = protocol_policy.set_fee_bps(bps);
         }
     }
     println!(
-        "[ECONOMY] Тарифная политика v{}: комиссия владельца {} bps ({:.2}%), казна: {}",
-        initial_policy.policy_version,
-        initial_policy.protocol_fee_bps,
-        (initial_policy.protocol_fee_bps as f64) / 100.0,
-        initial_policy.treasury_address
+        "[ECONOMY] Host offer v{}; protocol policy v{}: fee {} bps ({:.2}%), treasury: {}",
+        host_offer.offer_version,
+        protocol_policy.policy_version,
+        protocol_policy.protocol_fee_bps,
+        (protocol_policy.protocol_fee_bps as f64) / 100.0,
+        protocol_policy.treasury_address
     );
-    let policy_state = Arc::new(Mutex::new(initial_policy));
+    let host_offer_state = Arc::new(Mutex::new(host_offer));
+    let protocol_policy_state = Arc::new(Mutex::new(protocol_policy));
     let signing_key_arc = Arc::new(signing_key);
 
     println!("Запуск цензуроустойчивого P2P-роя (TCP + WS + Noise + Circuit Relay + Kademlia)...");
@@ -512,7 +508,7 @@ pub async fn run_p2p_node(
                                             error_code: Some("invalid_policy".to_string()),
                                         }
                                     } else if let Some(offer) =
-                                        apply_host_offer_query(&request.payload.query, &policy_state)
+                                        apply_host_offer_query(&request.payload.query, &host_offer_state)
                                     {
                                         let version = offer.offer_version;
                                         let peers_targeted = connected_peers.len();
@@ -867,10 +863,12 @@ pub async fn run_p2p_node(
                                         let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
                                         spawn_background_worker_if_needed(&workload);
 
-                                        let pol_snapshot = policy_state.lock().unwrap().clone();
+                                        let offer_snapshot = host_offer_state.lock().unwrap().clone();
+                                        let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
                                         let receipt = ServiceReceipt::issue(
                                             &signing_key_arc,
-                                            &pol_snapshot,
+                                            &offer_snapshot,
+                                            &protocol_snapshot,
                                             &workload.blind_slot_id,
                                             "STORE",
                                             workload.ciphertext.len(),
@@ -924,10 +922,12 @@ pub async fn run_p2p_node(
                                         new_encrypted_state,
                                     ) {
                                         let _ = workload.store_blindly_on_host();
-                                        let pol_snapshot = policy_state.lock().unwrap().clone();
+                                        let offer_snapshot = host_offer_state.lock().unwrap().clone();
+                                        let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
                                         let receipt = ServiceReceipt::issue(
                                             &signing_key_arc,
-                                            &pol_snapshot,
+                                            &offer_snapshot,
+                                            &protocol_snapshot,
                                             &blind_slot_id,
                                             "STATE_SYNC",
                                             bytes_len,
@@ -968,10 +968,12 @@ pub async fn run_p2p_node(
                                 .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
                             {
                                 Some(workload) => {
-                                    let pol_snapshot = policy_state.lock().unwrap().clone();
+                                    let offer_snapshot = host_offer_state.lock().unwrap().clone();
+                                        let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
                                     let receipt = ServiceReceipt::issue(
                                         &signing_key_arc,
-                                        &pol_snapshot,
+                                        &offer_snapshot,
+                                            &protocol_snapshot,
                                         &blind_slot_id,
                                         "SERVE",
                                         workload.ciphertext.len(),
