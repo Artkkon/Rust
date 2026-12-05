@@ -92,6 +92,34 @@ fn parse_local_control_command(line: &str) -> Result<LocalControlCommand, String
     serde_json::from_str(line).map_err(|error| format!("Invalid local control message: {error}"))
 }
 
+fn validate_local_policy_query(query: &str) -> Result<(), String> {
+    if query.is_empty() || query.len() > 2048 {
+        return Err("Policy query must contain 1..=2048 bytes".to_string());
+    }
+    let mut seen = HashSet::new();
+    for pair in query.split('&') {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or("Every policy parameter must use key=value syntax")?;
+        if value.is_empty() || !seen.insert(key) {
+            return Err("Policy parameters must be non-empty and unique".to_string());
+        }
+        match key {
+            "fee_bps" => {
+                let fee = value.parse::<u16>().map_err(|_| "fee_bps must be an integer")?;
+                if fee > 5000 {
+                    return Err("fee_bps cannot exceed 5000".to_string());
+                }
+            }
+            "storage" | "bw" | "ram" | "vram" | "gpu_sec" => {
+                value.parse::<u64>().map_err(|_| "Price parameters must be unsigned integers")?;
+            }
+            _ => return Err(format!("Unsupported policy parameter: {key}")),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum NodeAction {
     ListenOnly,
@@ -306,6 +334,10 @@ pub async fn run_p2p_node(
                 match control_line {
                     Ok(Some(line)) => match parse_local_control_command(&line) {
                         Ok(LocalControlCommand::UpdatePolicy { query }) => {
+                            if let Err(error) = validate_local_policy_query(&query) {
+                                eprintln!("[LOCAL-CONTROL] Отклонена тарифная политика: {}", error);
+                                continue;
+                            }
                             match apply_policy_query(&query, &policy_state, &signing_key_arc) {
                                 Some(signed_policy) => {
                                     let version = signed_policy.policy.policy_version;
@@ -1011,6 +1043,15 @@ mod privacy_placement_tests {
         assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=250"}"#).is_ok());
         assert!(parse_local_control_command(r#"{"command":"shutdown"}"#).is_err());
         assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=1","extra":true}"#).is_err());
+    }
+
+    #[test]
+    fn local_policy_query_rejects_unknown_duplicate_and_out_of_range_fields() {
+        assert!(validate_local_policy_query("fee_bps=250&storage=10").is_ok());
+        assert!(validate_local_policy_query("fee_bps=5001").is_err());
+        assert!(validate_local_policy_query("fee_bps=250&fee_bps=300").is_err());
+        assert!(validate_local_policy_query("unexpected=1").is_err());
+        assert!(validate_local_policy_query("fee_bps=abc").is_err());
     }
 
     #[test]
