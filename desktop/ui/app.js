@@ -93,7 +93,7 @@ function renderPolicyPeerProgress(pending, timedOut = false) {
     if (Object.prototype.hasOwnProperty.call(counts, status)) counts[status]++;
   }
   const received = Array.from(pending.outcomes.values()).filter((status) => status !== "pending").length;
-  const waiting = Math.max(0, target - received);
+  const untracked = Math.max(0, target - pending.outcomes.size);
   const parts = [];
   if (counts.pending) parts.push("ожидают ответа: " + counts.pending);
   if (counts.accepted) parts.push("приняли: " + counts.accepted);
@@ -101,7 +101,7 @@ function renderPolicyPeerProgress(pending, timedOut = false) {
   if (counts.timeout) parts.push("тайм-аут: " + counts.timeout);
   if (counts.disconnected) parts.push("отключились: " + counts.disconnected);
   if (counts.transport_failed) parts.push("ошибка связи: " + counts.transport_failed);
-  if (waiting) parts.push((timedOut ? "без результата: " : "ожидаются: ") + waiting);
+  if (untracked) parts.push((timedOut ? "без результата: " : "не получен список: ") + untracked);
   const statusLabels = {
     pending: "ожидает ответа",
     accepted: "принял",
