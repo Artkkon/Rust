@@ -4,3 +4,8 @@
 .log-panel{padding:18px}.log-output{margin:0;min-height:320px;max-height:560px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#0d141b;border:1px solid #263441;border-radius:8px;padding:15px;color:#b9d5c9;font:11px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace}
 
 .settings-grid{display:grid;grid-template-columns:minmax(240px,.8fr) minmax(420px,1.2fr);gap:16px;align-items:start}.settings-panel h3{font:700 14px Manrope;margin:0 0 14px}.policy-panel{max-width:none}.policy-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px 16px;margin:16px 0}.policy-fields label{margin:0}.policy-fields input{display:block;width:100%;margin-top:7px}.policy-panel .primary-button{margin-top:4px}@media(max-width:900px){.settings-grid{grid-template-columns:1fr}}@media(max-width:520px){.policy-fields{grid-template-columns:1fr}}
+
+#policy-peer-status {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
