@@ -74,7 +74,7 @@ async function updateNodePolicy() {
   button.disabled = true;
   try {
     activeCommandId = await invoke("update_node_policy", { query: pairs.join("&") });
-    pendingControlCommands.set(activeCommandId, Date.now());
+    pendingControlCommands.set(activeCommandId, { sentAt: Date.now(), peersTargeted: null, outcomes: new Map() });
     setText("policy-status", "Команда отправлена узлу (ID: " + activeCommandId + "). Ожидается подтверждение локального применения.");
     showToast("Команда отправлена. Ожидаем подтверждение узла.");
   } catch (error) {
@@ -84,25 +84,53 @@ async function updateNodePolicy() {
   }
 }
 
+function renderPolicyPeerProgress(pending, timedOut = false) {
+  const target = pending.peersTargeted;
+  if (target === null) return;
+  const counts = { accepted: 0, rejected: 0, timeout: 0, disconnected: 0, transport_failed: 0 };
+  for (const status of pending.outcomes.values()) {
+    if (Object.prototype.hasOwnProperty.call(counts, status)) counts[status]++;
+  }
+  const received = pending.outcomes.size;
+  const waiting = Math.max(0, target - received);
+  const parts = [];
+  if (counts.accepted) parts.push("приняли: " + counts.accepted);
+  if (counts.rejected) parts.push("отклонили: " + counts.rejected);
+  if (counts.timeout) parts.push("тайм-аут: " + counts.timeout);
+  if (counts.disconnected) parts.push("отключились: " + counts.disconnected);
+  if (counts.transport_failed) parts.push("ошибка связи: " + counts.transport_failed);
+  if (waiting) parts.push((timedOut ? "без результата: " : "ожидаются: ") + waiting);
+  setText("policy-peer-status", target === 0
+    ? "Нет подключённых пиров для распространения политики."
+    : "Ответы пиров (" + received + "/" + target + "): " + (parts.join("; ") || "ожидание"));
+}
+
 async function pollControlEvents() {
   if (!invoke) return;
   try {
     const events = await invoke("get_control_events");
     for (const event of events) {
-      if (seenControlEventIds.has(event.command_id)) continue;
+      const eventKey = [event.command_id, event.status, event.peer_id || "", event.peer_status || "", event.error_code || ""].join(":");
+      if (seenControlEventIds.has(eventKey)) continue;
       if (!pendingControlCommands.has(event.command_id)) continue;
-      seenControlEventIds.add(event.command_id);
-      if (seenControlEventIds.size > 256) {
+      seenControlEventIds.add(eventKey);
+      if (seenControlEventIds.size > 1024) {
         seenControlEventIds.delete(seenControlEventIds.values().next().value);
       }
-      pendingControlCommands.delete(event.command_id);
+      const pending = pendingControlCommands.get(event.command_id);
       if (event.status === "applied_locally") {
-        const peers = Number(event.peers_targeted || 0);
-        setText("policy-status",
-          "Узел подтвердил локальное применение политики v" + event.policy_version +
-          ". Запросы отправлены пирами: " + peers +
-          ". Подтверждение удалённых пиров пока не получено.");
+        pending.peersTargeted = Number(event.peers_targeted || 0);
+        setText("policy-status", "Узел подтвердил локальное применение политики v" + event.policy_version + ".");
+        renderPolicyPeerProgress(pending);
+        if (pending.peersTargeted === 0) pendingControlCommands.delete(event.command_id);
+      } else if (event.status === "peer_outcome" && event.peer_id) {
+        pending.outcomes.set(event.peer_id, event.peer_status || "unknown");
+        renderPolicyPeerProgress(pending);
+        if (pending.peersTargeted !== null && pending.outcomes.size >= pending.peersTargeted) {
+          pendingControlCommands.delete(event.command_id);
+        }
       } else {
+        pendingControlCommands.delete(event.command_id);
         const errors = {
           invalid_command_id: "Некорректный ID команды",
           command_id_reused: "ID команды повторно использован с другим содержимым",
@@ -115,11 +143,18 @@ async function pollControlEvents() {
           (errors[event.error_code] || event.error_code || "неизвестная ошибка") + ".");
       }
     }
-    for (const [commandId, sentAt] of pendingControlCommands) {
-      if (Date.now() - sentAt > 15000) {
+    for (const [commandId, pending] of pendingControlCommands) {
+      const age = Date.now() - pending.sentAt;
+      const limit = pending.peersTargeted === null ? 15000 : 30000;
+      if (age > limit) {
         pendingControlCommands.delete(commandId);
         if (commandId === activeCommandId) {
-          setText("policy-status", "Время ожидания подтверждения истекло. Это не означает, что команда не была применена; проверьте журнал узла.");
+          if (pending.peersTargeted === null) {
+            setText("policy-status", "Время ожидания подтверждения локального узла истекло. Это не доказывает, что команда не была применена; проверьте журнал.");
+          } else {
+            setText("policy-status", "Локальное применение подтверждено, но часть ответов пиров не получена. Отсутствие ответа не считается принятием политики.");
+            renderPolicyPeerProgress(pending, true);
+          }
         }
       }
     }
@@ -127,7 +162,6 @@ async function pollControlEvents() {
     setText("policy-status", "Не удалось получить подтверждение узла: " + error);
   }
 }
-
 async function toggleNode() {
   if (!invoke) return showToast("Управление узлом доступно в установленном Desktop-приложении.");
   const button = $("node-toggle");
