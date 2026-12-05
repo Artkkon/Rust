@@ -247,6 +247,19 @@ fn read_existing(path: &Path) -> Result<Option<DemoWorkloadKey>, String> {
         }
         restrict_windows_handle_acl(&file, false)?;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file
+            .metadata()
+            .map_err(|_| "cannot inspect demo workload key handle".to_string())?;
+        if !opened.is_file() || opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+            return Err("demo workload key file changed while opening".to_string());
+        }
+        if opened.mode() & 0o077 != 0 {
+            return Err("demo workload key must have owner-only permissions".to_string());
+        }
+    }
     let mut encoded = Zeroizing::new(Vec::with_capacity(32));
     file.take((MAX_STORED_KEY_BYTES + 1) as u64)
         .read_to_end(&mut encoded)
@@ -629,6 +642,14 @@ mod tests {
         file.sync_all().unwrap();
         let second = read_existing(&path).unwrap().unwrap();
         assert_eq!(first.0.as_ref(), second.0.as_ref());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(read_existing(&path), Err(error) if error.contains("owner-only")));
+            file.set_permissions(fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         fs::write(&path, b"corrupt").unwrap();
         assert!(read_existing(&path).is_err());
