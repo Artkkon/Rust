@@ -82,7 +82,7 @@ Implemented on `feat/tee-node-admission-foundation`:
 
 - The remote offer store is in memory only. It is lost on receiver restart. New publishers are rejected when the 4096-entry store is full.
 - The host offer version currently starts from the in-process default and is not durably persisted. Restart-safe monotonic versioning is required before production.
-- Offers are not periodically renewed on long-lived connections yet. The current offer lifetime is one hour; a reconnect republishes the current offer.
+- Offers are not periodically renewed on long-lived connections yet. The current offer lifetime is one hour. The node renews and republishes it when 15 minutes or less remain, and a reconnect also republishes the current offer.
 - Remote offers are not yet connected to tenant placement or resource selection.
 - Capability lists are currently empty in locally generated offers; they are schema placeholders, not attested claims.
 - The current channel-authentication approach does not provide detached offer signatures or verifiable provenance after export/persistence.
