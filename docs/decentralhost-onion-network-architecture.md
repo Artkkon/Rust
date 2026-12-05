@@ -202,3 +202,9 @@ The first DHON milestone's actors, trust boundaries, conceptual client/service-c
 ## Service discovery and rendezvous
 
 The detailed service discovery and rendezvous information model is recorded in [DHON Service Discovery and Rendezvous ADR](dhon-service-discovery-rendezvous-adr.md). It defines identity separation, rotating opaque introduction material, directory responsibilities, failure behavior, metadata limits, and required tests. It does not select a wire protocol or authorize implementation.
+
+## Related platform architecture decisions
+
+The cross-platform payment direction is recorded in [Cryptocurrency-First Payments ADR](adr-cryptocurrency-first-payments.md). It establishes cryptocurrency-first payments for the initial release while leaving assets, networks, custody, and settlement model open.
+
+The shared interface language requirements are recorded in [Standardized Localization ADR](adr-standardized-localization.md). It establishes BCP 47 locale identifiers and a common localization architecture across first-party interfaces.
