@@ -1159,6 +1159,8 @@ pub async fn run_p2p_node(
                                         Some("remote_peer_rejected".to_string()),
                                     );
                                     eprintln!("[ECONOMY] Пир {} отклонил тарифную политику: {}", peer, reason);
+                                } else {
+                                    eprintln!("[FAILOVER] Реплика отклонила запрос: {}", reason);
                                     if let Some(next_peer) = failover_replicas.pop_front() {
                                         pending_fetch_peers.insert(next_peer);
                                         let _ = swarm.dial(next_peer);
