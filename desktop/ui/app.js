@@ -51,7 +51,7 @@ async function refresh() {
 }
 
 async function updateHostOffer() {
-  if (!invoke) return showToast("Управление тарифами доступно в установленном Desktop-приложении.");
+  if (!invoke) return showToast("Управление предложением хоста доступно в установленном Desktop-приложении.");
   if (pendingControlCommands.size > 0) return showToast("Дождитесь завершения предыдущего обновления политики.");
   const fields = [
     ["storage", "policy-storage", Number.MAX_SAFE_INTEGER],
@@ -166,7 +166,7 @@ async function pollControlEvents() {
           if (pending.peersTargeted === null) {
             setText("policy-status", "Время ожидания подтверждения локального узла истекло. Это не доказывает, что команда не была применена; проверьте журнал.");
           } else {
-            setText("policy-status", "Локальное применение подтверждено, но часть ответов пиров не получена. Отсутствие ответа не считается принятием политики.");
+            setText("policy-status", "Локальное применение подтверждено, но часть ответов пиров не получена. Отсутствие ответа не считается принятием предложения хоста.");
             renderPolicyPeerProgress(pending, true);
           }
         }
