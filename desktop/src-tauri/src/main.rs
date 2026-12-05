@@ -102,7 +102,7 @@ fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, St
     let exited = match child.as_mut() {
         Some(running) => match running.child.try_wait() {
             Ok(None) => {
-                node_pid = Some(running.id());
+                node_pid = Some(running.child.id());
                 false
             }
             Ok(Some(_)) => true,
