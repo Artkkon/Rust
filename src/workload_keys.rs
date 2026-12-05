@@ -1,0 +1,153 @@
+//! Owner-side workload encryption key material.
+//!
+//! Keys are intentionally not serializable or printable. Secure persistence,
+//! owner wrapping, and delivery to an execution boundary are separate stages.
+
+use crate::tenant_identity::WorkloadId;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// A random DEK scoped to one workload and monotonically versioned key epoch.
+/// The DEK is zeroized when this value is dropped.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct WorkloadKeyMaterial {
+    #[zeroize(skip)]
+    workload_id: WorkloadId,
+    #[zeroize(skip)]
+    key_epoch: u64,
+    dek: [u8; 32],
+}
+
+impl WorkloadKeyMaterial {
+    /// Create the initial random data-encryption key for a workload.
+    pub fn generate(workload_id: WorkloadId) -> Self {
+        Self::generate_at_epoch(workload_id, 1)
+    }
+
+    /// Replace this in-memory key with the next independent key and return
+    /// the previous key material for re-encryption. This is not a durable or
+    /// atomic storage transaction; callers must retain the old key until all
+    /// ciphertext and replica updates for the new epoch are committed.
+    pub fn rotate(&mut self) -> Result<Self, &'static str> {
+        let next_epoch = self
+            .key_epoch
+            .checked_add(1)
+            .ok_or("workload key epoch exhausted")?;
+        let previous_epoch = self.key_epoch;
+        let mut next_dek = [0u8; 32];
+        OsRng.fill_bytes(&mut next_dek);
+        let previous_dek = std::mem::replace(&mut self.dek, next_dek);
+        self.key_epoch = next_epoch;
+        Ok(Self {
+            workload_id: self.workload_id,
+            key_epoch: previous_epoch,
+            dek: previous_dek,
+        })
+    }
+
+    pub fn workload_id(&self) -> WorkloadId {
+        self.workload_id
+    }
+
+    pub fn key_epoch(&self) -> u64 {
+        self.key_epoch
+    }
+
+    /// Access the DEK only for the in-process cryptographic operation that
+    /// needs it. Never serialize, log, or send this byte array to a storage
+    /// replica.
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.dek
+    }
+
+    fn generate_at_epoch(workload_id: WorkloadId, key_epoch: u64) -> Self {
+        let mut dek = [0u8; 32];
+        OsRng.fill_bytes(&mut dek);
+        Self {
+            workload_id,
+            key_epoch,
+            dek,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chacha20poly1305::{
+        aead::{Aead, KeyInit},
+        ChaCha20Poly1305, Nonce,
+    };
+
+    fn workload_id() -> WorkloadId {
+        crate::tenant_identity::WorkloadIdentity::generate().workload_id()
+    }
+
+    #[test]
+    fn generated_deks_are_random_and_workload_scoped() {
+        let first_id = workload_id();
+        let second_id = workload_id();
+        let first = WorkloadKeyMaterial::generate(first_id);
+        let second = WorkloadKeyMaterial::generate(second_id);
+
+        assert_eq!(first.key_epoch(), 1);
+        assert!(first.workload_id() == first_id);
+        assert!(second.workload_id() == second_id);
+        assert!(first.dek != second.dek);
+    }
+
+    #[test]
+    fn rotation_advances_epoch_and_generates_an_independent_dek() {
+        let id = workload_id();
+        let mut current = WorkloadKeyMaterial::generate(id);
+        let previous_bytes = current.dek;
+        let previous = current.rotate().unwrap();
+
+        assert!(current.workload_id() == id);
+        assert_eq!(current.key_epoch(), 2);
+        assert_eq!(previous.key_epoch(), 1);
+        assert!(previous.dek == previous_bytes);
+        assert!(previous.dek != current.dek);
+    }
+
+    #[test]
+    fn key_epoch_overflow_fails_closed() {
+        let mut key = WorkloadKeyMaterial::generate(workload_id());
+        key.key_epoch = u64::MAX;
+
+        assert_eq!(key.rotate().err(), Some("workload key epoch exhausted"));
+    }
+
+    #[test]
+    fn generated_dek_works_with_existing_chacha_encryption() {
+        let mut key = WorkloadKeyMaterial::generate(workload_id());
+        let previous = key.dek;
+        let cipher = ChaCha20Poly1305::new(key.as_bytes().into());
+        let nonce = Nonce::from_slice(&[0x5a; 12]);
+        let ciphertext = cipher.encrypt(nonce, b"workload payload".as_ref()).unwrap();
+
+        assert_eq!(
+            cipher.decrypt(nonce, ciphertext.as_ref()).unwrap(),
+            b"workload payload"
+        );
+        let previous_key = key.rotate().unwrap();
+        assert_eq!(previous_key.dek, previous);
+        let rotated_cipher = ChaCha20Poly1305::new(key.as_bytes().into());
+        assert!(rotated_cipher.decrypt(nonce, ciphertext.as_ref()).is_err());
+        let previous_cipher = ChaCha20Poly1305::new(previous_key.as_bytes().into());
+        assert_eq!(
+            previous_cipher.decrypt(nonce, ciphertext.as_ref()).unwrap(),
+            b"workload payload"
+        );
+        let next_ciphertext = rotated_cipher
+            .encrypt(nonce, b"rotated workload payload".as_ref())
+            .unwrap();
+        assert_eq!(
+            rotated_cipher
+                .decrypt(nonce, next_ciphertext.as_ref())
+                .unwrap(),
+            b"rotated workload payload"
+        );
+    }
+}

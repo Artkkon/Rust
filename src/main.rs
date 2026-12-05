@@ -13,6 +13,7 @@ mod tee;
 mod tee_provider;
 mod tenant_identity;
 mod workload;
+mod workload_keys;
 
 use identity::NodeIdentity;
 use libp2p::identity::Keypair;
