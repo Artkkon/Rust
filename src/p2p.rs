@@ -698,7 +698,7 @@ pub async fn run_p2p_node(
                         let disconnected: Vec<_> = pending_policy_peers
                             .iter()
                             .filter_map(|(request_id, pending)| {
-                                (pending.peer_id == peer_id).then_some(*request_id)
+                                (pending.peer_id == peer_id).then_some(request_id.clone())
                             })
                             .collect();
                         for request_id in disconnected {
@@ -726,7 +726,7 @@ pub async fn run_p2p_node(
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
                         request_response::Event::OutboundFailure { peer, request_id, error },
                     )) => {
-                        if let Some(pending) = pending_policy_peers.remove(&request_id) {
+                        let is_policy_request = if let Some(pending) = pending_policy_peers.remove(&request_id) {
                             let (peer_status, error_code) = match &error {
                                 request_response::OutboundFailure::Timeout => ("timeout", "peer_response_timeout"),
                                 request_response::OutboundFailure::ConnectionClosed => ("disconnected", "peer_disconnected"),
@@ -739,14 +739,19 @@ pub async fn run_p2p_node(
                                 pending.policy_version,
                                 Some(error_code.to_string()),
                             );
-                        }
-                        eprintln!(
-                            "[FAILOVER] Ошибка связи с репликой {} ({:?}). Пробуем следующую реплику...",
-                            peer, error
-                        );
-                        if let Some(next_peer) = failover_replicas.pop_front() {
-                            pending_fetch_peers.insert(next_peer);
-                            let _ = swarm.dial(next_peer);
+                            true
+                        } else {
+                            false
+                        };
+                        if !is_policy_request {
+                            eprintln!(
+                                "[FAILOVER] Ошибка связи с репликой {} ({:?}). Пробуем следующую реплику...",
+                                peer, error
+                            );
+                            if let Some(next_peer) = failover_replicas.pop_front() {
+                                pending_fetch_peers.insert(next_peer);
+                                let _ = swarm.dial(next_peer);
+                            }
                         }
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
@@ -1154,12 +1159,10 @@ pub async fn run_p2p_node(
                                         Some("remote_peer_rejected".to_string()),
                                     );
                                     eprintln!("[ECONOMY] Пир {} отклонил тарифную политику: {}", peer, reason);
-                                } else {
-                                    eprintln!("[FAILOVER] Реплика отклонила запрос: {}", reason);
-                                }
-                                if let Some(next_peer) = failover_replicas.pop_front() {
-                                    pending_fetch_peers.insert(next_peer);
-                                    let _ = swarm.dial(next_peer);
+                                    if let Some(next_peer) = failover_replicas.pop_front() {
+                                        pending_fetch_peers.insert(next_peer);
+                                        let _ = swarm.dial(next_peer);
+                                    }
                                 }
                             }
                             other => println!("[TENANT] Ответ от хоста {}: {:?}", peer, other),
