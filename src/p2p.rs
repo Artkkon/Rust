@@ -334,22 +334,21 @@ pub async fn run_p2p_node(
                 match control_line {
                     Ok(Some(line)) => match parse_local_control_command(&line) {
                         Ok(LocalControlCommand::UpdatePolicy { query }) => {
-                            if let Err(error) = validate_local_policy_query(&query) {
-                                eprintln!("[LOCAL-CONTROL] Отклонена тарифная политика: {}", error);
-                                continue;
-                            }
-                            match apply_policy_query(&query, &policy_state, &signing_key_arc) {
-                                Some(signed_policy) => {
-                                    let version = signed_policy.policy.policy_version;
-                                    for peer in connected_peers.iter().copied() {
-                                        swarm.behaviour_mut().rpc.send_request(
-                                            &peer,
-                                            HostRpcRequest::BroadcastEconomicPolicy(signed_policy.clone()),
-                                        );
+                            match validate_local_policy_query(&query) {
+                                Ok(()) => match apply_policy_query(&query, &policy_state, &signing_key_arc) {
+                                    Some(signed_policy) => {
+                                        let version = signed_policy.policy.policy_version;
+                                        for peer in connected_peers.iter().copied() {
+                                            swarm.behaviour_mut().rpc.send_request(
+                                                &peer,
+                                                HostRpcRequest::BroadcastEconomicPolicy(signed_policy.clone()),
+                                            );
+                                        }
+                                        println!("[LOCAL-CONTROL] Тарифная политика обновлена до версии {}", version);
                                     }
-                                    println!("[LOCAL-CONTROL] Тарифная политика обновлена до версии {}", version);
-                                }
-                                None => eprintln!("[LOCAL-CONTROL] Отклонено некорректное обновление тарифной политики"),
+                                    None => eprintln!("[LOCAL-CONTROL] Отклонено некорректное обновление тарифной политики"),
+                                },
+                                Err(error) => eprintln!("[LOCAL-CONTROL] Отклонена тарифная политика: {}", error),
                             }
                         }
                         Err(error) => eprintln!("[LOCAL-CONTROL] {}", error),
