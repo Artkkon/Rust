@@ -3,7 +3,7 @@ use crate::economy::{HostOffer, ProtocolEconomicPolicy};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::tee;
-use crate::tee_provider::{self, AttestationProvider};
+use crate::tee_provider;
 use crate::workload::{ExecutionMode, SealedWorkload, WorkloadCapabilities};
 use ed25519_dalek::SigningKey;
 use futures::StreamExt;
