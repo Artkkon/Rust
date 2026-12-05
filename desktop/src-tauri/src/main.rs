@@ -2,14 +2,19 @@
 
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use sysinfo::{Disks, System};
 use tauri::{Manager, State};
 
-struct NodeProcess(Mutex<Option<Child>>);
+struct NodeProcess(Mutex<Option<ManagedNode>>);
+
+struct ManagedNode {
+    child: Child,
+    control_stdin: ChildStdin,
+}
 
 #[derive(Serialize)]
 struct HostSnapshot {
@@ -95,7 +100,7 @@ fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, St
     let mut child = process.0.lock().map_err(|_| "Node process lock poisoned")?;
     let mut node_pid = None;
     let exited = match child.as_mut() {
-        Some(running) => match running.try_wait() {
+        Some(running) => match running.child.try_wait() {
             Ok(None) => {
                 node_pid = Some(running.id());
                 false
@@ -162,7 +167,7 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
     command
         .arg("p2p")
         .arg(port.to_string())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(stderr_file));
     if let Ok(bootstrap) = std::env::var("DECENTRALHOST_BOOTSTRAP") {
@@ -170,18 +175,59 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
             command.arg(bootstrap.trim());
         }
     }
-    let child = command.spawn().map_err(|error| format!("Cannot start node: {error}"))?;
+    let mut child = command.spawn().map_err(|error| format!("Cannot start node: {error}"))?;
     let pid = child.id();
-    *slot = Some(child);
+    let control_stdin = child.stdin.take().ok_or("Node control pipe was not created")?;
+    *slot = Some(ManagedNode { child, control_stdin });
     Ok(pid)
+}
+
+fn validate_control_query(query: &str) -> Result<(), String> {
+    if query.is_empty() || query.len() > 2048 {
+        return Err("Control query must contain 1..=2048 bytes".to_string());
+    }
+    if !query.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"=&._-".contains(&byte)) {
+        return Err("Control query contains unsupported characters".to_string());
+    }
+    Ok(())
+}
+
+fn send_node_control(
+    process: State<'_, NodeProcess>,
+    command: &str,
+    query: String,
+) -> Result<(), String> {
+    validate_control_query(&query)?;
+    let payload = serde_json::json!({ "command": command, "query": query });
+    let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
+    let node = slot.as_mut().ok_or("Node is not running")?;
+    if node.child.try_wait().map_err(|error| error.to_string())?.is_some() {
+        *slot = None;
+        return Err("Node process has exited".to_string());
+    }
+    node.control_stdin.write_all(&encoded).map_err(|error| format!("Cannot write to node control pipe: {error}"))?;
+    node.control_stdin.write_all(b"\\n").map_err(|error| format!("Cannot delimit node control message: {error}"))?;
+    node.control_stdin.flush().map_err(|error| format!("Cannot flush node control pipe: {error}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn update_node_policy(query: String, process: State<'_, NodeProcess>) -> Result<(), String> {
+    send_node_control(process, "update_policy", query)
+}
+
+#[tauri::command]
+fn deploy_node_workload(query: String, process: State<'_, NodeProcess>) -> Result<(), String> {
+    send_node_control(process, "deploy_workload", query)
 }
 
 #[tauri::command]
 fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
     let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
-    if let Some(mut child) = slot.take() {
-        child.kill().map_err(|error| format!("Cannot stop node: {error}"))?;
-        child.wait().map_err(|error| format!("Cannot reap node process: {error}"))?;
+    if let Some(mut node) = slot.take() {
+        node.child.kill().map_err(|error| format!("Cannot stop node: {error}"))?;
+        node.child.wait().map_err(|error| format!("Cannot reap node process: {error}"))?;
     }
     Ok(())
 }
@@ -193,6 +239,8 @@ fn main() {
             get_host_snapshot,
             get_node_logs,
             start_node,
+            update_node_policy,
+            deploy_node_workload,
             stop_node
         ])
         .build(tauri::generate_context!())
@@ -202,9 +250,9 @@ fn main() {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<NodeProcess>();
             if let Ok(mut slot) = state.0.lock() {
-                if let Some(mut child) = slot.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if let Some(mut node) = slot.take() {
+                    let _ = node.child.kill();
+                    let _ = node.child.wait();
                 }
             };
         }
