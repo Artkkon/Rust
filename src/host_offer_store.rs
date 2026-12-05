@@ -16,10 +16,21 @@ struct PersistedState {
     remote_offers: BTreeMap<String, HostOffer>,
 }
 
+struct ProcessLock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub struct HostOfferStore {
     state_dir: PathBuf,
     state: PersistedState,
-    _process_lock: File,
+    _process_lock: ProcessLock,
 }
 
 impl HostOfferStore {
@@ -38,7 +49,7 @@ impl HostOfferStore {
         let mut lock_options = OpenOptions::new();
         lock_options.write(true).create_new(true);
         set_private_file_options(&mut lock_options);
-        let mut process_lock = lock_options.open(&lock_path).map_err(|error| {
+        let mut lock_file = lock_options.open(&lock_path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 format!(
                     "node state is already locked ({}); ensure no other node uses this state directory.                      If the previous process crashed, verify it is stopped before removing the stale lock file",
@@ -48,9 +59,10 @@ impl HostOfferStore {
                 format!("cannot acquire node state lock: {error}")
             }
         })?;
-        writeln!(process_lock, "pid={}", std::process::id())
-            .and_then(|_| process_lock.sync_all())
+        writeln!(lock_file, "pid={}", std::process::id())
+            .and_then(|_| lock_file.sync_all())
             .map_err(|error| format!("cannot persist node state lock: {error}"))?;
+        let process_lock = ProcessLock { path: lock_path, _file: lock_file };
 
         let state_path = state_dir.join("host-offers.json");
         let mut state = if state_path.exists() {
@@ -89,6 +101,18 @@ impl HostOfferStore {
         }
 
         let now = unix_now();
+        if state.local_offer.offer_version == 0
+            || state.local_offer.issued_at_unix > now.saturating_add(60)
+            || state.local_offer.expires_at_unix <= state.local_offer.issued_at_unix
+            || state.local_offer.expires_at_unix.saturating_sub(state.local_offer.issued_at_unix)
+                > HostOffer::MAX_LIFETIME_SECS
+        {
+            return Err("persisted local host offer has invalid version or lifetime; refusing unsafe reset".to_string());
+        }
+        let local_offer_expired = state.local_offer.expires_at_unix <= now;
+        if local_offer_expired {
+            state.local_offer.renew(now)?;
+        }
         state.local_offer.validate_at(now)
             .map_err(|reason| format!("persisted local host offer is invalid: {reason}"))?;
         if state.remote_offers.len() > MAX_REMOTE_PUBLISHERS {
@@ -105,7 +129,7 @@ impl HostOfferStore {
         let first_run = !state_path.exists();
         let expired_remote_count = state.remote_offers.len();
         state.remote_offers.retain(|_, offer| offer.expires_at_unix > now);
-        let changed = first_run || state.remote_offers.len() != expired_remote_count;
+        let changed = first_run || local_offer_expired || state.remote_offers.len() != expired_remote_count;
         let mut store = Self {
             state_dir,
             state,
@@ -229,18 +253,11 @@ impl HostOfferStore {
             let _ = fs::remove_file(&temporary);
             return Err(format!("cannot atomically replace host offer store: {error}"));
         }
-        File::open(&self.state_dir)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| format!("host offer store committed but directory sync failed: {error}"))?;
+        sync_state_directory(&self.state_dir)?;
         Ok(())
     }
 }
 
-impl Drop for HostOfferStore {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(self.state_dir.join("host-offers.lock"));
-    }
-}
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -295,6 +312,18 @@ fn set_private_file_options(options: &mut OpenOptions) {
 #[cfg(not(unix))]
 fn set_private_file_options(_options: &mut OpenOptions) {}
 
+#[cfg(unix)]
+fn sync_state_directory(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("host offer store committed but directory sync failed: {error}"))
+}
+
+#[cfg(not(unix))]
+fn sync_state_directory(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::rename(source, destination)
@@ -303,8 +332,7 @@ fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
-    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::ffi::OsStrExt;
     #[link(name = "Kernel32")]
     extern "system" {
         fn MoveFileExW(existing_name: *const u16, new_name: *const u16, flags: u32) -> i32;
@@ -317,7 +345,6 @@ fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     if result == 0 {
         Err(std::io::Error::last_os_error())
     } else {
-        let _ = ptr::null::<u8>();
         Ok(())
     }
 }
@@ -387,8 +414,9 @@ mod tests {
             let mut conflict = offer.clone();
             conflict.price_per_mb_storage += 1;
             assert_eq!(store.store_remote_offer(peer, conflict, unix_now()), Err("conflicting_offer_version"));
-            let stale = HostOffer::new_default(unix_now());
-            assert_eq!(store.store_remote_offer(peer, stale, unix_now()), Ok(1));
+            let mut stale = offer.clone();
+            stale.offer_version = 0;
+            assert_eq!(store.store_remote_offer(peer, stale, unix_now()), Err("invalid_offer_version"));
         }
         let _ = fs::remove_dir_all(dir);
     }
