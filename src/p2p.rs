@@ -953,12 +953,15 @@ pub async fn run_p2p_node(
                                 .unwrap_or_default()
                                 .as_secs();
                             let response = match snapshot.validate_at(now_unix) {
-                                Ok(()) => {
+                                Ok(()) if remote_capacity.contains_key(&peer) || remote_capacity.len() < 4096 => {
                                     remote_capacity.insert(peer, snapshot.clone());
                                     HostRpcResponse::CapacityAccepted {
                                         reported_at_unix: snapshot.reported_at_unix,
                                     }
                                 }
+                                Ok(()) => HostRpcResponse::Rejected(
+                                    "Capacity advertisement store is full".to_string()
+                                ),
                                 Err(reason) => HostRpcResponse::Rejected(
                                     format!("Capacity advertisement rejected: {reason}")
                                 ),
