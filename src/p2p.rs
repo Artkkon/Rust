@@ -20,7 +20,7 @@ use libp2p::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,7 +360,7 @@ pub async fn run_p2p_node(
     let mut gateway_bound = false;
     let mut control_lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut control_stdin_open = true;
-    let mut control_cache: HashMap<String, (String, LocalControlResponse)> = HashMap::new();
+    let mut control_cache: HashMap<String, (String, LocalControlResponse, Instant)> = HashMap::new();
     let mut control_cache_order: VecDeque<String> = VecDeque::new();
 
     loop {
@@ -370,6 +370,8 @@ pub async fn run_p2p_node(
                     Ok(Some(line)) => {
                         match parse_local_control_command(&line) {
                             Ok(request) => {
+                                control_cache.retain(|_, (_, _, created)| created.elapsed() < Duration::from_secs(600));
+                                control_cache_order.retain(|id| control_cache.contains_key(id));
                                 let fingerprint = blake3::hash(
                                     format!("{}:{}:{}", request.protocol_version, request.command, request.query).as_bytes()
                                 ).to_hex().to_string();
@@ -381,7 +383,7 @@ pub async fn run_p2p_node(
                                         peers_targeted: None,
                                         error_code: Some("invalid_command_id".to_string()),
                                     }
-                                } else if let Some((previous_fingerprint, previous_response)) =
+                                } else if let Some((previous_fingerprint, previous_response, _created)) =
                                     control_cache.get(&request.command_id)
                                 {
                                     if previous_fingerprint == &fingerprint {
@@ -450,7 +452,7 @@ pub async fn run_p2p_node(
                                     };
                                     control_cache.insert(
                                         request.command_id.clone(),
-                                        (fingerprint, result.clone()),
+                                        (fingerprint, result.clone(), Instant::now()),
                                     );
                                     control_cache_order.push_back(request.command_id.clone());
                                     while control_cache_order.len() > 256 {
