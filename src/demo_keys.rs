@@ -7,7 +7,9 @@
 use crate::workload::{PrivacyProfile, SealedWorkload, WorkloadCapabilities};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -220,22 +222,39 @@ fn cleanup_stale_temporary_keys(directory: &Path) {
 }
 
 fn read_existing(path: &Path) -> Result<Option<DemoWorkloadKey>, String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("cannot inspect demo workload key file".to_string()),
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("cannot open demo workload key file".to_string()),
+        }
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err("demo workload key must be a regular file".to_string());
-    }
-    if metadata.len() != 32 {
-        return Err("invalid demo workload key file length".to_string());
-    }
+    #[cfg(not(unix))]
+    let file = {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("cannot inspect demo workload key file".to_string()),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("demo workload key must be a regular file".to_string());
+        }
+        if metadata.len() != 32 {
+            return Err("invalid demo workload key file length".to_string());
+        }
 
-    #[cfg(windows)]
-    let file = open_windows_key_file(path)?;
-    #[cfg(not(windows))]
-    let file = File::open(path).map_err(|_| "cannot open demo workload key file".to_string())?;
+        #[cfg(windows)]
+        let file = open_windows_key_file(path)?;
+        #[cfg(not(windows))]
+        let file = File::open(path).map_err(|_| "cannot open demo workload key file".to_string())?;
+        file
+    };
     #[cfg(windows)]
     {
         let metadata = file
@@ -253,8 +272,11 @@ fn read_existing(path: &Path) -> Result<Option<DemoWorkloadKey>, String> {
         let opened = file
             .metadata()
             .map_err(|_| "cannot inspect demo workload key handle".to_string())?;
-        if !opened.is_file() || opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err("demo workload key file changed while opening".to_string());
+        if !opened.is_file() {
+            return Err("demo workload key must be a regular file".to_string());
+        }
+        if opened.len() != 32 {
+            return Err("invalid demo workload key file length".to_string());
         }
         if opened.mode() & 0o077 != 0 {
             return Err("demo workload key must have owner-only permissions".to_string());
@@ -592,6 +614,16 @@ fn open_windows_key_file(path: &Path) -> Result<File, String> {
 mod tests {
     use super::*;
     use crate::workload::WorkloadCapabilities;
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_demo_key_symlink_is_rejected_as_invalid_state() {
+        let path = temporary_key_path(&std::env::temp_dir()).unwrap();
+        std::os::unix::fs::symlink(path.with_extension("absent"), &path).unwrap();
+        let result = read_existing(&path);
+        fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+    }
 
     #[test]
     fn demo_keys_are_random_and_do_not_decrypt_other_workloads() {

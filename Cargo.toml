@@ -41,6 +41,10 @@ libp2p = { version = "0.54", features = [
     "macros",
     "ed25519"
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.dev]
 debug = 0
 incremental = true
