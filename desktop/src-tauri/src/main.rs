@@ -261,7 +261,7 @@ fn send_node_control(
     let command_id = uuid::Uuid::new_v4().to_string();
     let payload = serde_json::json!({
         "protocol_version": 1,
-        "command_id": command_id,
+        "command_id": command_id.clone(),
         "command": command,
         "query": query
     });
