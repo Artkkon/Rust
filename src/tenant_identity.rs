@@ -14,6 +14,7 @@ const DESCRIPTOR_VERSION: u32 = 1;
 const DESCRIPTOR_DOMAIN: &[u8] = b"decentralhost:tenant-identity-descriptor:v1\0";
 const DEVICE_AUTHORIZATION_VERSION: u32 = 1;
 const DEVICE_AUTHORIZATION_DOMAIN: &[u8] = b"decentralhost:tenant-device-authorization:v1\0";
+const WORKLOAD_AUTHORIZATION_DOMAIN: &[u8] = b"decentralhost:workload-authority-authorization:v1\0";
 
 /// Random, permanent owner-side identifier. Do not expose it in host-visible
 /// workload metadata or network messages.
@@ -178,6 +179,68 @@ impl TenantIdentity {
     }
 }
 
+/// Random, workload-scoped identifier. Unlike TenantId, this is suitable for
+/// host-visible workload metadata; it must not be reused across workloads.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WorkloadId([u8; 32]);
+
+impl WorkloadId {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// Owner-side workload authority. Its signing key is independent from tenant,
+/// device, and node keys and is not serializable. Persistent owner-vault
+/// storage is a separate stage.
+pub struct WorkloadIdentity {
+    workload_id: WorkloadId,
+    authority_signing_key: SigningKey,
+}
+
+impl WorkloadIdentity {
+    pub fn generate() -> Self {
+        let mut rng = OsRng;
+        let mut workload_id = [0u8; 32];
+        rng.fill_bytes(&mut workload_id);
+        Self {
+            workload_id: WorkloadId(workload_id),
+            authority_signing_key: SigningKey::generate(&mut rng),
+        }
+    }
+
+    pub fn workload_id(&self) -> WorkloadId {
+        self.workload_id
+    }
+
+    pub fn authority_signing_public_key(&self) -> [u8; 32] {
+        self.authority_signing_key.verifying_key().to_bytes()
+    }
+
+    /// Sign a caller-provided canonical operation transcript. This helper
+    /// binds it to this workload and a dedicated domain; replay protection,
+    /// operation semantics, and RPC authorization are not implemented here.
+    pub fn sign_authorization(&self, canonical_operation: &[u8]) -> Signature {
+        let transcript = workload_authorization_transcript(&self.workload_id, canonical_operation);
+        self.authority_signing_key.sign(&transcript)
+    }
+
+    pub fn verify_authorization(
+        workload_id: &WorkloadId,
+        authority_signing_public_key: &[u8; 32],
+        canonical_operation: &[u8],
+        signature: &Signature,
+    ) -> Result<(), &'static str> {
+        let authority_key = VerifyingKey::from_bytes(authority_signing_public_key)
+            .map_err(|_| "invalid workload authority public key")?;
+        let transcript = workload_authorization_transcript(workload_id, canonical_operation);
+        authority_key
+            .verify_strict(&transcript, signature)
+            .map_err(|_| "workload authorization signature is invalid")
+    }
+}
+
 fn descriptor_transcript(
     version: u32,
     tenant_id: &TenantId,
@@ -196,6 +259,19 @@ fn device_authorization_transcript(version: u32, device_signing_public_key: &[u8
     transcript.extend_from_slice(DEVICE_AUTHORIZATION_DOMAIN);
     transcript.extend_from_slice(&version.to_be_bytes());
     transcript.extend_from_slice(device_signing_public_key);
+    transcript
+}
+
+fn workload_authorization_transcript(
+    workload_id: &WorkloadId,
+    canonical_operation: &[u8],
+) -> Vec<u8> {
+    let mut transcript = Vec::with_capacity(
+        WORKLOAD_AUTHORIZATION_DOMAIN.len() + workload_id.0.len() + canonical_operation.len(),
+    );
+    transcript.extend_from_slice(WORKLOAD_AUTHORIZATION_DOMAIN);
+    transcript.extend_from_slice(workload_id.as_bytes());
+    transcript.extend_from_slice(canonical_operation);
     transcript
 }
 
@@ -388,5 +464,69 @@ mod tests {
         let encoded = serde_json::to_vec(&authorization).unwrap();
         let decoded: DeviceAuthorization = serde_json::from_slice(&encoded).unwrap();
         decoded.verify(&owner_descriptor).unwrap();
+    }
+
+    #[test]
+    fn workload_identities_have_independent_random_ids_and_authority_keys() {
+        let owner = TenantIdentity::generate();
+        let device = SigningKey::generate(&mut OsRng);
+        let node = SigningKey::generate(&mut OsRng);
+        let first = WorkloadIdentity::generate();
+        let second = WorkloadIdentity::generate();
+
+        assert!(first.workload_id() != second.workload_id());
+        assert_ne!(
+            first.authority_signing_public_key(),
+            second.authority_signing_public_key()
+        );
+        assert_ne!(
+            first.authority_signing_public_key(),
+            *owner.descriptor().root_public_key()
+        );
+        assert_ne!(
+            first.authority_signing_public_key(),
+            device.verifying_key().to_bytes()
+        );
+        assert_ne!(
+            first.authority_signing_public_key(),
+            node.verifying_key().to_bytes()
+        );
+    }
+
+    #[test]
+    fn workload_authorization_signature_is_bound_to_workload_and_payload() {
+        let identity = WorkloadIdentity::generate();
+        let workload_id = identity.workload_id();
+        let public_key = identity.authority_signing_public_key();
+        let operation = b"canonical deploy operation";
+        let signature = identity.sign_authorization(operation);
+
+        WorkloadIdentity::verify_authorization(&workload_id, &public_key, operation, &signature)
+            .unwrap();
+        let other_workload_id = WorkloadIdentity::generate().workload_id();
+        assert!(WorkloadIdentity::verify_authorization(
+            &other_workload_id,
+            &public_key,
+            operation,
+            &signature
+        )
+        .is_err());
+        assert!(WorkloadIdentity::verify_authorization(
+            &workload_id,
+            &public_key,
+            b"altered operation",
+            &signature
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn workload_id_serializes_without_exposing_tenant_identity() {
+        let workload = WorkloadIdentity::generate();
+        let encoded = serde_json::to_string(&workload.workload_id()).unwrap();
+        let decoded: WorkloadId = serde_json::from_str(&encoded).unwrap();
+
+        assert!(decoded == workload.workload_id());
+        assert!(!encoded.contains("tenant"));
     }
 }
