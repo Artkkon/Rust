@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod owner_windows;
 mod privacy_profile;
 mod tenant_derivation;
 mod tenant_identity;
@@ -19,6 +21,8 @@ fn run() -> Result<(), &'static str> {
             return Err("cannot disable Linux core dumps for dh-owner");
         }
     }
+    #[cfg(windows)]
+    owner_windows::exclude_heap_from_error_reports()?;
     let mut args = std::env::args_os().skip(1);
     let usage = "usage: dh-owner verify-descriptor <DHTI-v2-file> [--expect-fingerprint <32 hex digits>]";
     if args.next().as_deref() != Some(std::ffi::OsStr::new("verify-descriptor")) {
