@@ -109,7 +109,7 @@ function renderPolicyPeerProgress(pending, timedOut = false) {
     transport_failed: "ошибка связи"
   };
   const peerDetails = Array.from(pending.outcomes.entries())
-    .map(([peerId, status]) => peerId.slice(0, 18) + "…: " + (statusLabels[status] || status))
+    .map(([peerId, status]) => peerId + ": " + (statusLabels[status] || status))
     .join("\n");
   setText("policy-peer-status", target === 0
     ? "Нет подключённых пиров для распространения политики."
