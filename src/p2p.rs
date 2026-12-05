@@ -192,7 +192,7 @@ fn parse_local_control_command(line: &str) -> Result<LocalControlCommand, String
     serde_json::from_str(line).map_err(|_| "invalid_envelope".to_string())
 }
 
-fn validate_local_policy_query(query: &str) -> Result<(), String> {
+fn validate_host_offer_query(query: &str) -> Result<(), String> {
     if query.is_empty() || query.len() > 2048 {
         return Err("Policy query must contain 1..=2048 bytes".to_string());
     }
@@ -238,14 +238,6 @@ fn is_local_only_addr(addr: &Multiaddr) -> bool {
 
 fn is_reserved_management_path(path: &str) -> bool {
     matches!(path, "/dashboard" | "/api/update-policy" | "/api/deploy")
-}
-
-fn policy_owner_matches(expected_owner: Option<&str>, provided_owner: &str) -> bool {
-    expected_owner
-        .map(str::trim)
-        .filter(|expected| !expected.is_empty())
-        .map(|expected| expected.eq_ignore_ascii_case(provided_owner))
-        .unwrap_or(false)
 }
 
 fn peer_can_host_workload(
@@ -499,13 +491,13 @@ pub async fn run_p2p_node(
                                             peers_targeted: None,
                                             error_code: Some("unknown_command".to_string()),
                                         }
-                                    } else if validate_local_policy_query(&request.payload.query).is_err() {
+                                    } else if validate_host_offer_query(&request.payload.query).is_err() {
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "rejected".to_string(),
                                             offer_version: None,
                                             peers_targeted: None,
-                                            error_code: Some("invalid_policy".to_string()),
+                                            error_code: Some("invalid_host_offer".to_string()),
                                         }
                                     } else if let Some(offer) =
                                         apply_host_offer_query(&request.payload.query, &host_offer_state)
@@ -1324,11 +1316,11 @@ mod privacy_placement_tests {
 
     #[test]
     fn local_policy_query_rejects_unknown_duplicate_and_out_of_range_fields() {
-        assert!(validate_local_policy_query("storage=10&bw=20").is_ok());
-        assert!(validate_local_policy_query("fee_bps=5001").is_err());
-        assert!(validate_local_policy_query("storage=10&storage=20").is_err());
-        assert!(validate_local_policy_query("unexpected=1").is_err());
-        assert!(validate_local_policy_query("storage=abc").is_err());
+        assert!(validate_host_offer_query("storage=10&bw=20").is_ok());
+        assert!(validate_host_offer_query("fee_bps=5001").is_err());
+        assert!(validate_host_offer_query("storage=10&storage=20").is_err());
+        assert!(validate_host_offer_query("unexpected=1").is_err());
+        assert!(validate_host_offer_query("storage=abc").is_err());
     }
 
     fn test_offer(version: u64, now: u64) -> HostOffer {
@@ -1387,24 +1379,6 @@ mod privacy_placement_tests {
             "x".repeat(4100)
         );
         assert!(parse_local_control_command(&oversized).is_err());
-    }
-
-    #[test]
-    fn policy_updates_fail_closed_without_configured_owner() {
-        assert!(!policy_owner_matches(None, "0123456789abcdef"));
-        assert!(!policy_owner_matches(Some(""), "0123456789abcdef"));
-    }
-
-    #[test]
-    fn policy_updates_require_the_configured_owner_key() {
-        assert!(policy_owner_matches(
-            Some("0123456789ABCDEF"),
-            "0123456789abcdef"
-        ));
-        assert!(!policy_owner_matches(
-            Some("0123456789abcdef"),
-            "fedcba9876543210"
-        ));
     }
 
     #[test]
