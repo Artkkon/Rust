@@ -1,6 +1,6 @@
 # ADR: Gateway Data-Plane and Management-Plane Separation
 
-Status: accepted security remediation direction; implementation is not yet complete.
+Status: accepted; first parent-child control-pipe increment implemented, full management IPC and authorization remain incomplete.
 
 Date: 2026-12-05
 
@@ -36,6 +36,19 @@ Separate the public workload data plane from the local management control plane.
 - If a temporary local HTTP management surface is introduced, it requires strong per-process credentials, strict Host and Origin validation, CSRF protection, restrictive CORS, POST-only state changes, bounded request parsing, and explicit local-user threat analysis. Loopback-only binding alone is insufficient.
 - Tauri UI commands must be narrowly scoped and validate all inputs in the Rust backend. The node must independently authorize each operation; the UI is not a security boundary.
 
+## Implementation update — 2026-12-05
+
+The first remediation increment is now present in the working branch:
+
+- The public Gateway reserves `/dashboard`, `/api/update-policy`, and `/api/deploy`; these paths return 404 and do not reach workload execution.
+- The Desktop process starts the node with an inherited stdin pipe. This creates no TCP listener and exposes no new network port; only the parent process retains the writable pipe handle.
+- The node reads newline-delimited, size-bounded JSON control messages from stdin. The initial command set contains only `update_policy`.
+- The Tauri backend validates the allowed policy keys, duplicate keys, numeric values, and fee ceiling before writing a command. The node independently validates the message shape and policy parameters, then signs the updated policy using its local node signing key.
+- The Desktop Settings view now exposes the tariff policy fields and reports that the command was handed to the node; it does not claim that remote peers accepted the update.
+- Workload deployment is deliberately not exposed through this control channel yet. The existing query builder creates a demo WASM workload and uses a hard-coded test tenant key; wiring that into a production host UI would be misleading and unsafe.
+
+This inherited-pipe transport is a first parent-child IPC step, not the final IPC design for a persistent daemon/service. It relies on the OS process handle boundary and the trusted bundled Tauri frontend. It does not yet provide a separately ACL-protected named pipe / Unix domain socket, cross-user access policy, a response/acknowledgement protocol, or service lifecycle independent of the GUI. Those are required before the node is converted into a persistent service.
+
 ## HTTP and request-handling requirements
 
 - Use a maintained HTTP implementation rather than extending the current one-read, 2048-byte first-line parser.
@@ -59,10 +72,10 @@ Separate the public workload data plane from the local management control plane.
 1. Add regression tests that prove public workload routing cannot reach management handlers.
 2. Remove dashboard and management route handling from the public listener; reserve those paths.
 3. Preserve public workload HTTP on its configured interface and verify it still works.
-4. Define and implement authenticated Tauri-to-node IPC with OS-specific permission controls for Windows and Linux.
-5. Move policy management and deployment behind that IPC, with backend authorization and validation.
-6. Add a management UI in the Desktop application only after the backend commands exist.
-7. Add security tests for unauthenticated callers, forged Host/Origin, CSRF, DNS rebinding assumptions, malformed/oversized requests, route confusion, and privilege separation.
+4. Extend the parent-child control pipe with explicit acknowledgements, command IDs, replay/idempotency handling, and bounded request/response framing.
+5. Add OS-specific ACL-protected IPC for the future Windows service/Linux daemon lifecycle; do not reuse the inherited pipe as a cross-user service endpoint.
+6. Implement production workload deployment only after tenant identity, signed manifests, authorization, and placement policy are connected; do not expose the demo workload builder.
+7. Add security tests for IPC access boundaries, malformed/oversized requests, command authorization, route confusion, and privilege separation.
 
 ## Acceptance criteria
 
