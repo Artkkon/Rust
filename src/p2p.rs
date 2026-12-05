@@ -421,7 +421,7 @@ pub async fn run_p2p_node(
                 let expired: Vec<_> = pending_policy_peers
                     .iter()
                     .filter_map(|(request_id, pending)| {
-                        (pending.deadline <= now).then_some(*request_id)
+                        (pending.deadline <= now).then_some(request_id.clone())
                     })
                     .collect();
                 for request_id in expired {
@@ -727,7 +727,7 @@ pub async fn run_p2p_node(
                         request_response::Event::OutboundFailure { peer, request_id, error },
                     )) => {
                         if let Some(pending) = pending_policy_peers.remove(&request_id) {
-                            let (peer_status, error_code) = match error {
+                            let (peer_status, error_code) = match &error {
                                 request_response::OutboundFailure::Timeout => ("timeout", "peer_response_timeout"),
                                 request_response::OutboundFailure::ConnectionClosed => ("disconnected", "peer_disconnected"),
                                 _ => ("transport_failed", "peer_transport_failure"),
@@ -798,18 +798,24 @@ pub async fn run_p2p_node(
                             let response = if !owner_matches {
                                 HostRpcResponse::Rejected("Ключ не совпадает с ROOT_OWNER_PUBKEY".to_string())
                             } else if signed_pol.verify() {
-                                if let Ok(mut pol) = policy_state.lock() {
-                                    if signed_pol.policy.policy_version >= pol.policy_version {
+                                match policy_state.lock() {
+                                    Ok(mut pol) if signed_pol.policy.policy_version >= pol.policy_version => {
                                         *pol = signed_pol.policy.clone();
                                         println!(
                                             "[HOST -> ECONOMY] Принята подписанная тарифная политика v{} от {}",
                                             pol.policy_version,
                                             &signed_pol.owner_pubkey_hex[..16]
                                         );
+                                        HostRpcResponse::PolicyAccepted {
+                                            policy_version: pol.policy_version,
+                                        }
                                     }
-                                }
-                                HostRpcResponse::PolicyAccepted {
-                                    policy_version: signed_pol.policy.policy_version,
+                                    Ok(_) => HostRpcResponse::Rejected(
+                                        "Получена устаревшая версия тарифной политики".to_string(),
+                                    ),
+                                    Err(_) => HostRpcResponse::Rejected(
+                                        "Состояние тарифной политики недоступно".to_string(),
+                                    ),
                                 }
                             } else {
                                 HostRpcResponse::Rejected("Неверная криптографическая подпись владельца".to_string())
