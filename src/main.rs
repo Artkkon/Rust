@@ -6,6 +6,7 @@ mod manifest;
 mod p2p;
 mod placement;
 mod replica_scheduler;
+mod replica_set_store;
 mod runtime;
 mod telemetry;
 mod tee;
