@@ -576,6 +576,16 @@ pub async fn run_p2p_node(
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         connected_peers.insert(peer_id);
+                        let local_offer = host_offer_state.lock().unwrap().clone();
+                        swarm.behaviour_mut().rpc.send_request(
+                            &peer_id,
+                            HostRpcRequest::PublishHostOffer(local_offer.clone()),
+                        );
+                        println!(
+                            "[HOST-OFFER] Отправлено предложение v{} новому пиру {}",
+                            local_offer.offer_version,
+                            peer_id
+                        );
                         if tee_policy == tee::TeePolicy::Disabled {
                             admitted_peers.insert(peer_id);
                         }
@@ -999,7 +1009,10 @@ pub async fn run_p2p_node(
                                         (!accepted).then(|| "offer_version_mismatch".to_string()),
                                     );
                                 } else {
-                                    println!("[ECONOMY] Получено неподтверждённое или устаревшее HostOfferAccepted от {}", peer);
+                                    println!(
+                                        "[HOST-OFFER] Пир {} подтвердил получение предложения v{}",
+                                        peer, offer_version
+                                    );
                                 }
                             }
                             HostRpcResponse::AttestationProbeResult { challenge, evidence } => {
