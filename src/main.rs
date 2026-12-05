@@ -12,7 +12,9 @@ mod telemetry;
 mod tee;
 mod tee_provider;
 mod tenant_identity;
+mod tenant_recovery;
 mod workload;
+mod workload_envelope;
 mod workload_keys;
 
 use identity::NodeIdentity;

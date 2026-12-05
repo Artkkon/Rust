@@ -7,8 +7,9 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 const DESCRIPTOR_VERSION: u32 = 1;
 const DESCRIPTOR_DOMAIN: &[u8] = b"decentralhost:tenant-identity-descriptor:v1\0";
@@ -23,10 +24,8 @@ const WORKLOAD_AUTHORIZATION_DOMAIN: &[u8] = b"decentralhost:workload-authority-
 pub struct TenantId([u8; 32]);
 
 impl TenantId {
-    fn generate(rng: &mut impl RngCore) -> Self {
-        let mut bytes = [0u8; 32];
-        rng.fill_bytes(&mut bytes);
-        Self(bytes)
+    fn generate(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, &'static str> {
+        Ok(Self(random_bytes(rng)?))
     }
 
     /// Return the identifier bytes for owner-controlled backup and recovery.
@@ -129,12 +128,15 @@ pub struct TenantIdentity {
 impl TenantIdentity {
     /// Generate a fresh random Tenant ID and independent Ed25519 root key
     /// using the operating system cryptographic random source.
-    pub fn generate() -> Self {
+    pub fn generate() -> Result<Self, &'static str> {
         let mut rng = OsRng;
-        Self {
-            tenant_id: TenantId::generate(&mut rng),
-            root_signing_key: SigningKey::generate(&mut rng),
-        }
+        let tenant_id = TenantId::generate(&mut rng)?;
+        let root_seed = Zeroizing::new(random_bytes(&mut rng)?);
+        let root_signing_key = SigningKey::from_bytes(&root_seed);
+        Ok(Self {
+            tenant_id,
+            root_signing_key,
+        })
     }
 
     pub fn tenant_id(&self) -> TenantId {
@@ -186,6 +188,10 @@ impl TenantIdentity {
 pub struct WorkloadId([u8; 32]);
 
 impl WorkloadId {
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -200,14 +206,15 @@ pub struct WorkloadIdentity {
 }
 
 impl WorkloadIdentity {
-    pub fn generate() -> Self {
+    pub fn generate() -> Result<Self, &'static str> {
         let mut rng = OsRng;
-        let mut workload_id = [0u8; 32];
-        rng.fill_bytes(&mut workload_id);
-        Self {
-            workload_id: WorkloadId(workload_id),
-            authority_signing_key: SigningKey::generate(&mut rng),
-        }
+        let workload_id = WorkloadId(random_bytes(&mut rng)?);
+        let authority_seed = Zeroizing::new(random_bytes(&mut rng)?);
+        let authority_signing_key = SigningKey::from_bytes(&authority_seed);
+        Ok(Self {
+            workload_id,
+            authority_signing_key,
+        })
     }
 
     pub fn workload_id(&self) -> WorkloadId {
@@ -239,6 +246,15 @@ impl WorkloadIdentity {
             .verify_strict(&transcript, signature)
             .map_err(|_| "workload authorization signature is invalid")
     }
+}
+
+fn random_bytes(rng: &mut (impl RngCore + CryptoRng)) -> Result<[u8; 32], &'static str> {
+    let mut bytes = [0u8; 32];
+    if rng.try_fill_bytes(&mut bytes).is_err() {
+        bytes.zeroize();
+        return Err("cryptographic identity generation failed");
+    }
+    Ok(bytes)
 }
 
 fn descriptor_transcript(
@@ -279,10 +295,46 @@ fn workload_authorization_transcript(
 mod tests {
     use super::*;
 
+    struct FailingRng;
+
+    impl RngCore for FailingRng {
+        fn next_u32(&mut self) -> u32 {
+            panic!("fallible RNG test must use try_fill_bytes")
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            panic!("fallible RNG test must use try_fill_bytes")
+        }
+
+        fn fill_bytes(&mut self, _dest: &mut [u8]) {
+            panic!("fallible RNG test must use try_fill_bytes")
+        }
+
+        fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), rand::Error> {
+            Err(rand::Error::new(std::io::Error::other(
+                "simulated entropy failure",
+            )))
+        }
+    }
+
+    impl CryptoRng for FailingRng {}
+
+    #[test]
+    fn identity_randomness_failure_is_reported() {
+        assert!(matches!(
+            TenantId::generate(&mut FailingRng),
+            Err("cryptographic identity generation failed")
+        ));
+        assert!(matches!(
+            random_bytes(&mut FailingRng),
+            Err("cryptographic identity generation failed")
+        ));
+    }
+
     #[test]
     fn generated_identities_have_independent_random_ids_and_roots() {
-        let first = TenantIdentity::generate();
-        let second = TenantIdentity::generate();
+        let first = TenantIdentity::generate().unwrap();
+        let second = TenantIdentity::generate().unwrap();
 
         assert!(first.tenant_id() != second.tenant_id());
         let first_descriptor = first.descriptor();
@@ -295,7 +347,7 @@ mod tests {
 
     #[test]
     fn issued_descriptor_verifies_and_round_trips() {
-        let identity = TenantIdentity::generate();
+        let identity = TenantIdentity::generate().unwrap();
         let descriptor = identity.descriptor();
         descriptor.verify().unwrap();
 
@@ -307,7 +359,7 @@ mod tests {
 
     #[test]
     fn descriptor_signature_binds_tenant_id_root_key_and_version() {
-        let identity = TenantIdentity::generate();
+        let identity = TenantIdentity::generate().unwrap();
         let descriptor = identity.descriptor();
 
         let mut changed_id = descriptor.clone();
@@ -328,7 +380,7 @@ mod tests {
 
     #[test]
     fn malformed_signature_length_is_rejected() {
-        let identity = TenantIdentity::generate();
+        let identity = TenantIdentity::generate().unwrap();
         let mut descriptor = identity.descriptor();
         descriptor.root_signature.pop();
         assert_eq!(descriptor.verify(), Err("invalid tenant root signature length"));
@@ -384,7 +436,7 @@ mod tests {
 
     #[test]
     fn root_can_enroll_a_device_signing_key() {
-        let owner = TenantIdentity::generate();
+        let owner = TenantIdentity::generate().unwrap();
         let device_key = SigningKey::generate(&mut OsRng);
         let authorization = owner
             .authorize_device(device_key.verifying_key().to_bytes())
@@ -403,7 +455,7 @@ mod tests {
 
     #[test]
     fn tenant_root_key_cannot_be_reused_as_a_device_key() {
-        let owner = TenantIdentity::generate();
+        let owner = TenantIdentity::generate().unwrap();
         let root_public_key = owner.descriptor().root_public_key().to_owned();
 
         assert!(matches!(
@@ -414,8 +466,8 @@ mod tests {
 
     #[test]
     fn device_authorization_is_bound_to_device_key_and_owner_root() {
-        let owner = TenantIdentity::generate();
-        let other_owner = TenantIdentity::generate();
+        let owner = TenantIdentity::generate().unwrap();
+        let other_owner = TenantIdentity::generate().unwrap();
         let device_key = SigningKey::generate(&mut OsRng);
         let authorization = owner
             .authorize_device(device_key.verifying_key().to_bytes())
@@ -432,7 +484,7 @@ mod tests {
 
     #[test]
     fn device_authorization_rejects_bad_signatures_and_versions() {
-        let owner = TenantIdentity::generate();
+        let owner = TenantIdentity::generate().unwrap();
         let device_key = SigningKey::generate(&mut OsRng);
         let mut authorization = owner
             .authorize_device(device_key.verifying_key().to_bytes())
@@ -454,7 +506,7 @@ mod tests {
 
     #[test]
     fn device_authorization_round_trips_as_owner_vault_data() {
-        let owner = TenantIdentity::generate();
+        let owner = TenantIdentity::generate().unwrap();
         let device_key = SigningKey::generate(&mut OsRng);
         let authorization = owner
             .authorize_device(device_key.verifying_key().to_bytes())
@@ -468,11 +520,11 @@ mod tests {
 
     #[test]
     fn workload_identities_have_independent_random_ids_and_authority_keys() {
-        let owner = TenantIdentity::generate();
+        let owner = TenantIdentity::generate().unwrap();
         let device = SigningKey::generate(&mut OsRng);
         let node = SigningKey::generate(&mut OsRng);
-        let first = WorkloadIdentity::generate();
-        let second = WorkloadIdentity::generate();
+        let first = WorkloadIdentity::generate().unwrap();
+        let second = WorkloadIdentity::generate().unwrap();
 
         assert!(first.workload_id() != second.workload_id());
         assert_ne!(
@@ -495,7 +547,7 @@ mod tests {
 
     #[test]
     fn workload_authorization_signature_is_bound_to_workload_and_payload() {
-        let identity = WorkloadIdentity::generate();
+        let identity = WorkloadIdentity::generate().unwrap();
         let workload_id = identity.workload_id();
         let public_key = identity.authority_signing_public_key();
         let operation = b"canonical deploy operation";
@@ -503,7 +555,7 @@ mod tests {
 
         WorkloadIdentity::verify_authorization(&workload_id, &public_key, operation, &signature)
             .unwrap();
-        let other_workload_id = WorkloadIdentity::generate().workload_id();
+        let other_workload_id = WorkloadIdentity::generate().unwrap().workload_id();
         assert!(WorkloadIdentity::verify_authorization(
             &other_workload_id,
             &public_key,
@@ -522,7 +574,7 @@ mod tests {
 
     #[test]
     fn workload_id_serializes_without_exposing_tenant_identity() {
-        let workload = WorkloadIdentity::generate();
+        let workload = WorkloadIdentity::generate().unwrap();
         let encoded = serde_json::to_string(&workload.workload_id()).unwrap();
         let decoded: WorkloadId = serde_json::from_str(&encoded).unwrap();
 
