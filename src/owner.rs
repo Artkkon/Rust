@@ -11,6 +11,14 @@ use std::process::ExitCode;
 use tenant_identity_recovery::{TenantRecoveryBundleV2, BUNDLE_LEN};
 
 fn run() -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_DUMPABLE takes an integer flag and no pointers.
+        let result = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) };
+        if result != 0 {
+            return Err("cannot disable Linux core dumps for dh-owner");
+        }
+    }
     let mut args = std::env::args_os().skip(1);
     let usage = "usage: dh-owner verify-descriptor <DHTI-v2-file> [--expect-fingerprint <32 hex digits>]";
     if args.next().as_deref() != Some(std::ffi::OsStr::new("verify-descriptor")) {
