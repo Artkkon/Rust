@@ -277,26 +277,34 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+fn ensure_absolute(path: PathBuf) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("node state directory must be an absolute path; refusing to use the working directory".to_string())
+    }
+}
+
 fn state_directory() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
         let root = std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("APPDATA"))
             .ok_or("LOCALAPPDATA/APPDATA is not configured")?;
-        return Ok(PathBuf::from(root).join("DecentralHost").join("node-state"));
+        return ensure_absolute(PathBuf::from(root).join("DecentralHost").join("node-state"));
     }
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME").ok_or("HOME is not configured")?;
-        return Ok(PathBuf::from(home).join("Library").join("Application Support").join("DecentralHost").join("node-state"));
+        return ensure_absolute(PathBuf::from(home).join("Library").join("Application Support").join("DecentralHost").join("node-state"));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
-            return Ok(PathBuf::from(root).join("decentralhost").join("node"));
+            return ensure_absolute(PathBuf::from(root).join("decentralhost").join("node"));
         }
         let home = std::env::var_os("HOME").ok_or("HOME is not configured")?;
-        return Ok(PathBuf::from(home).join(".local").join("state").join("decentralhost").join("node"));
+        return ensure_absolute(PathBuf::from(home).join(".local").join("state").join("decentralhost").join("node"));
     }
     #[allow(unreachable_code)]
     Err("unsupported operating system for node state directory".to_string())
