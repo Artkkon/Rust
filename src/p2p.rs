@@ -1187,7 +1187,7 @@ mod privacy_placement_tests {
     #[test]
     fn local_control_rejects_oversized_messages() {
         let oversized = format!(
-            r#"{{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","payload":{"query":"{}"}}}"#,
+            r#"{{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","payload":{{"query":"{}"}}}}"#,
             "x".repeat(4100)
         );
         assert!(parse_local_control_command(&oversized).is_err());
