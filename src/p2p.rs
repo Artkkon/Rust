@@ -902,6 +902,7 @@ pub async fn run_p2p_node(
                             placement_in_flight = None;
                             placement_excluded_peers.insert(peer_id);
                         }
+                        placement_excluded_peers.remove(&peer_id);
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::RelayClient(event)) => {
                         println!("[RELAY-CLIENT] Событие ретрансляции: {:?}", event);
@@ -1265,15 +1266,6 @@ pub async fn run_p2p_node(
                                     println!("[PLACEMENT] Workload {}... размещён на {} ({} байт, стоимость {})", &blind_slot_id[..blind_slot_id.len().min(16)], peer, stored_bytes, receipt.billing.total_cost);
                                 }
                             }
-                            HostRpcResponse::Rejected(reason) => {
-                                if placement_in_flight.as_ref() == Some(&peer) {
-                                    placement_in_flight = None;
-                                    placement_excluded_peers.insert(peer);
-                                    eprintln!("[PLACEMENT] Хост отклонил deployment: {}; оцениваем следующего кандидата", reason);
-                                } else {
-                                    println!("[P2P] Запрос отклонён пиром {}: {}", peer, reason);
-                                }
-                            }
                             HostRpcResponse::WorkloadData {
                                 workload: sealed,
                                 receipt,
@@ -1375,6 +1367,10 @@ pub async fn run_p2p_node(
                                         Some("remote_peer_rejected".to_string()),
                                     );
                                     eprintln!("[ECONOMY] Пир {} отклонил предложение хоста: {}", peer, reason);
+                                } else if placement_in_flight.as_ref() == Some(&peer) {
+                                    placement_in_flight = None;
+                                    placement_excluded_peers.insert(peer);
+                                    eprintln!("[PLACEMENT] Хост отклонил deployment: {}; оцениваем следующего кандидата", reason);
                                 } else {
                                     eprintln!("[FAILOVER] Реплика отклонила запрос: {}", reason);
                                     if let Some(next_peer) = failover_replicas.pop_front() {
