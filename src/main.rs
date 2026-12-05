@@ -5,6 +5,7 @@ mod host_offer_store;
 mod manifest;
 mod p2p;
 mod placement;
+mod replica_scheduler;
 mod runtime;
 mod telemetry;
 mod tee;
