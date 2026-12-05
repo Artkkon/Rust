@@ -64,6 +64,7 @@ pub struct HandoffPlan {
     pub expected_writer_epoch: u64,
     pub new_writer_epoch: u64,
     pub required_applied_seq: u64,
+    pub require_attestation: bool,
 }
 
 impl HandoffPlan {
@@ -90,6 +91,7 @@ impl HandoffPlan {
                 && member.admitted
                 && member.healthy
                 && member.capacity_available
+                && (!self.require_attestation || member.attested)
         })
     }
 }
@@ -160,6 +162,7 @@ pub fn plan_handoff(
         expected_writer_epoch: set.writer_epoch,
         new_writer_epoch,
         required_applied_seq: primary.applied_seq,
+        require_attestation: policy.require_attestation,
     })
 }
 
@@ -292,6 +295,11 @@ mod tests {
 
         let mut changed = replica_set;
         changed.members[1].state = ReplicaState::CatchingUp;
+        assert!(!plan.is_current_for(&changed));
+
+        let mut changed = set();
+        let plan = plan_handoff(&changed, "host-b", policy()).unwrap();
+        changed.members[1].attested = false;
         assert!(!plan.is_current_for(&changed));
     }
 
