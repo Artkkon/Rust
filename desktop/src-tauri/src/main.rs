@@ -286,7 +286,7 @@ fn update_node_policy(query: String, process: State<'_, NodeProcess>) -> Result<
 #[tauri::command]
 fn get_control_events(process: State<'_, NodeProcess>) -> Result<Vec<ControlEvent>, String> {
     let mut events = process.events.lock().map_err(|_| "Control event queue lock poisoned")?;
-    Ok(events.drain(..).collect())
+    Ok(events.iter().cloned().collect())
 }
 
 #[tauri::command]
