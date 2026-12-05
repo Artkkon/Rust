@@ -171,6 +171,9 @@ fn store_host_offer(
     now_unix: u64,
 ) -> Result<u64, &'static str> {
     offer.validate_at(now_unix)?;
+    if !offers.contains_key(&authenticated_publisher) && offers.len() >= 4096 {
+        return Err("offer_store_full");
+    }
     match offers.get(&authenticated_publisher) {
         Some(current) if offer.offer_version < current.offer_version => Err("stale_offer_version"),
         Some(current) if offer.offer_version == current.offer_version && *current == offer => {
@@ -1374,6 +1377,20 @@ mod privacy_placement_tests {
         conflict.price_per_mb_storage += 1;
         assert_eq!(store_host_offer(&mut offers, publisher, conflict, 1_000), Err("conflicting_offer_version"));
         assert_eq!(store_host_offer(&mut offers, publisher, test_offer(1, 1_000), 1_000), Err("stale_offer_version"));
+    }
+
+    #[test]
+    fn host_offer_store_has_a_hard_entry_limit() {
+        let mut offers = HashMap::new();
+        for _ in 0..4096 {
+            offers.insert(peer(), test_offer(1, 1_000));
+        }
+        let new_peer = peer();
+        assert_eq!(
+            store_host_offer(&mut offers, new_peer, test_offer(1, 1_000), 1_000),
+            Err("offer_store_full")
+        );
+        assert!(!offers.contains_key(&new_peer));
     }
 
     #[test]
