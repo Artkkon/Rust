@@ -34,7 +34,7 @@ It contains no protocol fee, treasury address, or publisher-supplied identity fi
 
 The publisher identity is derived from the authenticated remote `PeerId` on the libp2p request-response event. The transport is configured with Noise, so the receiving node uses the authenticated peer for publisher scoping rather than trusting an identity string inside the offer payload. This is channel authentication, not a detached signature on an offer; persisted or forwarded offers will need a defined verifiable provenance format before they can be trusted outside that authenticated session.
 
-Recipients store offers in a peer-indexed store. Receiving an offer must never mutate the recipient's own local host offer or pricing state.
+Recipients store offers in a peer-indexed store. The prototype store is capped at 4096 peer entries and removes expired offers. Receiving an offer must never mutate the recipient's own local host offer or pricing state.
 
 ### Protocol economic policy
 
@@ -75,13 +75,14 @@ Implemented on `feat/tee-node-admission-foundation`:
 7. Host offer changes update only local host prices. Protocol fee remains separate and cannot be changed through the Desktop host-offer command.
 8. Billing receipts now carry the host-offer version and protocol-policy version separately.
 9. Desktop labels the controls as the current host's offer and no longer submits a protocol fee field.
-10. Added tests proving that Host A's offer is stored under A's PeerId without changing Host B's own offer, plus tests for stale/conflicting versions, duplicate delivery, expiry, protocol fee bounds, and billing separation.
+10. The current local offer is sent to a peer when its connection is established; a host-offer update is also sent to currently connected peers.
+11. Added tests proving that Host A's offer is stored under A's PeerId without changing Host B's own offer, plus tests for stale/conflicting versions, duplicate delivery, expiry, store bounds, protocol fee bounds, and billing separation.
 
 ## Prototype limitations — not production-ready
 
-- The remote offer store is in memory only. It is lost on receiver restart.
+- The remote offer store is in memory only. It is lost on receiver restart. New publishers are rejected when the 4096-entry store is full.
 - The host offer version currently starts from the in-process default and is not durably persisted. Restart-safe monotonic versioning is required before production.
-- Offers are not automatically renewed or republished yet. The current offer lifetime is one hour.
+- Offers are not periodically renewed on long-lived connections yet. The current offer lifetime is one hour; a reconnect republishes the current offer.
 - Remote offers are not yet connected to tenant placement or resource selection.
 - Capability lists are currently empty in locally generated offers; they are schema placeholders, not attested claims.
 - The current channel-authentication approach does not provide detached offer signatures or verifiable provenance after export/persistence.
