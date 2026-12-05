@@ -36,7 +36,7 @@ impl HostCapacitySnapshot {
     pub fn is_fresh_at(&self, now_unix: u64) -> bool {
         self.validate_at(now_unix).is_ok()
     }
-
+}
 
 #[derive(Debug, Clone)]
 pub struct PlacementRequest {
