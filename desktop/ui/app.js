@@ -47,6 +47,38 @@ async function refresh() {
   catch (error) { showToast("Ошибка получения состояния: " + error); }
 }
 
+async function updateNodePolicy() {
+  if (!invoke) return showToast("Управление тарифами доступно в установленном Desktop-приложении.");
+  const fields = [
+    ["fee_bps", "policy-fee-bps", 5000],
+    ["storage", "policy-storage", Number.MAX_SAFE_INTEGER],
+    ["bw", "policy-bandwidth", Number.MAX_SAFE_INTEGER],
+    ["ram", "policy-ram", Number.MAX_SAFE_INTEGER],
+    ["vram", "policy-vram", Number.MAX_SAFE_INTEGER],
+    ["gpu_sec", "policy-gpu", Number.MAX_SAFE_INTEGER],
+  ];
+  const pairs = [];
+  for (const [key, id, max] of fields) {
+    const raw = $(id).value.trim();
+    if (!raw) continue;
+    if (!/^\\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) > max) {
+      return showToast("Проверьте числовое значение поля: " + id);
+    }
+    pairs.push(key + "=" + raw);
+  }
+  if (pairs.length === 0) return showToast("Укажите хотя бы один параметр тарифной политики.");
+  const button = $("save-policy");
+  button.disabled = true;
+  try {
+    await invoke("update_node_policy", { query: pairs.join("&") });
+    showToast("Команда передана узлу. Проверьте журнал для результата применения и ответов пиров.");
+  } catch (error) {
+    showToast("Не удалось передать тарифную политику: " + error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function toggleNode() {
   if (!invoke) return showToast("Управление узлом доступно в установленном Desktop-приложении.");
   const button = $("node-toggle");
@@ -85,6 +117,7 @@ async function loadLogs() {
 }
 
 $("node-toggle").addEventListener("click", toggleNode);
+$("save-policy").addEventListener("click", updateNodePolicy);
 $("refresh").addEventListener("click", refresh);
 $("reload-logs").addEventListener("click", loadLogs);
 document.querySelector('[data-view="logs"]').addEventListener("click", loadLogs);
