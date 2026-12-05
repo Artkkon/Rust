@@ -263,7 +263,7 @@ fn send_node_control(
         "protocol_version": 1,
         "command_id": command_id.clone(),
         "command": command,
-        "query": query
+        "payload": { "query": query }
     });
     let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
     let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
