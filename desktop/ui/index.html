@@ -63,20 +63,19 @@
             <div class="settings-note">Узел пока работает как дочерний процесс Desktop-приложения. Постоянная служба Windows / daemon Linux будет отдельным этапом.</div>
           </div>
           <div class="panel settings-panel policy-panel">
-            <h3>Тарифная политика</h3>
-            <p>Изменения передаются узлу по приватному каналу stdin родительского процесса. Пустые поля сохраняют текущие значения.</p>
+            <h3>Предложение этого хоста</h3>
+            <p>Изменения передаются узлу по приватному каналу stdin родительского процесса. Эти цены относятся только к этому хосту; комиссия протокола управляется отдельно.</p>
             <div class="policy-fields">
-              <label for="policy-fee-bps">Комиссия платформы (bps, максимум 5000)<input id="policy-fee-bps" type="number" min="0" max="5000" placeholder="Без изменений"></label>
               <label for="policy-storage">Хранение за МБ<input id="policy-storage" type="number" min="0" placeholder="Без изменений"></label>
               <label for="policy-bandwidth">Трафик за МБ<input id="policy-bandwidth" type="number" min="0" placeholder="Без изменений"></label>
               <label for="policy-ram">ОЗУ за МБ<input id="policy-ram" type="number" min="0" placeholder="Без изменений"></label>
               <label for="policy-vram">VRAM за МБ<input id="policy-vram" type="number" min="0" placeholder="Без изменений"></label>
               <label for="policy-gpu">GPU за секунду<input id="policy-gpu" type="number" min="0" placeholder="Без изменений"></label>
             </div>
-            <button id="save-policy" class="primary-button">Передать тарифную политику</button>
+            <button id="save-policy" class="primary-button">Опубликовать предложение хоста</button>
             <div id="policy-status" class="settings-note" role="status" aria-live="polite">Подтверждения узла пока нет.</div>
             <div id="policy-peer-status" class="settings-note" role="status" aria-live="polite"></div>
-            <div class="settings-note">Передача команды не означает подтверждение всеми P2P-пирами. Результат применения и ответы узлов смотрите в журнале. Изменения подписываются ключом локального узла.</div>
+            <div class="settings-note">Передача команды не означает подтверждение всеми P2P-пирами. Результат применения и ответы узлов смотрите в журнале. Получатель связывает предложение с PeerId аутентифицированного отправителя; это не меняет цены принимающего хоста.</div>
           </div>
         </div>
       </section>
