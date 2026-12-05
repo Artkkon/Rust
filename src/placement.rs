@@ -1,8 +1,10 @@
 use crate::economy::{HostOffer, ProtocolEconomicPolicy};
 use crate::workload::PrivacyProfile;
+use serde::{Deserialize, Serialize};
 
 /// Short-lived, self-reported capacity snapshot. It is not an attestation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostCapacitySnapshot {
     pub reported_at_unix: u64,
     pub cpu_cores: usize,
@@ -14,7 +16,26 @@ pub struct HostCapacitySnapshot {
 impl HostCapacitySnapshot {
     pub const MAX_AGE_SECS: u64 = 90;
 
+    pub fn validate_at(&self, now_unix: u64) -> Result<(), &'static str> {
+        if self.reported_at_unix > now_unix.saturating_add(60) {
+            return Err("capacity_timestamp_in_future");
+        }
+        if now_unix.saturating_sub(self.reported_at_unix) > Self::MAX_AGE_SECS {
+            return Err("capacity_snapshot_stale");
+        }
+        if self.cpu_cores == 0 || self.cpu_cores > 512
+            || self.available_ram_mb > 16 * 1024 * 1024
+            || self.available_disk_mb > 1024 * 1024 * 1024
+            || self.available_vram_mb.is_some_and(|value| value > 4 * 1024 * 1024)
+        {
+            return Err("capacity_value_out_of_range");
+        }
+        Ok(())
+    }
+
     pub fn is_fresh_at(&self, now_unix: u64) -> bool {
+        self.validate_at(now_unix).is_ok()
+    }
         self.reported_at_unix <= now_unix.saturating_add(60)
             && now_unix.saturating_sub(self.reported_at_unix) <= Self::MAX_AGE_SECS
     }
