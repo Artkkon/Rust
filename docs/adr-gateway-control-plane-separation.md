@@ -49,7 +49,11 @@ The inherited pipe is a parent-child prototype, not final IPC for a persistent s
 - The UI distinguishes command sent from node acknowledgement. On local application it displays the policy version and number of peers targeted, and explicitly states that remote peer acceptance has not yet been confirmed.
 - The node keeps a bounded 256-entry in-memory idempotency cache. A repeated ID with the same protocol version, command, and query returns the previous response; reuse with different content is rejected. This cache is lost on restart and is not sufficient for irreversible operations.
 - The response queue is bounded to 128 events and is in-memory only. Desktop reads it without destructive dequeue so an acknowledgement arriving just before the UI registers its pending command is not lost. Events are deduplicated in the UI; queue eviction or process restart can still remove an event, and absence of an acknowledgement must not be interpreted as success.
-- This increment does not correlate libp2p outbound request IDs with command IDs and does not report per-peer acceptance, rejection, timeout, or disconnect outcomes. `peers_targeted` means only that requests were submitted to currently connected peers.
+- Per-peer policy propagation now correlates each libp2p outbound request ID with the originating command ID, peer ID, and policy version.
+- Each peer produces a separate outcome event: accepted (only when the acknowledged version matches), rejected, timed out, disconnected, or transport failure. Connection closure and outbound failure remove the pending correlation entry, preventing duplicate outcomes.
+- The node expires pending peer requests after a bounded deadline and emits a timeout outcome. The Desktop UI deduplicates events by command/peer/outcome, displays per-peer aggregate counts, and keeps local application distinct from remote acceptance.
+- These events are in-memory and diagnostic; they are not durable audit evidence. A Desktop restart, bounded event-queue eviction, or lost stdout event can still make a result unavailable. The UI explicitly reports missing outcomes rather than treating them as acceptance.
+- `peers_targeted` continues to mean only that requests were submitted to currently connected peers; it is not itself proof of delivery or acceptance.
 - No deployment command was added. Workload deployment remains disabled pending tenant authorization and signed manifests.
 
 ## Required acknowledged command protocol
