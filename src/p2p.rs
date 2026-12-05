@@ -371,7 +371,7 @@ pub async fn run_p2p_node(
                         match parse_local_control_command(&line) {
                             Ok(request) => {
                                 let fingerprint = blake3::hash(
-                                    format!("{}:{}", request.command, request.query).as_bytes()
+                                    format!("{}:{}:{}", request.protocol_version, request.command, request.query).as_bytes()
                                 ).to_hex().to_string();
                                 let response = if !valid_control_id(&request.command_id) {
                                     LocalControlResponse {
@@ -396,7 +396,7 @@ pub async fn run_p2p_node(
                                         }
                                     }
                                 } else {
-                                    let mut result = if request.protocol_version != 1 {
+                                    let result = if request.protocol_version != 1 {
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "rejected".to_string(),
