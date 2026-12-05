@@ -322,7 +322,7 @@ pub(crate) fn set_private_directory_permissions(path: &Path) -> Result<(), Strin
 }
 
 #[cfg(not(unix))]
-fn set_private_directory_permissions(_path: &Path) -> Result<(), String> {
+pub(crate) fn set_private_directory_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -333,7 +333,7 @@ pub(crate) fn set_private_file_options(options: &mut OpenOptions) {
 }
 
 #[cfg(not(unix))]
-fn set_private_file_options(_options: &mut OpenOptions) {}
+pub(crate) fn set_private_file_options(_options: &mut OpenOptions) {}
 
 #[cfg(unix)]
 pub(crate) fn sync_state_directory(path: &Path) -> Result<(), String> {
@@ -343,7 +343,7 @@ pub(crate) fn sync_state_directory(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn sync_state_directory(_path: &Path) -> Result<(), String> {
+pub(crate) fn sync_state_directory(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -353,7 +353,7 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> std::io::Resu
 }
 
 #[cfg(windows)]
-fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "Kernel32")]
     extern "system" {
