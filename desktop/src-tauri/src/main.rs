@@ -236,7 +236,7 @@ fn validate_control_query(query: &str) -> Result<(), String> {
     for pair in query.split('&') {
         let (key, value) = pair
             .split_once('=')
-            .ok_or("Every policy parameter must use key=value syntax")?;
+            .ok_or("Every host-offer parameter must use key=value syntax")?;
         if value.is_empty() || !seen.insert(key) {
             return Err("Policy parameters must be non-empty and unique".to_string());
         }
@@ -244,7 +244,7 @@ fn validate_control_query(query: &str) -> Result<(), String> {
             "storage" | "bw" | "ram" | "vram" | "gpu_sec" => {
                 value.parse::<u64>().map_err(|_| "Price parameters must be unsigned integers")?;
             }
-            _ => return Err(format!("Unsupported policy parameter: {key}")),
+            _ => return Err(format!("Unsupported host-offer parameter: {key}")),
         }
     }
     Ok(())
