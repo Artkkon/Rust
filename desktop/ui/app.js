@@ -61,7 +61,7 @@ async function updateNodePolicy() {
   for (const [key, id, max] of fields) {
     const raw = $(id).value.trim();
     if (!raw) continue;
-    if (!/^\\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) > max) {
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) > max) {
       return showToast("Проверьте числовое значение поля: " + id);
     }
     pairs.push(key + "=" + raw);
