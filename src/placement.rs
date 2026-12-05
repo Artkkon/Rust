@@ -36,10 +36,7 @@ impl HostCapacitySnapshot {
     pub fn is_fresh_at(&self, now_unix: u64) -> bool {
         self.validate_at(now_unix).is_ok()
     }
-        self.reported_at_unix <= now_unix.saturating_add(60)
-            && now_unix.saturating_sub(self.reported_at_unix) <= Self::MAX_AGE_SECS
-    }
-}
+
 
 #[derive(Debug, Clone)]
 pub struct PlacementRequest {
