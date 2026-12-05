@@ -501,14 +501,21 @@ pub fn apply_host_offer_query(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if offer.update_prices(cur_storage, cur_bw, cur_ram, cur_vram, cur_gpu, now).is_ok() {
+        if offer
+            .update_prices(cur_storage, cur_bw, cur_ram, cur_vram, cur_gpu, now)
+            .is_ok()
+        {
             return Some(offer.clone());
         }
     }
     None
 }
 
-pub fn build_workload_from_query(query: &str) -> Result<SealedWorkload, String> {
+pub fn build_demo_workload_from_query(
+    query: &str,
+    encryption_key: Option<&crate::demo_keys::DemoWorkloadKey>,
+) -> Result<SealedWorkload, String> {
+    let demo_key = encryption_key.ok_or_else(|| "demo workload key is unavailable".to_string())?;
     let profile = parse_param(query, "profile").unwrap_or("web");
     let ram_mb: u32 = parse_param(query, "ram_mb")
         .and_then(|v| v.parse().ok())
@@ -562,19 +569,31 @@ pub fn build_workload_from_query(query: &str) -> Result<SealedWorkload, String> 
         ),
     };
 
-    let tenant_key = [42u8; 32];
     let payload = build_demo_wasm_app();
-    SealedWorkload::seal_with_privacy_profile(
-        &tenant_key,
-        epoch_tag.as_bytes(),
-        caps,
-        privacy_profile,
-        replicas,
-        &payload,
-        initial_db,
-        ram_mb,
-    )
-    .map_err(|e| e.to_string())
+    demo_key
+        .seal_with_privacy_profile(
+            epoch_tag.as_bytes(),
+            caps,
+            privacy_profile,
+            replicas,
+            &payload,
+            initial_db,
+            ram_mb,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod workload_key_tests {
+    use super::build_demo_workload_from_query;
+
+    #[test]
+    fn dashboard_demo_workload_builder_requires_explicit_demo_key() {
+        assert_eq!(
+            build_demo_workload_from_query("profile=web", None).err(),
+            Some("demo workload key is unavailable".to_string())
+        );
+    }
 }
 
 pub fn render_dashboard_html(

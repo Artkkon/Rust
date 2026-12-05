@@ -40,6 +40,16 @@ pub struct OwnerEncryptionKey {
 }
 
 impl OwnerEncryptionKey {
+    pub(crate) fn from_private_bytes(bytes: &[u8; 32]) -> Result<Self, &'static str> {
+        let private_key = <<EnvelopeKem as KemTrait>::PrivateKey>::from_bytes(bytes)
+            .map_err(|_| "invalid owner X25519 private key")?;
+        let public_key = EnvelopeKem::sk_to_pk(&private_key);
+        Ok(Self {
+            private_key,
+            public_key,
+        })
+    }
+
     pub fn generate() -> Result<Self, &'static str> {
         let mut input_key_material = Zeroizing::new([0u8; 32]);
         OsRng

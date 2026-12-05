@@ -1,6 +1,6 @@
 # Tenant identity and cryptographic key management
 
-**Status:** owner-approved architectural baseline; not an implementation specification or authorization to change code or wire protocols.
+**Status:** owner-approved architecture; Tenant Recovery and DHTI v2 are implemented as isolated primitives. Integration into owner application, daemon, P2P, workload execution, persistence, and key release is not complete.
 **Scope:** tenant identity, workload authorization, key custody, replica permissions, execution-key release, privacy and staged compatibility.
 **Normative project requirements:** [`PROJECT_VISION.md`](../PROJECT_VISION.md), especially sections 4–6, 9 and 11.
 
@@ -11,6 +11,8 @@ The following are accepted as the design baseline:
 - Node Identity, Tenant Identity and workload keys are different roles and use different key material.
 - Ed25519 is used for signatures. X25519 is used only through a reviewed key-encapsulation construction, not as a signature key.
 - Every workload has its own random data-encryption key (DEK).
+- Tenant recovery uses BIP-39 (24 English words), SLIP-0010 Ed25519, and the separately specified HKDF-SHA512/X25519 derivation below.
+- Device signing keys are independently random. Workload authority and replication authorization Ed25519 keys are deterministic, with distinct derivation roles and workload/epoch scopes.
 - Workload operations require application-level authorization. Noise authenticates a network peer but does not grant tenant rights.
 - Replicas store ciphertext and do not receive a decryption key merely to store or copy data.
 - Standard may expose plaintext and its key to the executing host. Confidential requires verified TEE attestation and fails closed.
@@ -26,16 +28,16 @@ These decisions do not assert that the corresponding mechanisms exist in the cur
 
 ### Incremental implementation status
 
-The current worktree now contains an isolated owner-side foundation in
-[`src/tenant_identity.rs`](../src/tenant_identity.rs): it generates an
-independent random Tenant ID and Ed25519 root key and issues a versioned,
-domain-separated signed descriptor. The descriptor can be verified and
-serialized for a future owner-controlled recovery package. This code is not
-connected to P2P, workload execution, or host-visible metadata. It does not
-implement protected persistence, mnemonic recovery, root rotation, device
-enrollment, workload authorization, or workload key envelopes. The root key
-exists only in process memory for now. Its tests are source-level additions;
-they are not reported as passing until the Rust test toolchain runs them.
+[`src/tenant_identity.rs`](../src/tenant_identity.rs) contains the owner-side
+foundation that generates an independent random Tenant ID and Ed25519 root
+key and issues the unchanged descriptor v1. The descriptor can be verified
+and serialized. Implementation status of the separately approved recovery
+scheme is implemented in `tenant_recovery.rs`, `tenant_derivation.rs`, and
+`tenant_identity_recovery.rs`, with the exact DHTI v2 golden vector and
+negative recovery/parser tests. The recovery module is not invoked by node
+startup, P2P, or workload execution. This does not claim that owner-process
+isolation, protected persistence, RPC authorization, or platform key custody
+are complete.
 
 ## 2. Current implementation boundary
 
@@ -63,17 +65,129 @@ Tenant Identity contains:
 
 Global Device Signing Keys are for owner-side identity administration and encrypted device synchronization; they are not sent in host RPCs. To operate a workload remotely, a device uses a distinct per-workload device key authorized by that workload's authority key. The host sees that key only within the workload's authorization state. This prevents a repeated device public key or global device certificate from becoming a cross-workload correlation handle.
 
-Keys derived from recovery material must use a reviewed KDF with separate, versioned domain labels for each purpose. Device and workload DEKs are generated independently with OS cryptographic randomness; they are not all derived directly from one mnemonic. Exact derivation paths and algorithms require cryptographic review before implementation.
+#### Recovery derivation schema v1
 
-### 3.2 Tenant ID registration and root rotation
+The 24-word English BIP-39 mnemonic encodes 256 bits of CSPRNG entropy.
+The optional passphrase uses BIP-39 normalization and seed generation. The
+full 64-byte BIP-39 seed is derivation input; it is never truncated and used
+as a private key. A wrong passphrase is syntactically valid and produces
+another seed, so recovery succeeds only after public descriptor comparison.
+
+The SLIP-0010 Ed25519 purpose is the DecentralHost-reserved value
+`1145589587` (`0x44484F53`, ASCII `DHOS`). This is a private application
+namespace, not a registered SLIP-44 coin type. Paths are:
+
+| Purpose | Path |
+|---|---|
+| Tenant root Ed25519 | `m/1145589587'/tenant_slot'/0'/0'` |
+| Workload authority Ed25519 | `m/1145589587'/tenant_slot'/2'/workload_id_chunks…'/key_epoch'` |
+| Replication authorization Ed25519 | `m/1145589587'/tenant_slot'/3'/workload_id_chunks…'/replica_epoch'` |
+
+Every path component is hardened. Implementations accept logical indices
+`i` in `0..2^31-1`, set the hardened bit once (`i | 0x80000000`), then
+serialize as four-byte big-endian. They must not accept an already hardened
+encoding as a logical index. For example, purpose `0x44484F53` becomes
+`C4 48 4F 53`; slot `0` becomes `80 00 00 00`. A workload ID is split into
+16 big-endian `u16` chunks. For bytes `00 01 02 … 1F`, the first, second and
+last encoded child indices are `80 00 00 01`, `80 00 02 03`, and
+`80 00 1E 1F`. `tenant_slot`, `key_epoch`, and `replica_epoch` are logical
+indices below `2^31`. A slot is permanent, defaults to zero, is never
+reassigned within the same recovery seed/passphrase namespace, and is stored
+in DHTI v2.
+
+Device Identity remains independently random Ed25519 material and is
+authorized by a Tenant-root signature; it has no mnemonic derivation path.
+Workload DEKs remain independently random 256-bit values for each workload
+and key epoch. The derived workload and replication keys are signing keys,
+not DEKs or encryption keys.
+
+Tenant X25519 private input uses a separate HKDF-SHA512 derivation. It is not
+derived from the Ed25519 private key and this project path is not described
+as SLIP-0010 X25519 derivation:
+
+```text
+IKM  = full 64-byte BIP-39 seed
+salt = ASCII("DecentralHost Tenant Identity HKDF-SHA512 v1")
+PRK  = HKDF-Extract-SHA512(salt, IKM)
+info = ASCII("DecentralHost/TenantIdentity/X25519/tenant-encryption-key/v1")
+       || 0x00 || tenant_slot_be32 || 0x00
+       || ASCII("X25519 private input")
+OKM  = HKDF-Expand-SHA512(PRK, info, 32)
+```
+
+The 32-byte output is used only as X25519 private input with the reviewed
+library's standard scalar handling. HKDF and all derivation labels are
+versioned; changing any label, index encoding or KDF requires a new schema
+version.
+
+**Recovery-secret compromise:** disclosure of the mnemonic and passphrase
+allows derivation of the Tenant root, the Tenant X25519 key, and every
+workload authority and replication authorization key for known IDs/epochs.
+This enables signatures under those keys and, because the root is also
+recoverable, creation of new root-authorized credentials. Random device
+private keys and random workload DEKs are not derived from the mnemonic,
+although a compromised root can authorize replacement credentials. Loss of
+the passphrase makes the identity unrecoverable. Loss of the recovery bundle
+also prevents reconstruction of the independent random Tenant ID and its
+descriptor binding, even if the mnemonic remains available.
+
+The root private key must not be loaded by the node/workload daemon or
+returned by an API. Root operations derive/use it only inside a short-lived,
+owner-controlled signing/recovery boundary; secret buffers must be zeroized
+and excluded from Debug, serialization, logs, crash dumps and ordinary IPC.
+Process isolation and authenticated IPC must use platform-appropriate
+controls on both Windows and Linux. A Rust type boundary alone does not
+isolate a process; this requirement is not fulfilled until an owner-side
+application boundary exists and is tested.
+
+### 3.2 DHTI v2 recovery bundle
+
+Descriptor v1 and its serialized representation remain unchanged. DHTI v2
+is a separate fixed-width binary format of exactly 194 bytes; all integers
+are unsigned big-endian:
+
+| Offset | Field | Size | v2 value |
+|---:|---|---:|---|
+| 0 | Magic | 4 | ASCII `DHTI` |
+| 4 | Bundle format version | 2 | `2` |
+| 6 | Derivation schema version | 2 | `1` |
+| 8 | Mnemonic profile ID | 2 | `1` = BIP-39 English, 24 words |
+| 10 | Root key algorithm ID | 2 | `1` = SLIP-0010 Ed25519 |
+| 12 | Encryption key algorithm ID | 2 | `1` = HKDF-SHA512 schema v1 + X25519 |
+| 14 | `tenant_slot` | 4 | `u32`, below `2^31` |
+| 18 | Tenant ID | 32 | Random, permanent identifier |
+| 50 | Root Ed25519 public key | 32 | Public |
+| 82 | Tenant X25519 public key | 32 | Public |
+| 114 | Root signature | 64 | Ed25519 |
+| 178 | Fingerprint | 16 | First 16 bytes of SHA-256 |
+
+The root signs
+`ASCII("DecentralHost/TenantRecoveryDescriptor/signature/v2") || 0x00 ||
+bytes[0..114]`. The fingerprint is the first 16 bytes of
+`SHA-256(ASCII("DecentralHost/TenantRecoveryDescriptor/fingerprint/v2") ||
+0x00 || bytes[0..114])`. Signature and fingerprint are excluded from their
+own input. Unknown versions/algorithm IDs, wrong length, invalid signature,
+and mismatch of recovery-derived public keys are rejected.
+
+The bundle contains no mnemonic, seed, private key or secret recovery
+material. It is owner-controlled and must not be sent to hosts, nodes, DHT,
+replicas or telemetry. A fixed golden vector must be tested against an
+independent RustCrypto implementation and compare exact bytes, signature,
+fingerprint and recovery result without printing secret intermediates.
+
+### 3.3 Tenant ID registration and root rotation
 
 An owner-only, versioned `TenantIdentityDescriptor` binds the random Tenant ID to the current root public key. The descriptor is signed by that root key and stored in the owner's encrypted identity vault and recovery package. It is not published to hosts, DHT records, replica metadata or telemetry.
 
 A root transition keeps Tenant ID unchanged and contains the old and new root public keys, a monotonically increasing identity epoch, and signatures proving continuity. The transition updates owner-controlled identity state and device authorizations. It must not create a public directory mapping Tenant IDs to root keys.
 
-The recovery package must preserve the descriptor as well as the seed-derived secret. Otherwise, a seed phrase alone cannot reconstruct a separately random Tenant ID. The exact backup presentation (phrase plus descriptor, or an owner-encrypted recovery file) remains a product decision; the platform must not hold either item.
+The DHTI v2 bundle is the public recovery descriptor and must be kept with the
+mnemonic by the owner. It contains the random Tenant ID and its signed binding
+to the derived public keys; it contains no recovery secret. Losing the bundle
+means the random Tenant ID cannot be reconstructed from the mnemonic alone.
+The platform must not hold the bundle or mnemonic on the owner's behalf.
 
-### 3.3 Keeping the tenant private from hosts
+### 3.4 Keeping the tenant private from hosts
 
 Tenant ID, root public key, global device certificates and account identifiers are not sent to a host. Each workload receives a random, independent Workload ID and workload-scoped authority keys. A host pins the authority key for that workload at initial deployment and verifies subsequent commands against it. Cross-device delegation is scoped to the workload and does not disclose the global root key to the host. The owner-side root-to-workload mapping stays in the encrypted tenant vault.
 
@@ -177,7 +291,7 @@ Because Tenant ID is independently random, the recovery package must include the
 
 Device revocation advances an authorization epoch. Nodes must reject revoked credentials once they have the current epoch; sensitive operations block when epoch freshness cannot be established. The accepted delay and offline policy require owner approval. Losing the recovery package and every trusted device is unrecoverable.
 
-Tests cover restore on Windows and Linux, root-signed enrollment, invalid and revoked devices, root transition, encrypted local key storage, owner-only recovery, incorrect passphrase and absence of secrets in logs or network messages.
+Those are acceptance requirements for future owner-application and custody work. The current tests cover the cryptographic recovery primitives on the available Windows toolchain; they do not establish platform-protected storage, revocation freshness, root-transition workflows, or absence of secrets from future IPC paths.
 
 ## 9. DHON and metadata minimization
 
@@ -187,28 +301,26 @@ Even with these controls, a host sees the workload it executes, its resource dec
 
 ## 10. Compatibility and staged work
 
-This proposal does not authorize changes to current code formats. It preserves ChaCha20-Poly1305 as the existing encryption mechanism and makes no decision to remove legacy v1 support or migrate stored workloads. The test key `[42u8; 32]` remains a known implementation gap; removing it from executable paths is a later, separately planned change. Demo behavior must have a dedicated random demo identity/key provider and must not become a production fallback.
+The implementation preserves existing code formats and ChaCha20-Poly1305 behavior. It does not remove legacy v1 support or migrate stored workloads. The test key `[42u8; 32]` remains a known implementation gap; removing it from executable paths is a later, separately planned change. Demo behavior must have a dedicated random demo identity/key provider and must not become a production fallback.
 
-Suggested stages, each requiring its own plan and review:
+Implementation status and remaining stages:
 
-1. **Identity and threat-model specification:** settle the open questions below and review the data/metadata flows. No source changes.
-2. **Types and test vectors:** incrementally define tenant descriptor, device authorization and workload-scoped identities without changing live RPC behavior. The owner-side tenant descriptor, a root-signed owner-only device enrollment proof, random workload-scoped IDs and authority keys, negative tests, and a descriptor known-answer vector are implemented and tested. These types are not wired into RPCs; device authorization does not provide revocation freshness, and workload signatures do not yet define the canonical operation schema or replay state. Platform-independent recovery tests remain outstanding.
-3. **Owner vault and recovery:** BIP-39 24-word phrase generation, English phrase validation, standard mnemonic-to-seed conversion, and known-answer tests are implemented as isolated primitives with zeroization enabled. These primitives are not yet connected to Tenant Identity key derivation or a recovery package. The seed-to-key derivation path, recovery package contents, platform-protected local storage for Windows and Linux, device enrollment and owner-only restore remain unimplemented and require review. Test the completed vault on both platforms.
-4. **Workload key envelope:** a random 256-bit DEK primitive binds key material to a Workload ID and epoch, zeroizes the DEK on drop, and provides an in-memory rotation primitive that preserves the prior key for re-encryption. An additive fixed-width owner envelope now wraps the DEK with RFC 9180 HPKE using X25519/HKDF-SHA-256/ChaCha20-Poly1305 and authenticates workload ID, key epoch, privacy profile, manifest hash, format version and suite as context. It has round-trip and negative tests. Owner key persistence, recovery, durable/atomic rotation, a connection to existing ciphertext storage, and execution-key delivery are still unimplemented. Existing ChaCha mechanism and v1 decoding remain unchanged pending an explicit compatibility plan.
-5. **Authorization adapter:** introduce owner-signed operations and replay state behind a versioned compatibility boundary. Do not rewrite all network messages at once. Test old demo/test scenarios and rejection paths.
-6. **Replica enforcement:** select and approve a malicious-node consensus/fencing design before connecting ReplicaSetStore and scheduler plans to P2P commits.
-7. **TEE release:** only after a real verifier, measured execution boundary and independent review are available. Confidential release stays disabled until then.
-8. **Legacy/test-key handling:** separately plan test fixture isolation, random demo provisioning and any v1 workload migration. No migration or removal of legacy encryption is authorized by this document.
+1. **Tenant recovery primitives (implemented):** BIP-39 24-word phrase generation/validation, SLIP-0010 Ed25519 root and scoped key derivation, HKDF-SHA512/X25519, DHTI v2 serialization/signature/fingerprint, owner recovery comparison, and root-signed device enrollment. Exact public golden vector, recovery, role-separation and negative parser/passphrase tests pass on the available Windows toolchain. Descriptor v1 and its encoding are unchanged; there is no automatic migration.
+2. **Owner application and custody (not implemented):** isolate root-key operations in an owner-controlled process, define authenticated IPC, protected persistence and crash-dump policy for Windows and Linux, and test that node/workload daemon processes cannot access recovery secrets. The current code is compiled into the same crate/binary, although no daemon/P2P/startup path calls it; Rust module privacy is not process isolation.
+3. **Workload key envelope (partially implemented):** random DEK primitive and additive RFC 9180 HPKE owner envelope have round-trip and negative tests. The recovery-derived X25519 public key can be used through a bounded callback; there is no owner vault, durable/atomic rotation, connection to existing ciphertext storage, or execution-key delivery. Existing ChaCha mechanism and v1 decoding remain unchanged.
+4. **Authorization adapter:** introduce owner-signed operations and replay state behind a versioned compatibility boundary. Do not rewrite all network messages at once. Test old demo/test scenarios and rejection paths.
+5. **Replica enforcement:** select and approve a malicious-node consensus/fencing design before connecting ReplicaSetStore and scheduler plans to P2P commits.
+6. **TEE release:** only after a real verifier, measured execution boundary and independent review are available. Confidential release stays disabled until then.
+7. **Legacy/test-key handling:** separately plan test fixture isolation, random demo provisioning and any v1 workload migration. No migration or removal of legacy encryption is authorized by this document.
 
-## 11. Open decisions
+## 11. Remaining decisions
 
-1. How is the random Tenant ID descriptor represented in the owner recovery package so the recovery phrase can restore identity without a public registry?
-2. What freshness window and offline behavior are acceptable for device and workload-key revocation?
-3. Which Windows and Linux TEE platforms and measured execution agents are in the first supported set?
-4. What malicious-replica model, quorum size, availability tradeoff and storage economics should govern split-brain prevention? The BFT protocol remains unselected.
-5. How are payment and abuse-control records kept from joining a host-visible workload handle to a tenant account?
-6. What per-workload key-delegation format supports multi-device use without exposing a global root or creating linkable device keys? It must use reviewed constructions, not custom cryptography.
-7. What compatibility period is required for legacy ciphertext and demo scenarios? No existing workload migration is authorized yet.
+1. What freshness window and offline behavior are acceptable for device and workload-key revocation?
+2. Which Windows and Linux TEE platforms and measured execution agents are in the first supported set?
+3. What malicious-replica model, quorum size, availability tradeoff and storage economics should govern split-brain prevention? The BFT protocol remains unselected.
+4. How are payment and abuse-control records kept from joining a host-visible workload handle to a tenant account?
+5. What per-workload key-delegation format supports multi-device use without exposing a global root or creating linkable device keys? It must use reviewed constructions, not custom cryptography.
+6. What compatibility period is required for legacy ciphertext and demo scenarios? No existing workload migration is authorized yet.
 
 ## 12. Acceptance criteria before implementation claims
 

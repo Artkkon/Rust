@@ -1,11 +1,12 @@
+use crate::demo_keys::DemoWorkloadKey;
 use crate::economy::{HostOffer, ProtocolEconomicPolicy};
 use crate::host_offer_store::HostOfferStore;
 use crate::placement::{select_host, HostCapacitySnapshot, PlacementCandidate, PlacementRequest};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
-use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::tee;
 use crate::tee_provider;
-use crate::workload::{ExecutionMode, SealedWorkload, WorkloadCapabilities};
+use crate::telemetry::{NodeResources, ServiceReceipt};
+use crate::workload::{ExecutionMode, SealedWorkload, WorkloadCapabilities, WorkloadNamespace};
 use ed25519_dalek::SigningKey;
 use futures::StreamExt;
 use libp2p::{
@@ -41,6 +42,18 @@ pub enum HostRpcRequest {
     },
     PublishHostOffer(HostOffer),
     PublishCapacity(HostCapacitySnapshot),
+    /// Demo-only RPCs have a distinct wire variant so production nodes can
+    /// reject them before storage, DHT publication, or execution processing.
+    DemoDeploySealed(SealedWorkload),
+    DemoFetchSealed {
+        blind_slot_id: String,
+    },
+    DemoSyncEncryptedState {
+        blind_slot_id: String,
+        new_seq: u64,
+        new_nonce: [u8; 12],
+        new_encrypted_state: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,11 +267,57 @@ fn validate_host_offer_query(query: &str) -> Result<(), String> {
 pub enum NodeAction {
     ListenOnly,
     HostViaRelay,
-    DeployTestApp,
-    DeployBotWithDb,
-    DeployAiJob,
-    FindTestApp,
-    GatewayProxy,
+    DemoDeployTestApp,
+    DemoDeployBotWithDb,
+    DemoDeployAiJob,
+    DemoFindTestApp,
+    DemoGatewayProxy,
+}
+
+impl NodeAction {
+    fn uses_demo_workload_key(&self) -> bool {
+        matches!(
+            self,
+            Self::DemoDeployTestApp
+                | Self::DemoDeployBotWithDb
+                | Self::DemoDeployAiJob
+                | Self::DemoFindTestApp
+                | Self::DemoGatewayProxy
+        )
+    }
+
+    fn accepts_demo_workloads(&self) -> bool {
+        self.uses_demo_workload_key()
+    }
+}
+
+fn deployment_allowed(action: &NodeAction, namespace: WorkloadNamespace) -> bool {
+    action.accepts_demo_workloads() == (namespace == WorkloadNamespace::Demo)
+}
+
+fn workload_dht_record_key(
+    workload: &SealedWorkload,
+    namespace: WorkloadNamespace,
+) -> Vec<u8> {
+    dht_record_key(&workload.rendezvous_key, namespace)
+}
+
+fn dht_record_key(rendezvous_key: &[u8; 32], namespace: WorkloadNamespace) -> Vec<u8> {
+    match namespace {
+        WorkloadNamespace::Production => rendezvous_key.to_vec(),
+        WorkloadNamespace::Demo => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"DecentralHost/demo/dht-rendezvous/v1\0");
+            hasher.update(rendezvous_key);
+            hasher.finalize().as_bytes().to_vec()
+        }
+    }
+}
+
+fn require_demo_workload_key(
+    key: Option<&DemoWorkloadKey>,
+) -> Result<&DemoWorkloadKey, std::io::Error> {
+    key.ok_or_else(|| std::io::Error::other("demo workload key is unavailable"))
 }
 
 fn is_local_only_addr(addr: &Multiaddr) -> bool {
@@ -405,6 +464,11 @@ pub async fn run_p2p_node(
     let ws_port = listen_port + 1000;
 
     let mut host_offer_store = HostOfferStore::open_for_node(&listen_port.to_string()).map_err(std::io::Error::other)?;
+    let demo_workload_key = if action.uses_demo_workload_key() {
+        Some(DemoWorkloadKey::load_or_create().map_err(std::io::Error::other)?)
+    } else {
+        None
+    };
     let host_offer = host_offer_store.local_offer();
     let mut protocol_policy = ProtocolEconomicPolicy::default();
     if let Ok(fee_env) = std::env::var("PROTOCOL_FEE_BPS") {
@@ -565,10 +629,12 @@ pub async fn run_p2p_node(
                             now_unix,
                         ) {
                             println!("[PLACEMENT] Выбран хост {} по offer, capacity, admission, privacy и цене", target);
-                            swarm.behaviour_mut().rpc.send_request(
-                                &target,
-                                HostRpcRequest::DeploySealed(workload.clone()),
-                            );
+                            let request = if action.uses_demo_workload_key() {
+                                HostRpcRequest::DemoDeploySealed(workload.clone())
+                            } else {
+                                HostRpcRequest::DeploySealed(workload.clone())
+                            };
+                            swarm.behaviour_mut().rpc.send_request(&target, request);
                             placement_in_flight = Some(target);
                         }
                     }
@@ -809,15 +875,15 @@ pub async fn run_p2p_node(
                         }
 
                         if pending_fetch_peers.remove(&peer_id) {
-                            let tenant_key = [42u8; 32];
-                            let dummy = SealedWorkload::seal_for_tenant(&tenant_key, b"epoch-1", b"", 0)?;
+                            let demo_key = require_demo_workload_key(demo_workload_key.as_ref())?;
+                            let dummy = demo_key.seal_for_tenant(b"epoch-1", b"", 0)?;
                             println!(
                                 "[GATEWAY] Запрашиваем зашифрованный слот у реплики {}...",
                                 peer_id
                             );
                             swarm.behaviour_mut().rpc.send_request(
                                 &peer_id,
-                                HostRpcRequest::FetchSealed {
+                                HostRpcRequest::DemoFetchSealed {
                                     blind_slot_id: dummy.blind_slot_id,
                                 },
                             );
@@ -826,18 +892,17 @@ pub async fn run_p2p_node(
                         if !action_triggered
                             && matches!(
                                 action,
-                                NodeAction::DeployTestApp
-                                    | NodeAction::DeployBotWithDb
-                                    | NodeAction::DeployAiJob
+                                NodeAction::DemoDeployTestApp
+                                    | NodeAction::DemoDeployBotWithDb
+                                    | NodeAction::DemoDeployAiJob
                             )
                         {
                             action_triggered = true;
-                            let tenant_key = [42u8; 32];
+                            let demo_key = require_demo_workload_key(demo_workload_key.as_ref())?;
                             let secret_app_code = build_demo_wasm_app();
 
                             let sealed = match action {
-                                NodeAction::DeployBotWithDb => SealedWorkload::seal_with_capabilities(
-                                    &tenant_key,
+                                NodeAction::DemoDeployBotWithDb => demo_key.seal_with_capabilities(
                                     b"epoch-1",
                                     WorkloadCapabilities {
                                         execution_mode: ExecutionMode::AlwaysOnWorker,
@@ -851,8 +916,7 @@ pub async fn run_p2p_node(
                                     Some(b"{\"users_count\":1,\"last_offset\":100}"),
                                     256,
                                 )?,
-                                NodeAction::DeployAiJob => SealedWorkload::seal_with_capabilities(
-                                    &tenant_key,
+                                NodeAction::DemoDeployAiJob => demo_key.seal_with_capabilities(
                                     b"epoch-1",
                                     WorkloadCapabilities {
                                         execution_mode: ExecutionMode::AiInferenceJob {
@@ -868,8 +932,7 @@ pub async fn run_p2p_node(
                                     None,
                                     1024,
                                 )?,
-                                _ => SealedWorkload::seal_with_capabilities(
-                                    &tenant_key,
+                                _ => demo_key.seal_with_capabilities(
                                     b"epoch-1",
                                     WorkloadCapabilities::default(),
                                     2,
@@ -1038,10 +1101,36 @@ pub async fn run_p2p_node(
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
                         request_response::Message::Request {
-                            request: HostRpcRequest::DeploySealed(workload),
+                            request: request @ (HostRpcRequest::DeploySealed(_)
+                                | HostRpcRequest::DemoDeploySealed(_)),
                             channel,
                             ..
                         } => {
+                            let (workload, namespace) = match request {
+                                HostRpcRequest::DeploySealed(workload) => {
+                                    (workload, WorkloadNamespace::Production)
+                                }
+                                HostRpcRequest::DemoDeploySealed(workload) => {
+                                    (workload, WorkloadNamespace::Demo)
+                                }
+                                _ => unreachable!("request variant was matched above"),
+                            };
+                            if !deployment_allowed(&action, namespace) {
+                                let _ = swarm.behaviour_mut().rpc.send_response(
+                                    channel,
+                                    HostRpcResponse::Rejected(
+                                        "workload namespace is not enabled on this node".to_string(),
+                                    ),
+                                );
+                                continue;
+                            }
+                            if let Err(reason) = SealedWorkload::stored_path(&workload.blind_slot_id, namespace) {
+                                let _ = swarm.behaviour_mut().rpc.send_response(
+                                    channel,
+                                    HostRpcResponse::Rejected(reason.to_string()),
+                                );
+                                continue;
+                            }
                             println!(
                                 "[HOST] Получен зашифрованный {:?}-слот {}... ({} байт, RAM: {} МБ, VRAM: {} МБ).",
                                 workload.capabilities.execution_mode,
@@ -1067,9 +1156,12 @@ pub async fn run_p2p_node(
                                     println!("[HOST -> TELEMETRY] Слот отклонён: {}", reason);
                                     HostRpcResponse::Rejected(reason)
                                 }
-                                Ok(()) => match workload.store_blindly_on_host() {
+                                Ok(()) => match match namespace {
+                                    WorkloadNamespace::Production => workload.store_blindly_on_host(),
+                                    WorkloadNamespace::Demo => workload.store_demo_blindly_on_host(),
+                                } {
                                     Ok(path) => {
-                                        let dht_key = RecordKey::new(&workload.rendezvous_key);
+                                        let dht_key = RecordKey::new(&workload_dht_record_key(&workload, namespace));
                                         let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
                                         spawn_background_worker_if_needed(&workload);
 
@@ -1109,17 +1201,34 @@ pub async fn run_p2p_node(
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
                         request_response::Message::Request {
-                            request:
-                                HostRpcRequest::SyncEncryptedState {
-                                    blind_slot_id,
-                                    new_seq,
-                                    new_nonce,
-                                    new_encrypted_state,
-                                },
+                            request: request @ (HostRpcRequest::SyncEncryptedState {
+                                ..
+                            } | HostRpcRequest::DemoSyncEncryptedState { .. }),
                             channel,
                             ..
                         } => {
-                            let file_path = format!("vault_slots/{}.sealed", &blind_slot_id[..16]);
+                            let (blind_slot_id, new_seq, new_nonce, new_encrypted_state, namespace) =
+                                match request {
+                                    HostRpcRequest::SyncEncryptedState { blind_slot_id, new_seq, new_nonce, new_encrypted_state } =>
+                                        (blind_slot_id, new_seq, new_nonce, new_encrypted_state, WorkloadNamespace::Production),
+                                    HostRpcRequest::DemoSyncEncryptedState { blind_slot_id, new_seq, new_nonce, new_encrypted_state } =>
+                                        (blind_slot_id, new_seq, new_nonce, new_encrypted_state, WorkloadNamespace::Demo),
+                                    _ => unreachable!("request variant was matched above"),
+                                };
+                            if !deployment_allowed(&action, namespace) {
+                                let _ = swarm.behaviour_mut().rpc.send_response(
+                                    channel,
+                                    HostRpcResponse::Rejected("workload namespace is not enabled on this node".to_string()),
+                                );
+                                continue;
+                            }
+                            let file_path = match SealedWorkload::stored_path(&blind_slot_id, namespace) {
+                                Ok(path) => path,
+                                Err(reason) => {
+                                    let _ = swarm.behaviour_mut().rpc.send_response(channel, HostRpcResponse::Rejected(reason.to_string()));
+                                    continue;
+                                }
+                            };
                             let response = match std::fs::read(&file_path)
                                 .ok()
                                 .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
@@ -1131,7 +1240,10 @@ pub async fn run_p2p_node(
                                         new_nonce,
                                         new_encrypted_state,
                                     ) {
-                                        let _ = workload.store_blindly_on_host();
+                                        let _ = match namespace {
+                                            WorkloadNamespace::Production => workload.store_blindly_on_host(),
+                                            WorkloadNamespace::Demo => workload.store_demo_blindly_on_host(),
+                                        };
                                         let offer_snapshot = host_offer_store.local_offer();
                                         let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
                                         let receipt = ServiceReceipt::issue(
@@ -1168,11 +1280,30 @@ pub async fn run_p2p_node(
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
                         request_response::Message::Request {
-                            request: HostRpcRequest::FetchSealed { blind_slot_id },
+                            request: request @ (HostRpcRequest::FetchSealed { .. }
+                                | HostRpcRequest::DemoFetchSealed { .. }),
                             channel,
                             ..
                         } => {
-                            let file_path = format!("vault_slots/{}.sealed", &blind_slot_id[..16]);
+                            let (blind_slot_id, namespace) = match request {
+                                HostRpcRequest::FetchSealed { blind_slot_id } => (blind_slot_id, WorkloadNamespace::Production),
+                                HostRpcRequest::DemoFetchSealed { blind_slot_id } => (blind_slot_id, WorkloadNamespace::Demo),
+                                _ => unreachable!("request variant was matched above"),
+                            };
+                            if !deployment_allowed(&action, namespace) {
+                                let _ = swarm.behaviour_mut().rpc.send_response(
+                                    channel,
+                                    HostRpcResponse::Rejected("workload namespace is not enabled on this node".to_string()),
+                                );
+                                continue;
+                            }
+                            let file_path = match SealedWorkload::stored_path(&blind_slot_id, namespace) {
+                                Ok(path) => path,
+                                Err(reason) => {
+                                    let _ = swarm.behaviour_mut().rpc.send_response(channel, HostRpcResponse::Rejected(reason.to_string()));
+                                    continue;
+                                }
+                            };
                             let response = match std::fs::read(&file_path)
                                 .ok()
                                 .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
@@ -1277,8 +1408,8 @@ pub async fn run_p2p_node(
                                     receipt.billing.protocol_fee,
                                     &receipt.signature_hex[..16]
                                 );
-                                let tenant_key = [42u8; 32];
-                                if let Ok(Some(db_bytes)) = sealed.unseal_db_state(&tenant_key) {
+                                let demo_key = require_demo_workload_key(demo_workload_key.as_ref())?;
+                                if let Ok(Some(db_bytes)) = demo_key.unseal_db_state(&sealed) {
                                     println!(
                                         "[GATEWAY -> DB] Расшифровано состояние БД (seq={}): {}",
                                         sealed.state_seq,
@@ -1287,7 +1418,7 @@ pub async fn run_p2p_node(
                                 }
 
                                 let mem_limit = sealed.memory_limit_mb;
-                                match sealed.unseal_with_key(&tenant_key) {
+                                match demo_key.unseal(&sealed) {
                                     Ok(wasm_bundle) if !gateway_bound => {
                                         gateway_bound = true;
                                         println!(
@@ -1394,12 +1525,12 @@ pub async fn run_p2p_node(
                         }
 
                         if !action_triggered
-                            && (action == NodeAction::FindTestApp || action == NodeAction::GatewayProxy)
+                            && (action == NodeAction::DemoFindTestApp
+                                || action == NodeAction::DemoGatewayProxy)
                         {
                             action_triggered = true;
-                            let tenant_key = [42u8; 32];
-                            let rendezvous_key =
-                                SealedWorkload::derive_rendezvous_key(&tenant_key, b"epoch-1");
+                            let demo_key = require_demo_workload_key(demo_workload_key.as_ref())?;
+                            let rendezvous_key = demo_key.derive_rendezvous_key(b"epoch-1");
                             println!(
                                 "[GATEWAY] Ищем в Kademlia DHT живые реплики по слепому тегу {}...",
                                 hex::encode(&rendezvous_key[..8])
@@ -1407,7 +1538,10 @@ pub async fn run_p2p_node(
                             swarm
                                 .behaviour_mut()
                                 .kademlia
-                                .get_providers(RecordKey::new(&rendezvous_key));
+                                .get_providers(RecordKey::new(&dht_record_key(
+                                    &rendezvous_key,
+                                    WorkloadNamespace::Demo,
+                                )));
                         }
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Kademlia(
@@ -1429,22 +1563,17 @@ pub async fn run_p2p_node(
                                     providers.len(),
                                     providers
                                 );
-                                if action == NodeAction::GatewayProxy {
+                                if action == NodeAction::DemoGatewayProxy {
                                     for p in providers {
                                         failover_replicas.push_back(p);
                                     }
                                     if let Some(primary_peer) = failover_replicas.pop_front() {
                                         if swarm.is_connected(&primary_peer) {
-                                            let tenant_key = [42u8; 32];
-                                            let dummy = SealedWorkload::seal_for_tenant(
-                                                &tenant_key,
-                                                b"epoch-1",
-                                                b"",
-                                                0,
-                                            )?;
+                                            let demo_key = require_demo_workload_key(demo_workload_key.as_ref())?;
+                                            let dummy = demo_key.seal_for_tenant(b"epoch-1", b"", 0)?;
                                             swarm.behaviour_mut().rpc.send_request(
                                                 &primary_peer,
-                                                HostRpcRequest::FetchSealed {
+                                                HostRpcRequest::DemoFetchSealed {
                                                     blind_slot_id: dummy.blind_slot_id,
                                                 },
                                             );
@@ -1491,6 +1620,41 @@ pub async fn run_p2p_node(
 mod privacy_placement_tests {
     use super::*;
     use crate::workload::PrivacyProfile;
+
+    #[test]
+    fn only_explicit_demo_actions_use_the_demo_key_provider() {
+        assert!(NodeAction::DemoDeployTestApp.uses_demo_workload_key());
+        assert!(NodeAction::DemoDeployBotWithDb.uses_demo_workload_key());
+        assert!(NodeAction::DemoDeployAiJob.uses_demo_workload_key());
+        assert!(NodeAction::DemoFindTestApp.uses_demo_workload_key());
+        assert!(NodeAction::DemoGatewayProxy.uses_demo_workload_key());
+        assert!(!NodeAction::ListenOnly.uses_demo_workload_key());
+        assert!(!NodeAction::HostViaRelay.uses_demo_workload_key());
+    }
+
+    #[test]
+    fn a_missing_demo_key_is_an_error_and_never_uses_a_fallback() {
+        assert!(require_demo_workload_key(None).is_err());
+    }
+
+    #[test]
+    fn demo_rpc_namespace_is_rejected_by_production_nodes_and_is_opt_in() {
+        assert!(!deployment_allowed(&NodeAction::ListenOnly, WorkloadNamespace::Demo));
+        assert!(!deployment_allowed(&NodeAction::HostViaRelay, WorkloadNamespace::Demo));
+        assert!(deployment_allowed(&NodeAction::DemoDeployTestApp, WorkloadNamespace::Demo));
+        assert!(!deployment_allowed(&NodeAction::DemoDeployTestApp, WorkloadNamespace::Production));
+        assert!(deployment_allowed(&NodeAction::ListenOnly, WorkloadNamespace::Production));
+    }
+
+    #[test]
+    fn demo_dht_records_use_a_domain_separated_keyspace() {
+        let workload = workload(PrivacyProfile::Standard);
+        let production = workload_dht_record_key(&workload, WorkloadNamespace::Production);
+        let demo = workload_dht_record_key(&workload, WorkloadNamespace::Demo);
+        assert_eq!(production, workload.rendezvous_key);
+        assert_ne!(demo, production);
+        assert_eq!(demo.len(), 32);
+    }
 
     fn peer() -> PeerId {
         PeerId::from(Keypair::generate_ed25519().public())

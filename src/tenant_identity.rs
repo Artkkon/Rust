@@ -24,8 +24,12 @@ const WORKLOAD_AUTHORIZATION_DOMAIN: &[u8] = b"decentralhost:workload-authority-
 pub struct TenantId([u8; 32]);
 
 impl TenantId {
-    fn generate(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, &'static str> {
+    pub(crate) fn generate(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, &'static str> {
         Ok(Self(random_bytes(rng)?))
+    }
+
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 
     /// Return the identifier bytes for owner-controlled backup and recovery.
@@ -88,6 +92,17 @@ pub struct DeviceAuthorization {
 }
 
 impl DeviceAuthorization {
+    pub(crate) fn from_recovery_signature(
+        device_signing_public_key: [u8; 32],
+        root_signature: [u8; 64],
+    ) -> Self {
+        Self {
+            version: DEVICE_AUTHORIZATION_VERSION,
+            device_signing_public_key,
+            root_signature: root_signature.to_vec(),
+        }
+    }
+
     pub fn device_signing_public_key(&self) -> &[u8; 32] {
         &self.device_signing_public_key
     }
@@ -97,15 +112,22 @@ impl DeviceAuthorization {
     /// workload-scoped permissions are enforced by later protocol stages.
     pub fn verify(&self, owner: &TenantIdentityDescriptor) -> Result<(), &'static str> {
         owner.verify()?;
+        self.verify_with_root_public_key(owner.root_public_key())
+    }
+
+    pub(crate) fn verify_with_root_public_key(
+        &self,
+        root_public_key: &[u8; 32],
+    ) -> Result<(), &'static str> {
         if self.version != DEVICE_AUTHORIZATION_VERSION {
             return Err("unsupported device authorization version");
         }
         VerifyingKey::from_bytes(&self.device_signing_public_key)
             .map_err(|_| "invalid device signing public key")?;
-        if self.device_signing_public_key == *owner.root_public_key() {
+        if self.device_signing_public_key == *root_public_key {
             return Err("device signing key must be distinct from tenant root key");
         }
-        let root_key = VerifyingKey::from_bytes(owner.root_public_key())
+        let root_key = VerifyingKey::from_bytes(root_public_key)
             .map_err(|_| "invalid tenant root public key")?;
         let signature = Signature::from_slice(&self.root_signature)
             .map_err(|_| "invalid device authorization signature length")?;
@@ -270,7 +292,10 @@ fn descriptor_transcript(
     transcript
 }
 
-fn device_authorization_transcript(version: u32, device_signing_public_key: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn device_authorization_transcript(
+    version: u32,
+    device_signing_public_key: &[u8; 32],
+) -> Vec<u8> {
     let mut transcript = Vec::with_capacity(DEVICE_AUTHORIZATION_DOMAIN.len() + 4 + 32);
     transcript.extend_from_slice(DEVICE_AUTHORIZATION_DOMAIN);
     transcript.extend_from_slice(&version.to_be_bytes());
@@ -278,7 +303,7 @@ fn device_authorization_transcript(version: u32, device_signing_public_key: &[u8
     transcript
 }
 
-fn workload_authorization_transcript(
+pub(crate) fn workload_authorization_transcript(
     workload_id: &WorkloadId,
     canonical_operation: &[u8],
 ) -> Vec<u8> {
@@ -383,7 +408,10 @@ mod tests {
         let identity = TenantIdentity::generate().unwrap();
         let mut descriptor = identity.descriptor();
         descriptor.root_signature.pop();
-        assert_eq!(descriptor.verify(), Err("invalid tenant root signature length"));
+        assert_eq!(
+            descriptor.verify(),
+            Err("invalid tenant root signature length")
+        );
     }
 
     #[test]
@@ -391,18 +419,14 @@ mod tests {
         let tenant_id = TenantId([0x11; 32]);
         let root_public_key = [0x22; 32];
         let transcript = descriptor_transcript(1, &tenant_id, &root_public_key);
-        let expected_prefix =
-            b"decentralhost:tenant-identity-descriptor:v1\0\0\0\0\x01";
+        let expected_prefix = b"decentralhost:tenant-identity-descriptor:v1\0\0\0\0\x01";
 
         assert!(transcript.starts_with(expected_prefix));
         assert_eq!(
             &transcript[expected_prefix.len()..expected_prefix.len() + 32],
             &[0x11; 32]
         );
-        assert_eq!(
-            &transcript[expected_prefix.len() + 32..],
-            &[0x22; 32]
-        );
+        assert_eq!(&transcript[expected_prefix.len() + 32..], &[0x22; 32]);
         assert_eq!(transcript.len(), expected_prefix.len() + 64);
     }
 

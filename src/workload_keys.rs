@@ -152,7 +152,10 @@ mod tests {
         assert_eq!(first.key_epoch(), 1);
         assert!(first.workload_id() == first_id);
         assert!(second.workload_id() == second_id);
-        assert!(first.dek != second.dek);
+        assert!(
+            first.dek != second.dek,
+            "independent workload DEK check failed"
+        );
     }
 
     #[test]
@@ -165,8 +168,14 @@ mod tests {
         assert!(current.workload_id() == id);
         assert_eq!(current.key_epoch(), 2);
         assert_eq!(previous.key_epoch(), 1);
-        assert!(previous.dek == previous_bytes);
-        assert!(previous.dek != current.dek);
+        assert!(
+            previous.dek == previous_bytes,
+            "rotation did not preserve the prior DEK"
+        );
+        assert!(
+            previous.dek != current.dek,
+            "rotation did not create an independent DEK"
+        );
     }
 
     #[test]
@@ -190,7 +199,10 @@ mod tests {
             b"workload payload"
         );
         let previous_key = key.rotate().unwrap();
-        assert_eq!(previous_key.dek, previous);
+        assert!(
+            previous_key.dek == previous,
+            "rotation did not preserve the prior DEK"
+        );
         let rotated_cipher = ChaCha20Poly1305::new(key.as_bytes().into());
         assert!(rotated_cipher.decrypt(nonce, ciphertext.as_ref()).is_err());
         let previous_cipher = ChaCha20Poly1305::new(previous_key.as_bytes().into());
@@ -228,7 +240,10 @@ mod tests {
             key.rotate_with_rng(&mut FailingRng),
             Err("workload DEK generation failed")
         ));
-        assert_eq!(key.as_bytes(), &original_dek);
+        assert!(
+            key.as_bytes() == &original_dek,
+            "failed rotation changed the DEK"
+        );
         assert_eq!(key.key_epoch(), original_epoch);
     }
 }

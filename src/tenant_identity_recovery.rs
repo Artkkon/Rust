@@ -1,0 +1,728 @@
+//! Owner-side Tenant Recovery descriptor and scoped signing keys.
+//!
+//! This module is deliberately not called by node startup, P2P, or workload
+//! execution. It never returns a Tenant root private key or serializes secret
+//! material. Root signing keys exist only for the duration of one operation.
+
+use crate::tenant_derivation::{
+    derive_ed25519_private, derive_tenant_x25519_private, PURPOSE_DHOS,
+    ROLE_REPLICATION_AUTHORIZATION, ROLE_TENANT_ROOT, ROLE_WORKLOAD_AUTHORITY,
+};
+use crate::tenant_identity::{
+    device_authorization_transcript, DeviceAuthorization, TenantId, WorkloadId,
+};
+use crate::tenant_recovery::{RecoveryPassphrase, RecoveryPhrase, RecoverySeed};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use rand::rngs::OsRng;
+use rand::{CryptoRng, RngCore};
+use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519SecretKey};
+
+const BUNDLE_LEN: usize = 194;
+const CORE_LEN: usize = 114;
+const FORMAT_VERSION: u16 = 2;
+const DERIVATION_SCHEMA_VERSION: u16 = 1;
+const MNEMONIC_PROFILE_ID: u16 = 1;
+const ROOT_ALGORITHM_ID: u16 = 1;
+const ENCRYPTION_ALGORITHM_ID: u16 = 1;
+const MAX_HARDENED_INDEX: u32 = 0x8000_0000;
+const SIGNATURE_DOMAIN: &[u8] = b"DecentralHost/TenantRecoveryDescriptor/signature/v2\0";
+const FINGERPRINT_DOMAIN: &[u8] = b"DecentralHost/TenantRecoveryDescriptor/fingerprint/v2\0";
+const DERIVED_WORKLOAD_AUTHORIZATION_DOMAIN: &[u8] =
+    b"decentralhost:derived-workload-authority-authorization:v1\0";
+const REPLICATION_AUTHORIZATION_DOMAIN: &[u8] =
+    b"decentralhost:replication-authority-authorization:v1\0";
+
+/// Public, owner-controlled recovery descriptor. It contains no secret
+/// fields and intentionally has no serde or Debug implementation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TenantRecoveryBundleV2 {
+    tenant_slot: u32,
+    tenant_id: TenantId,
+    root_public_key: [u8; 32],
+    tenant_encryption_public_key: [u8; 32],
+    root_signature: [u8; 64],
+    fingerprint: [u8; 16],
+}
+
+impl TenantRecoveryBundleV2 {
+    /// Create a new identity descriptor. The Tenant ID is generated from the
+    /// operating system CSPRNG. The root private key is not retained.
+    pub fn create(
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+        tenant_slot: u32,
+    ) -> Result<Self, &'static str> {
+        let mut rng = OsRng;
+        Self::create_with_rng(phrase, passphrase, tenant_slot, &mut rng)
+    }
+
+    fn create_with_rng(
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+        tenant_slot: u32,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self, &'static str> {
+        validate_tenant_slot(tenant_slot)?;
+        let tenant_id = TenantId::generate(rng)?;
+        Self::create_with_tenant_id(phrase, passphrase, tenant_slot, tenant_id)
+    }
+
+    fn create_with_tenant_id(
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+        tenant_slot: u32,
+        tenant_id: TenantId,
+    ) -> Result<Self, &'static str> {
+        validate_tenant_slot(tenant_slot)?;
+        let seed = phrase.derive_seed(passphrase);
+        let root_key = derive_root_signing_key(seed.as_bytes(), tenant_slot)?;
+        let root_public_key = root_key.verifying_key().to_bytes();
+        let tenant_encryption_public_key =
+            derive_tenant_encryption_public_key(seed.as_bytes(), tenant_slot)?;
+        let core = core_bytes(
+            tenant_slot,
+            &tenant_id,
+            &root_public_key,
+            &tenant_encryption_public_key,
+        );
+        let transcript = signature_transcript(&core);
+        let root_signature = root_key.sign(&transcript).to_bytes();
+        let fingerprint = fingerprint(&core);
+        Ok(Self {
+            tenant_slot,
+            tenant_id,
+            root_public_key,
+            tenant_encryption_public_key,
+            root_signature,
+            fingerprint,
+        })
+    }
+
+    pub fn tenant_slot(&self) -> u32 {
+        self.tenant_slot
+    }
+
+    pub fn tenant_id(&self) -> TenantId {
+        self.tenant_id
+    }
+
+    pub fn root_public_key(&self) -> &[u8; 32] {
+        &self.root_public_key
+    }
+
+    pub fn tenant_encryption_public_key(&self) -> &[u8; 32] {
+        &self.tenant_encryption_public_key
+    }
+
+    pub fn fingerprint(&self) -> &[u8; 16] {
+        &self.fingerprint
+    }
+
+    /// Encode the canonical fixed-width DHTI v2 format.
+    pub fn to_bytes(&self) -> [u8; BUNDLE_LEN] {
+        let mut encoded = [0u8; BUNDLE_LEN];
+        encoded[..CORE_LEN].copy_from_slice(&core_bytes(
+            self.tenant_slot,
+            &self.tenant_id,
+            &self.root_public_key,
+            &self.tenant_encryption_public_key,
+        ));
+        encoded[114..178].copy_from_slice(&self.root_signature);
+        encoded[178..194].copy_from_slice(&self.fingerprint);
+        encoded
+    }
+
+    /// Parse and authenticate exactly one DHTI v2 bundle. Unknown versions,
+    /// algorithm identifiers, malformed signatures, and trailing data fail.
+    pub fn from_bytes(encoded: &[u8]) -> Result<Self, &'static str> {
+        if encoded.len() != BUNDLE_LEN {
+            return Err("invalid DHTI v2 bundle length");
+        }
+        if &encoded[..4] != b"DHTI" {
+            return Err("invalid DHTI v2 magic");
+        }
+        if read_u16(encoded, 4)? != FORMAT_VERSION {
+            return Err("unsupported DHTI bundle version");
+        }
+        if read_u16(encoded, 6)? != DERIVATION_SCHEMA_VERSION {
+            return Err("unsupported Tenant derivation schema");
+        }
+        if read_u16(encoded, 8)? != MNEMONIC_PROFILE_ID
+            || read_u16(encoded, 10)? != ROOT_ALGORITHM_ID
+            || read_u16(encoded, 12)? != ENCRYPTION_ALGORITHM_ID
+        {
+            return Err("unsupported DHTI v2 algorithm identifier");
+        }
+        let tenant_slot = read_u32(encoded, 14)?;
+        validate_tenant_slot(tenant_slot)?;
+        let tenant_id = TenantId::from_bytes(encoded[18..50].try_into().unwrap());
+        let root_public_key = encoded[50..82].try_into().unwrap();
+        let tenant_encryption_public_key = encoded[82..114].try_into().unwrap();
+        let root_signature = encoded[114..178].try_into().unwrap();
+        let fingerprint = encoded[178..194].try_into().unwrap();
+        let bundle = Self {
+            tenant_slot,
+            tenant_id,
+            root_public_key,
+            tenant_encryption_public_key,
+            root_signature,
+            fingerprint,
+        };
+        bundle.verify_integrity()?;
+        Ok(bundle)
+    }
+
+    /// Check the self-signature and public fingerprint. This validates
+    /// internal consistency only; trust must come from an owner-controlled
+    /// copy or successful mnemonic recovery comparison.
+    pub fn verify_integrity(&self) -> Result<(), &'static str> {
+        validate_tenant_slot(self.tenant_slot)?;
+        let core = core_bytes(
+            self.tenant_slot,
+            &self.tenant_id,
+            &self.root_public_key,
+            &self.tenant_encryption_public_key,
+        );
+        let expected_fingerprint = fingerprint(&core);
+        if self.fingerprint != expected_fingerprint {
+            return Err("DHTI v2 fingerprint mismatch");
+        }
+        let root = VerifyingKey::from_bytes(&self.root_public_key)
+            .map_err(|_| "invalid tenant root public key")?;
+        let signature = Signature::from_bytes(&self.root_signature);
+        root.verify_strict(&signature_transcript(&core), &signature)
+            .map_err(|_| "DHTI v2 root signature is invalid")
+    }
+
+    /// Confirm that a mnemonic and passphrase restore this exact descriptor.
+    /// Wrong passphrases are valid BIP-39 inputs but fail these public-key
+    /// comparisons. No private key leaves the method.
+    pub fn verify_recovery(
+        &self,
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+    ) -> Result<(), &'static str> {
+        self.checked_seed(phrase, passphrase).map(|_| ())
+    }
+
+    /// Use the recovered Tenant X25519 key only for a bounded owner-side
+    /// operation, such as opening/sealing a workload DEK HPKE envelope. The
+    /// private key is not returned and the owner key is dropped on return.
+    pub fn with_owner_encryption_key<T>(
+        &self,
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+        operation: impl FnOnce(&crate::workload_envelope::OwnerEncryptionKey) -> T,
+    ) -> Result<T, &'static str> {
+        let seed = self.checked_seed(phrase, passphrase)?;
+        let private = derive_tenant_x25519_private(seed.as_bytes(), self.tenant_slot)?;
+        let owner_key = crate::workload_envelope::OwnerEncryptionKey::from_private_bytes(&private)?;
+        if owner_key.public_key_bytes() != self.tenant_encryption_public_key {
+            return Err("recovery material does not match DHTI v2 descriptor");
+        }
+        Ok(operation(&owner_key))
+    }
+
+    /// Authorize an independently random device key using a short-lived root
+    /// signing key. The root private key is not returned or retained.
+    pub fn authorize_device(
+        &self,
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+        device_public_key: [u8; 32],
+    ) -> Result<DeviceAuthorization, &'static str> {
+        let seed = self.checked_seed(phrase, passphrase)?;
+        VerifyingKey::from_bytes(&device_public_key)
+            .map_err(|_| "invalid device signing public key")?;
+        if device_public_key == self.root_public_key {
+            return Err("device signing key must be distinct from tenant root key");
+        }
+        let root_key = derive_root_signing_key(seed.as_bytes(), self.tenant_slot)?;
+        let transcript = device_authorization_transcript(1, &device_public_key);
+        let signature = root_key.sign(&transcript).to_bytes();
+        Ok(DeviceAuthorization::from_recovery_signature(
+            device_public_key,
+            signature,
+        ))
+    }
+
+    /// Derive the workload-scoped authority signer for a Workload ID and key
+    /// epoch. It cannot expose or serialize its private key.
+    pub fn derive_workload_authority(
+        &self,
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+        workload_id: WorkloadId,
+        key_epoch: u32,
+    ) -> Result<WorkloadAuthoritySigner, &'static str> {
+        let seed = self.checked_seed(phrase, passphrase)?;
+        let key = derive_scoped_signing_key(
+            seed.as_bytes(),
+            self.tenant_slot,
+            ROLE_WORKLOAD_AUTHORITY,
+            &workload_id,
+            key_epoch,
+        )?;
+        Ok(WorkloadAuthoritySigner {
+            workload_id,
+            key_epoch,
+            key,
+        })
+    }
+
+    /// Derive the separate replication authorization signer for a workload
+    /// and replica epoch. This key is distinct from workload authority.
+    pub fn derive_replication_authority(
+        &self,
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+        workload_id: WorkloadId,
+        replica_epoch: u32,
+    ) -> Result<ReplicationAuthorizationSigner, &'static str> {
+        let seed = self.checked_seed(phrase, passphrase)?;
+        let key = derive_scoped_signing_key(
+            seed.as_bytes(),
+            self.tenant_slot,
+            ROLE_REPLICATION_AUTHORIZATION,
+            &workload_id,
+            replica_epoch,
+        )?;
+        Ok(ReplicationAuthorizationSigner {
+            workload_id,
+            replica_epoch,
+            key,
+        })
+    }
+
+    fn checked_seed(
+        &self,
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
+    ) -> Result<RecoverySeed, &'static str> {
+        self.verify_integrity()?;
+        let seed = phrase.derive_seed(passphrase);
+        let root = derive_root_signing_key(seed.as_bytes(), self.tenant_slot)?;
+        let root_matches = root.verifying_key().to_bytes() == self.root_public_key;
+        drop(root);
+        let encryption_matches =
+            derive_tenant_encryption_public_key(seed.as_bytes(), self.tenant_slot)?
+                == self.tenant_encryption_public_key;
+        if !root_matches || !encryption_matches {
+            return Err("recovery material does not match DHTI v2 descriptor");
+        }
+        Ok(seed)
+    }
+}
+
+/// Workload authority signing handle. The key stays private to this type and
+/// is zeroized by ed25519-dalek when dropped.
+pub struct WorkloadAuthoritySigner {
+    workload_id: WorkloadId,
+    key_epoch: u32,
+    key: SigningKey,
+}
+
+impl WorkloadAuthoritySigner {
+    pub fn public_key(&self) -> [u8; 32] {
+        self.key.verifying_key().to_bytes()
+    }
+
+    pub fn key_epoch(&self) -> u32 {
+        self.key_epoch
+    }
+
+    pub fn sign_authorization(&self, canonical_operation: &[u8]) -> Signature {
+        let mut transcript = Vec::with_capacity(
+            DERIVED_WORKLOAD_AUTHORIZATION_DOMAIN.len() + 32 + 4 + canonical_operation.len(),
+        );
+        transcript.extend_from_slice(DERIVED_WORKLOAD_AUTHORIZATION_DOMAIN);
+        transcript.extend_from_slice(self.workload_id.as_bytes());
+        transcript.extend_from_slice(&self.key_epoch.to_be_bytes());
+        transcript.extend_from_slice(canonical_operation);
+        self.key.sign(&transcript)
+    }
+
+    pub fn verify_authorization(
+        workload_id: &WorkloadId,
+        key_epoch: u32,
+        public_key: &[u8; 32],
+        canonical_operation: &[u8],
+        signature: &Signature,
+    ) -> Result<(), &'static str> {
+        let verifying_key =
+            VerifyingKey::from_bytes(public_key).map_err(|_| "invalid workload authority key")?;
+        let mut transcript = Vec::with_capacity(
+            DERIVED_WORKLOAD_AUTHORIZATION_DOMAIN.len() + 32 + 4 + canonical_operation.len(),
+        );
+        transcript.extend_from_slice(DERIVED_WORKLOAD_AUTHORIZATION_DOMAIN);
+        transcript.extend_from_slice(workload_id.as_bytes());
+        transcript.extend_from_slice(&key_epoch.to_be_bytes());
+        transcript.extend_from_slice(canonical_operation);
+        verifying_key
+            .verify_strict(&transcript, signature)
+            .map_err(|_| "workload authority signature is invalid")
+    }
+}
+
+/// Replication authorization signing handle with a distinct derivation role
+/// and signature domain.
+pub struct ReplicationAuthorizationSigner {
+    workload_id: WorkloadId,
+    replica_epoch: u32,
+    key: SigningKey,
+}
+
+impl ReplicationAuthorizationSigner {
+    pub fn public_key(&self) -> [u8; 32] {
+        self.key.verifying_key().to_bytes()
+    }
+
+    pub fn replica_epoch(&self) -> u32 {
+        self.replica_epoch
+    }
+
+    pub fn sign_authorization(&self, canonical_operation: &[u8]) -> Signature {
+        let mut transcript = Vec::with_capacity(
+            REPLICATION_AUTHORIZATION_DOMAIN.len() + 32 + 4 + canonical_operation.len(),
+        );
+        transcript.extend_from_slice(REPLICATION_AUTHORIZATION_DOMAIN);
+        transcript.extend_from_slice(self.workload_id.as_bytes());
+        transcript.extend_from_slice(&self.replica_epoch.to_be_bytes());
+        transcript.extend_from_slice(canonical_operation);
+        self.key.sign(&transcript)
+    }
+
+    pub fn verify_authorization(
+        workload_id: &WorkloadId,
+        replica_epoch: u32,
+        public_key: &[u8; 32],
+        canonical_operation: &[u8],
+        signature: &Signature,
+    ) -> Result<(), &'static str> {
+        let verifying_key = VerifyingKey::from_bytes(public_key)
+            .map_err(|_| "invalid replication authorization key")?;
+        let mut transcript = Vec::with_capacity(
+            REPLICATION_AUTHORIZATION_DOMAIN.len() + 32 + 4 + canonical_operation.len(),
+        );
+        transcript.extend_from_slice(REPLICATION_AUTHORIZATION_DOMAIN);
+        transcript.extend_from_slice(workload_id.as_bytes());
+        transcript.extend_from_slice(&replica_epoch.to_be_bytes());
+        transcript.extend_from_slice(canonical_operation);
+        verifying_key
+            .verify_strict(&transcript, signature)
+            .map_err(|_| "replication authorization signature is invalid")
+    }
+}
+
+fn validate_tenant_slot(slot: u32) -> Result<(), &'static str> {
+    if slot >= MAX_HARDENED_INDEX {
+        return Err("tenant slot is outside the supported range");
+    }
+    Ok(())
+}
+
+fn derive_root_signing_key(seed: &[u8; 64], tenant_slot: u32) -> Result<SigningKey, &'static str> {
+    let path = [PURPOSE_DHOS, tenant_slot, ROLE_TENANT_ROOT, 0];
+    let secret = derive_ed25519_private(seed, &path)?;
+    Ok(SigningKey::from_bytes(&secret))
+}
+
+fn derive_tenant_encryption_public_key(
+    seed: &[u8; 64],
+    tenant_slot: u32,
+) -> Result<[u8; 32], &'static str> {
+    let private = derive_tenant_x25519_private(seed, tenant_slot)?;
+    let secret = X25519SecretKey::from(*private);
+    Ok(X25519PublicKey::from(&secret).to_bytes())
+}
+
+fn derive_scoped_signing_key(
+    seed: &[u8; 64],
+    tenant_slot: u32,
+    role: u32,
+    workload_id: &WorkloadId,
+    epoch: u32,
+) -> Result<SigningKey, &'static str> {
+    validate_tenant_slot(tenant_slot)?;
+    if epoch >= MAX_HARDENED_INDEX {
+        return Err("key epoch is outside the supported range");
+    }
+    let mut path = Vec::with_capacity(20);
+    path.extend_from_slice(&[PURPOSE_DHOS, tenant_slot, role]);
+    for pair in workload_id.as_bytes().chunks_exact(2) {
+        path.push(u16::from_be_bytes([pair[0], pair[1]]) as u32);
+    }
+    path.push(epoch);
+    let secret = derive_ed25519_private(seed, &path)?;
+    Ok(SigningKey::from_bytes(&secret))
+}
+
+fn core_bytes(
+    tenant_slot: u32,
+    tenant_id: &TenantId,
+    root_public_key: &[u8; 32],
+    tenant_encryption_public_key: &[u8; 32],
+) -> [u8; CORE_LEN] {
+    let mut core = [0u8; CORE_LEN];
+    core[..4].copy_from_slice(b"DHTI");
+    core[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+    core[6..8].copy_from_slice(&DERIVATION_SCHEMA_VERSION.to_be_bytes());
+    core[8..10].copy_from_slice(&MNEMONIC_PROFILE_ID.to_be_bytes());
+    core[10..12].copy_from_slice(&ROOT_ALGORITHM_ID.to_be_bytes());
+    core[12..14].copy_from_slice(&ENCRYPTION_ALGORITHM_ID.to_be_bytes());
+    core[14..18].copy_from_slice(&tenant_slot.to_be_bytes());
+    core[18..50].copy_from_slice(tenant_id.as_bytes());
+    core[50..82].copy_from_slice(root_public_key);
+    core[82..114].copy_from_slice(tenant_encryption_public_key);
+    core
+}
+
+fn signature_transcript(core: &[u8; CORE_LEN]) -> Vec<u8> {
+    let mut transcript = Vec::with_capacity(SIGNATURE_DOMAIN.len() + CORE_LEN);
+    transcript.extend_from_slice(SIGNATURE_DOMAIN);
+    transcript.extend_from_slice(core);
+    transcript
+}
+
+fn fingerprint(core: &[u8; CORE_LEN]) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(FINGERPRINT_DOMAIN);
+    hasher.update(core);
+    let digest = hasher.finalize();
+    digest[..16].try_into().unwrap()
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, &'static str> {
+    let field: [u8; 2] = bytes
+        .get(offset..offset + 2)
+        .ok_or("truncated DHTI v2 field")?
+        .try_into()
+        .map_err(|_| "truncated DHTI v2 field")?;
+    Ok(u16::from_be_bytes(field))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, &'static str> {
+    let field: [u8; 4] = bytes
+        .get(offset..offset + 4)
+        .ok_or("truncated DHTI v2 field")?
+        .try_into()
+        .map_err(|_| "truncated DHTI v2 field")?;
+    Ok(u32::from_be_bytes(field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vector_recovery() -> (RecoveryPhrase, RecoveryPassphrase, TenantId) {
+        let phrase = format!("{} art", "abandon ".repeat(23).trim_end());
+        let phrase = RecoveryPhrase::parse(&phrase).unwrap();
+        let passphrase = RecoveryPassphrase::new("TREZOR".to_owned());
+        let tenant_id = TenantId::from_bytes(core::array::from_fn(|i| i as u8));
+        (phrase, passphrase, tenant_id)
+    }
+
+    #[test]
+    fn approved_golden_vector_matches_exact_dhti_signature_fingerprint_and_recovery() {
+        let (phrase, passphrase, tenant_id) = vector_recovery();
+        let bundle =
+            TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
+                .unwrap();
+        let expected = hex::decode(concat!(
+            "444854490002000100010001000100000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "b84fbe3c9a8ccf460438abc2316757dc5e6a114701b13e1473cbb124ba542aaf",
+            "a5b7b06b999919f6900d88802776bf84213bdb729c8f4351d91ffb6f3c172b42",
+            "d3f16eb149b0f7164c9e652bcb129a68502b71a19a2053c4a02298f95869278e0bd974e29364735d14c7085c9a31689d75b21a5e1b590b08b44b80d337b0b805",
+            "2353934ce7d0bd324c744bf846b369f4"
+        ))
+        .unwrap();
+        let encoded = bundle.to_bytes();
+        assert!(encoded.len() == BUNDLE_LEN, "DHTI v2 length mismatch");
+        assert!(
+            encoded.as_slice() == expected.as_slice(),
+            "DHTI v2 golden vector mismatch"
+        );
+        assert!(hex::encode(&bundle.root_signature) == "d3f16eb149b0f7164c9e652bcb129a68502b71a19a2053c4a02298f95869278e0bd974e29364735d14c7085c9a31689d75b21a5e1b590b08b44b80d337b0b805", "signature vector mismatch");
+        assert!(
+            hex::encode(bundle.fingerprint) == "2353934ce7d0bd324c744bf846b369f4",
+            "fingerprint vector mismatch"
+        );
+        let parsed = TenantRecoveryBundleV2::from_bytes(&encoded).unwrap();
+        assert!(parsed == bundle, "DHTI v2 round-trip mismatch");
+        assert!(
+            parsed.verify_recovery(&phrase, &passphrase).is_ok(),
+            "recovery vector mismatch"
+        );
+        let owner_encryption_public = parsed
+            .with_owner_encryption_key(&phrase, &passphrase, |key| key.public_key_bytes())
+            .unwrap();
+        assert!(
+            owner_encryption_public == *parsed.tenant_encryption_public_key(),
+            "HPKE owner key does not match DHTI v2 X25519 public key"
+        );
+
+        let workload_id = WorkloadId::from_bytes(core::array::from_fn(|i| i as u8));
+        let workload_authority = parsed
+            .derive_workload_authority(&phrase, &passphrase, workload_id, 0)
+            .unwrap();
+        assert!(
+            hex::encode(workload_authority.public_key())
+                == "45c84c44290225be80fa28a73c01c8825e08a6e82c77cda204479e8fcaee9795",
+            "workload authority public-key vector mismatch"
+        );
+        let replication_authority = parsed
+            .derive_replication_authority(&phrase, &passphrase, workload_id, 0)
+            .unwrap();
+        assert!(
+            hex::encode(replication_authority.public_key())
+                == "2569335abbab3271001dc9d03be0e86a6d969f292f69175bf867ce64a3397610",
+            "replication authority public-key vector mismatch"
+        );
+    }
+
+    #[test]
+    fn descriptor_recovery_rejects_wrong_passphrase_and_changed_descriptor() {
+        let (phrase, passphrase, tenant_id) = vector_recovery();
+        let bundle =
+            TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
+                .unwrap();
+        let wrong = RecoveryPassphrase::new("wrong".to_owned());
+        assert_eq!(
+            bundle.verify_recovery(&phrase, &wrong),
+            Err("recovery material does not match DHTI v2 descriptor")
+        );
+        let mut changed = bundle.to_bytes();
+        changed[18] ^= 1;
+        assert!(TenantRecoveryBundleV2::from_bytes(&changed).is_err());
+    }
+
+    #[test]
+    fn parser_rejects_bad_length_versions_algorithms_signature_and_fingerprint() {
+        let (phrase, passphrase, tenant_id) = vector_recovery();
+        let bundle =
+            TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
+                .unwrap();
+        let valid = bundle.to_bytes();
+        assert!(TenantRecoveryBundleV2::from_bytes(&valid[..valid.len() - 1]).is_err());
+        assert!(TenantRecoveryBundleV2::from_bytes(&[valid.as_slice(), &[0]].concat()).is_err());
+        for offset in [0usize, 4, 6, 8, 10, 12, 14, 50, 82, 114, 178] {
+            let mut altered = valid;
+            altered[offset] ^= 1;
+            assert!(TenantRecoveryBundleV2::from_bytes(&altered).is_err());
+        }
+        assert!(TenantRecoveryBundleV2::from_bytes(&[0u8; BUNDLE_LEN]).is_err());
+    }
+
+    #[test]
+    fn slots_and_scoped_key_roles_produce_distinct_public_keys() {
+        let (phrase, passphrase, tenant_id) = vector_recovery();
+        let slot_zero =
+            TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
+                .unwrap();
+        let slot_one =
+            TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 1, tenant_id)
+                .unwrap();
+        assert_ne!(slot_zero.root_public_key(), slot_one.root_public_key());
+        assert_ne!(
+            slot_zero.tenant_encryption_public_key(),
+            slot_one.tenant_encryption_public_key()
+        );
+        assert!(TenantRecoveryBundleV2::create_with_tenant_id(
+            &phrase,
+            &passphrase,
+            0x8000_0000,
+            tenant_id,
+        )
+        .is_err());
+
+        let workload_id = WorkloadId::from_bytes([0x01; 32]);
+        let other_id = WorkloadId::from_bytes([0x02; 32]);
+        let authority = slot_zero
+            .derive_workload_authority(&phrase, &passphrase, workload_id, 0)
+            .unwrap();
+        let same_authority = slot_zero
+            .derive_workload_authority(&phrase, &passphrase, workload_id, 0)
+            .unwrap();
+        let next_epoch = slot_zero
+            .derive_workload_authority(&phrase, &passphrase, workload_id, 1)
+            .unwrap();
+        let other_workload = slot_zero
+            .derive_workload_authority(&phrase, &passphrase, other_id, 0)
+            .unwrap();
+        let replication = slot_zero
+            .derive_replication_authority(&phrase, &passphrase, workload_id, 0)
+            .unwrap();
+        assert_eq!(authority.public_key(), same_authority.public_key());
+        assert_eq!(authority.key_epoch(), 0);
+        assert_ne!(authority.public_key(), next_epoch.public_key());
+        assert_ne!(authority.public_key(), other_workload.public_key());
+        assert_ne!(authority.public_key(), replication.public_key());
+        let operation = b"replica handoff";
+        let authority_signature = authority.sign_authorization(operation);
+        WorkloadAuthoritySigner::verify_authorization(
+            &workload_id,
+            0,
+            &authority.public_key(),
+            operation,
+            &authority_signature,
+        )
+        .unwrap();
+        assert!(WorkloadAuthoritySigner::verify_authorization(
+            &other_id,
+            0,
+            &authority.public_key(),
+            operation,
+            &authority_signature,
+        )
+        .is_err());
+        assert!(WorkloadAuthoritySigner::verify_authorization(
+            &workload_id,
+            1,
+            &authority.public_key(),
+            operation,
+            &authority_signature,
+        )
+        .is_err());
+        let replication_signature = replication.sign_authorization(operation);
+        ReplicationAuthorizationSigner::verify_authorization(
+            &workload_id,
+            0,
+            &replication.public_key(),
+            operation,
+            &replication_signature,
+        )
+        .unwrap();
+        assert!(ReplicationAuthorizationSigner::verify_authorization(
+            &workload_id,
+            1,
+            &replication.public_key(),
+            operation,
+            &replication_signature,
+        )
+        .is_err());
+        assert!(slot_zero
+            .derive_workload_authority(&phrase, &passphrase, workload_id, 0x8000_0000,)
+            .is_err());
+    }
+
+    #[test]
+    fn root_authorizes_random_device_key_without_exposing_root_private_key() {
+        use rand::rngs::OsRng;
+        let (phrase, passphrase, tenant_id) = vector_recovery();
+        let bundle =
+            TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
+                .unwrap();
+        let device = SigningKey::generate(&mut OsRng);
+        let authorization = bundle
+            .authorize_device(&phrase, &passphrase, device.verifying_key().to_bytes())
+            .unwrap();
+        authorization
+            .verify_with_root_public_key(bundle.root_public_key())
+            .unwrap();
+        assert_eq!(
+            authorization.device_signing_public_key(),
+            &device.verifying_key().to_bytes()
+        );
+    }
+}

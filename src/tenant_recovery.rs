@@ -1,12 +1,12 @@
 //! BIP-39 recovery phrase primitives.
 //!
-//! This module does not derive Tenant Identity keys or persist a recovery
-//! package. Those steps require a separately reviewed derivation scheme and
-//! owner-controlled storage design.
+//! This module owns BIP-39 recovery input. It deliberately exposes no seed,
+//! mnemonic Debug output, Clone, or serialization interface.
 
 use bip39::{Language, Mnemonic};
 use rand::rngs::OsRng;
 use rand::{CryptoRng, RngCore};
+use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 const RECOVERY_ENTROPY_LEN: usize = 32;
@@ -19,6 +19,52 @@ const RECOVERY_WORD_COUNT: usize = 24;
 /// messages.
 pub struct RecoveryPhrase {
     mnemonic: Mnemonic,
+}
+
+/// Owner-supplied optional BIP-39 passphrase. The string is moved into a
+/// zeroizing allocation and is never formatted or serialized by this type.
+pub struct RecoveryPassphrase {
+    value: Zeroizing<String>,
+}
+
+/// Zeroizing mnemonic copy for an explicit trusted backup ceremony. It has
+/// no Debug, Display, Clone, or serde implementation.
+pub struct RecoveryWords {
+    value: Zeroizing<String>,
+}
+
+impl RecoveryWords {
+    pub fn as_str(&self) -> &str {
+        self.value.as_str()
+    }
+}
+
+/// Internal BIP-39 seed wrapper. The raw seed is not directly formatable or
+/// serializable and is zeroized when dropped.
+pub(crate) struct RecoverySeed {
+    value: Zeroizing<[u8; 64]>,
+}
+
+impl RecoverySeed {
+    pub(crate) fn as_bytes(&self) -> &[u8; 64] {
+        &self.value
+    }
+}
+
+impl RecoveryPassphrase {
+    pub fn new(value: String) -> Self {
+        Self {
+            value: Zeroizing::new(value),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self::new(String::new())
+    }
+
+    fn normalized(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.value.nfkd().collect())
+    }
 }
 
 impl RecoveryPhrase {
@@ -42,15 +88,19 @@ impl RecoveryPhrase {
     /// Return a temporary owner-facing copy for the recovery ceremony.
     /// Callers should display it only in a trusted local interface and must
     /// not persist or log it automatically.
-    pub fn words_for_backup(&self) -> Zeroizing<String> {
-        Zeroizing::new(self.mnemonic.to_string())
+    pub fn words_for_backup(&self) -> RecoveryWords {
+        RecoveryWords {
+            value: Zeroizing::new(self.mnemonic.to_string()),
+        }
     }
 
-    /// Convert the phrase to the 64-byte BIP-39 seed. This seed is not itself
-    /// a DecentralHost signing key or encryption key; purpose-separated key
-    /// derivation remains a separate reviewed step.
-    pub fn to_bip39_seed(&self, passphrase: &str) -> Zeroizing<[u8; 64]> {
-        Zeroizing::new(self.mnemonic.to_seed(passphrase))
+    /// Derive the standard 64-byte BIP-39 seed for internal recovery use.
+    /// The returned secret has no Debug/Serialize API and is zeroized on drop.
+    pub(crate) fn derive_seed(&self, passphrase: &RecoveryPassphrase) -> RecoverySeed {
+        let normalized = passphrase.normalized();
+        RecoverySeed {
+            value: Zeroizing::new(self.mnemonic.to_seed_normalized(&normalized)),
+        }
     }
 
     fn generate_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, &'static str> {
@@ -95,8 +145,11 @@ mod tests {
     fn generation_returns_a_valid_24_word_phrase() {
         let generated = RecoveryPhrase::generate().unwrap();
         let words = generated.words_for_backup();
-        assert_eq!(words.split_whitespace().count(), RECOVERY_WORD_COUNT);
-        assert!(RecoveryPhrase::parse(&words).is_ok());
+        assert_eq!(
+            words.as_str().split_whitespace().count(),
+            RECOVERY_WORD_COUNT
+        );
+        assert!(RecoveryPhrase::parse(words.as_str()).is_ok());
     }
 
     #[test]
@@ -104,17 +157,43 @@ mod tests {
         let mnemonic = Mnemonic::from_entropy_in(Language::English, &[0u8; 32]).unwrap();
         let phrase = mnemonic.to_string();
         let expected_phrase = format!("{} art", "abandon ".repeat(23).trim_end());
-        assert_eq!(phrase, expected_phrase);
+        assert!(phrase == expected_phrase, "BIP-39 mnemonic vector mismatch");
 
         let recovery = RecoveryPhrase::parse(&phrase).unwrap();
-        assert_eq!(
-            hex::encode(recovery.to_bip39_seed("TREZOR").as_ref()),
-            concat!(
+        let passphrase = RecoveryPassphrase::new("TREZOR".to_owned());
+        let actual = recovery.derive_seed(&passphrase);
+        let expected = Zeroizing::new(
+            hex::decode(concat!(
                 "bda85446c68413707090a52022edd26a",
                 "1c9462295029f2e60cd7c4f2bbd30971",
                 "70af7a4d73245cafa9c3cca8d561a7c3",
                 "de6f5d4a10be8ed2a5e608d68f92fcc8"
-            )
+            ))
+            .unwrap(),
+        );
+        assert!(
+            actual.as_bytes().as_slice() == expected.as_slice(),
+            "BIP-39 seed vector mismatch"
+        );
+    }
+
+    #[test]
+    fn passphrase_is_nfkd_normalized_and_wrong_passphrases_are_valid_inputs() {
+        let recovery =
+            RecoveryPhrase::parse(&format!("{} art", "abandon ".repeat(23).trim_end())).unwrap();
+        let composed = RecoveryPassphrase::new("é".to_owned());
+        let decomposed = RecoveryPassphrase::new("e\u{301}".to_owned());
+        let wrong = RecoveryPassphrase::new("wrong".to_owned());
+        let first = recovery.derive_seed(&composed);
+        let second = recovery.derive_seed(&decomposed);
+        let different = recovery.derive_seed(&wrong);
+        assert!(
+            first.as_bytes() == second.as_bytes(),
+            "BIP-39 NFKD normalization mismatch"
+        );
+        assert!(
+            first.as_bytes() != different.as_bytes(),
+            "wrong passphrase must derive a different seed"
         );
     }
 

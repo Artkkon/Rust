@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+/// Local storage and protocol namespace for workloads. This value is not part
+/// of the encrypted workload payload; P2P request variants select it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkloadNamespace {
+    Production,
+    Demo,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ExecutionMode {
     OnDemandHttp,
@@ -156,13 +164,7 @@ impl SealedWorkload {
                 let mut s_nonce = [0u8; 12];
                 OsRng.fill_bytes(&mut s_nonce);
                 let enc_db = cipher
-                    .encrypt(
-                        Nonce::from_slice(&s_nonce),
-                        Payload {
-                            msg: db_bytes,
-                            aad,
-                        },
-                    )
+                    .encrypt(Nonce::from_slice(&s_nonce), Payload { msg: db_bytes, aad })
                     .map_err(|e| format!("Ошибка шифрования БД: {:?}", e))?;
                 (Some(s_nonce), Some(enc_db))
             }
@@ -263,20 +265,70 @@ impl SealedWorkload {
         }
     }
 
-    pub fn store_blindly_on_host(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let dir = Path::new("vault_slots");
+    pub fn store_blindly_on_host(
+        &self,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.store_in_namespace(WorkloadNamespace::Production)
+    }
+
+    pub(crate) fn store_demo_blindly_on_host(
+        &self,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.store_in_namespace(WorkloadNamespace::Demo)
+    }
+
+    pub(crate) fn stored_path(
+        blind_slot_id: &str,
+        namespace: WorkloadNamespace,
+    ) -> Result<std::path::PathBuf, &'static str> {
+        if blind_slot_id.len() != 64 || !blind_slot_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("invalid workload slot id");
+        }
+        let short_id = &blind_slot_id[..16];
+        let root = Path::new("vault_slots");
+        Ok(match namespace {
+            WorkloadNamespace::Production => root.join(format!("{short_id}.sealed")),
+            WorkloadNamespace::Demo => root.join("demo").join(format!("{blind_slot_id}.sealed")),
+        })
+    }
+
+    fn store_in_namespace(
+        &self,
+        namespace: WorkloadNamespace,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let file_path = Self::stored_path(&self.blind_slot_id, namespace)?;
+        let dir = file_path.parent().ok_or("invalid workload storage path")?;
         if !dir.exists() {
             fs::create_dir_all(dir)?;
         }
-        let file_path = format!("vault_slots/{}.sealed", &self.blind_slot_id[..16]);
         let serialized = serde_json::to_vec(self)?;
         fs::write(&file_path, serialized)?;
-        Ok(file_path)
+        Ok(file_path.to_string_lossy().into_owned())
     }
 }
 #[cfg(test)]
 mod privacy_profile_tests {
     use super::*;
+
+    #[test]
+    fn demo_and_production_storage_namespaces_are_distinct_and_slot_is_validated() {
+        let production = SealedWorkload::stored_path(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            WorkloadNamespace::Production,
+        )
+        .unwrap();
+        let demo = SealedWorkload::stored_path(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            WorkloadNamespace::Demo,
+        )
+        .unwrap();
+        assert_ne!(production, demo);
+        assert!(
+            SealedWorkload::stored_path("../../../../../../", WorkloadNamespace::Demo).is_err()
+        );
+        assert!(SealedWorkload::stored_path("short", WorkloadNamespace::Production).is_err());
+    }
 
     #[test]
     fn legacy_workload_defaults_to_standard_privacy() {
@@ -353,7 +405,8 @@ mod privacy_profile_tests {
             b"private workload",
             Some(b"private state"),
             64,
-        ).unwrap();
+        )
+        .unwrap();
         let encoded = serde_json::to_vec(&workload).unwrap();
         let decoded: SealedWorkload = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.privacy_profile, PrivacyProfile::Confidential);

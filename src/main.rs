@@ -1,4 +1,5 @@
 mod dashboard;
+mod demo_keys;
 mod economy;
 mod identity;
 mod host_offer_store;
@@ -11,7 +12,9 @@ mod runtime;
 mod telemetry;
 mod tee;
 mod tee_provider;
+mod tenant_derivation;
 mod tenant_identity;
+mod tenant_identity_recovery;
 mod tenant_recovery;
 mod workload;
 mod workload_envelope;
@@ -41,12 +44,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bootstrap = args.get(3).cloned();
         let action = match args.get(4).map(|s| s.as_str()) {
             Some("host-relay") => p2p::NodeAction::HostViaRelay,
-            Some("deploy") => p2p::NodeAction::DeployTestApp,
-            Some("deploy-bot") => p2p::NodeAction::DeployBotWithDb,
-            Some("deploy-ai") => p2p::NodeAction::DeployAiJob,
-            Some("find") => p2p::NodeAction::FindTestApp,
-            Some("gateway") => p2p::NodeAction::GatewayProxy,
-            _ => p2p::NodeAction::ListenOnly,
+            Some("demo-deploy") => p2p::NodeAction::DemoDeployTestApp,
+            Some("demo-deploy-bot") => p2p::NodeAction::DemoDeployBotWithDb,
+            Some("demo-deploy-ai") => p2p::NodeAction::DemoDeployAiJob,
+            Some("demo-find") => p2p::NodeAction::DemoFindTestApp,
+            Some("demo-gateway") => p2p::NodeAction::DemoGatewayProxy,
+            None => p2p::NodeAction::ListenOnly,
+            Some(action) => {
+                return Err(std::io::Error::other(format!("unknown P2P action: {action}")).into());
+            }
         };
         let legacy_key_file = format!("node_{}.key", port);
 
@@ -68,6 +74,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action).await;
     }
 
-    println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [deploy|deploy-bot|deploy-ai|find|gateway|host-relay]");
+    println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");
     Ok(())
 }
