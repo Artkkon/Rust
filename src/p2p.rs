@@ -709,7 +709,7 @@ pub async fn run_p2p_node(
                         println!("[RELAY-SERVER] Ретранслятор обслужил запрос: {:?}", event);
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
-                        request_response::Event::OutboundFailure { peer, request_id, error },
+                        request_response::Event::OutboundFailure { peer, request_id, error, .. },
                     )) => {
                         let is_policy_request = if let Some(pending) = pending_policy_peers.remove(&request_id) {
                             let (peer_status, error_code) = match &error {
