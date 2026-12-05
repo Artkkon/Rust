@@ -1,5 +1,6 @@
 use crate::economy::{HostOffer, ProtocolEconomicPolicy};
 use crate::host_offer_store::HostOfferStore;
+use crate::placement::HostCapacitySnapshot;
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::tee;
@@ -39,6 +40,7 @@ pub enum HostRpcRequest {
         new_encrypted_state: Vec<u8>,
     },
     PublishHostOffer(HostOffer),
+    PublishCapacity(HostCapacitySnapshot),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +65,9 @@ pub enum HostRpcResponse {
     },
     HostOfferAccepted {
         offer_version: u64,
+    },
+    CapacityAccepted {
+        reported_at_unix: u64,
     },
     Rejected(String),
 }
@@ -302,6 +307,21 @@ fn peer_attestation_priority(
     }
 }
 
+fn current_capacity_snapshot() -> HostCapacitySnapshot {
+    let resources = NodeResources::collect();
+    let reported_at_unix = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    HostCapacitySnapshot {
+        reported_at_unix,
+        cpu_cores: resources.cpu_cores,
+        available_ram_mb: resources.available_ram_mb,
+        available_disk_mb: resources.available_disk_mb,
+        available_vram_mb: resources.gpu.map(|gpu| gpu.available_vram_mb),
+    }
+}
+
 fn spawn_background_worker_if_needed(workload: &SealedWorkload) {
     let slot_short = &workload.blind_slot_id[..16];
     match &workload.capabilities.execution_mode {
@@ -443,6 +463,8 @@ pub async fn run_p2p_node(
     let mut control_cache: HashMap<String, (String, LocalControlResponse, Instant)> = HashMap::new();
     let mut control_cache_order: VecDeque<String> = VecDeque::new();
     let mut pending_host_offer_peers: HashMap<request_response::OutboundRequestId, PendingHostOfferPeer> = HashMap::new();
+    let mut remote_capacity: HashMap<PeerId, HostCapacitySnapshot> = HashMap::new();
+    let mut last_capacity_broadcast = Instant::now();
     let mut policy_peer_timeout = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(500),
         Duration::from_millis(500),
@@ -482,6 +504,17 @@ pub async fn run_p2p_node(
                         offer.offer_version,
                         connected_peers.len()
                     );
+                }
+                remote_capacity.retain(|_, snapshot| snapshot.is_fresh_at(now_unix));
+                if last_capacity_broadcast.elapsed() >= Duration::from_secs(30) {
+                    let snapshot = current_capacity_snapshot();
+                    for peer in connected_peers.iter().copied() {
+                        swarm.behaviour_mut().rpc.send_request(
+                            &peer,
+                            HostRpcRequest::PublishCapacity(snapshot.clone()),
+                        );
+                    }
+                    last_capacity_broadcast = Instant::now();
                 }
                 let expired: Vec<_> = pending_host_offer_peers
                     .iter()
@@ -651,6 +684,11 @@ pub async fn run_p2p_node(
                         } else {
                             Some(local_offer)
                         };
+                        let capacity_snapshot = current_capacity_snapshot();
+                        swarm.behaviour_mut().rpc.send_request(
+                            &peer_id,
+                            HostRpcRequest::PublishCapacity(capacity_snapshot),
+                        );
                         if let Some(local_offer) = local_offer {
                             swarm.behaviour_mut().rpc.send_request(
                                 &peer_id,
@@ -797,6 +835,7 @@ pub async fn run_p2p_node(
                         // libp2p request-response reports pending requests as OutboundFailure::ConnectionClosed.
                         // Keep correlation entries until that event (or the bounded local timeout) arrives.
                         connected_peers.remove(&peer_id);
+                        remote_capacity.remove(&peer_id);
                         admitted_peers.remove(&peer_id);
                         attested_peers.remove(&peer_id);
                         pending_deployments.remove(&peer_id);
@@ -900,6 +939,28 @@ pub async fn run_p2p_node(
                                 }
                                 Err(reason) => HostRpcResponse::Rejected(
                                     format!("Host offer rejected: {reason}")
+                                ),
+                            };
+                            let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
+                        }
+                        request_response::Message::Request {
+                            request: HostRpcRequest::PublishCapacity(snapshot),
+                            channel,
+                            ..
+                        } => {
+                            let now_unix = SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let response = match snapshot.validate_at(now_unix) {
+                                Ok(()) => {
+                                    remote_capacity.insert(peer, snapshot.clone());
+                                    HostRpcResponse::CapacityAccepted {
+                                        reported_at_unix: snapshot.reported_at_unix,
+                                    }
+                                }
+                                Err(reason) => HostRpcResponse::Rejected(
+                                    format!("Capacity advertisement rejected: {reason}")
                                 ),
                             };
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
@@ -1073,6 +1134,9 @@ pub async fn run_p2p_node(
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
                         request_response::Message::Response { request_id, response } => match response {
+                            HostRpcResponse::CapacityAccepted { reported_at_unix } => {
+                                println!("[PLACEMENT] Получен свежий снимок ресурсов от {} (timestamp={})", peer, reported_at_unix);
+                            }
                             HostRpcResponse::HostOfferAccepted { offer_version } => {
                                 if let Some(pending) = pending_host_offer_peers.remove(&request_id) {
                                     let accepted = offer_version == pending.offer_version;
