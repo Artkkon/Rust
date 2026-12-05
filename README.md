@@ -23,6 +23,18 @@ the 32 hexadecimal digits of the fingerprint saved with your trusted backup.
 On Windows use `.\dh-owner.exe` in PowerShell. A successful check exits
 with status zero. You can run this command without starting a hosting node.
 
+To check that your backup restores the keys in the descriptor, run this
+command on the owner’s computer with the independently saved fingerprint.
+
+```sh
+./dh-owner verify-recovery descriptor.bin --expect-fingerprint "$TRUSTED_FINGERPRINT"
+```
+
+After verifying the descriptor, the CLI prompts on the local terminal for the
+24 English words and the BIP-39 passphrase with input hidden. Press Enter at
+the passphrase prompt if the original passphrase was empty. Success confirms
+both the Ed25519 and X25519 public keys match the backup.
+
 ## Running a node
 
 ```bash

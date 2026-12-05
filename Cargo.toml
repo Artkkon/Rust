@@ -47,6 +47,7 @@ libp2p = { version = "0.54", features = [
     "macros",
     "ed25519"
 ] }
+rpassword = "7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

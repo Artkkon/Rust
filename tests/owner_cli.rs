@@ -21,5 +21,19 @@ fn verify_descriptor_checks_the_supplied_fingerprint() {
         assert!(output.stdout.is_empty());
     }
     assert!(!run(&["--expect-fingerprint"]).status.success());
+    for (args, error) in [
+        (vec![], "requires --expect-fingerprint"),
+        (vec!["--expect-fingerprint", "2353934ce7d0bd324c744bf846b369f5"], "does not match"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dh-owner"))
+            .arg("verify-recovery")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+        assert!(output.stdout.is_empty());
+    }
     std::fs::remove_file(path).unwrap();
 }
