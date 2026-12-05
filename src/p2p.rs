@@ -695,23 +695,8 @@ pub async fn run_p2p_node(
                         }
                     }
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
-                        let disconnected: Vec<_> = pending_policy_peers
-                            .iter()
-                            .filter_map(|(request_id, pending)| {
-                                (pending.peer_id == peer_id).then_some(request_id.clone())
-                            })
-                            .collect();
-                        for request_id in disconnected {
-                            if let Some(pending) = pending_policy_peers.remove(&request_id) {
-                                emit_policy_peer_outcome(
-                                    &pending.command_id,
-                                    &pending.peer_id,
-                                    "disconnected",
-                                    pending.policy_version,
-                                    Some("peer_disconnected".to_string()),
-                                );
-                            }
-                        }
+                        // libp2p request-response reports pending requests as OutboundFailure::ConnectionClosed.
+                        // Keep correlation entries until that event (or the bounded local timeout) arrives.
                         connected_peers.remove(&peer_id);
                         admitted_peers.remove(&peer_id);
                         attested_peers.remove(&peer_id);
