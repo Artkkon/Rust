@@ -23,6 +23,10 @@ struct ControlEvent {
     policy_version: Option<u64>,
     peers_targeted: Option<usize>,
     error_code: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    peer_status: Option<String>,
 }
 
 struct ManagedNode {
