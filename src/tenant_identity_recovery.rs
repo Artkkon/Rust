@@ -529,13 +529,7 @@ mod tests {
         let bundle =
             TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
                 .unwrap();
-        let expected = hex::decode(concat!(
-            "444854490002000100010001000100000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "b84fbe3c9a8ccf460438abc2316757dc5e6a114701b13e1473cbb124ba542aaf",
-            "a5b7b06b999919f6900d88802776bf84213bdb729c8f4351d91ffb6f3c172b42",
-            "d3f16eb149b0f7164c9e652bcb129a68502b71a19a2053c4a02298f95869278e0bd974e29364735d14c7085c9a31689d75b21a5e1b590b08b44b80d337b0b805",
-            "2353934ce7d0bd324c744bf846b369f4"
-        ))
+        let expected = hex::decode(include_str!("../tests/fixtures/dhti-v2.hex").trim())
         .unwrap();
         let encoded = bundle.to_bytes();
         assert!(encoded.len() == BUNDLE_LEN, "DHTI v2 length mismatch");
