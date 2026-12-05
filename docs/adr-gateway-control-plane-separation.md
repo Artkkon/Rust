@@ -1,20 +1,14 @@
 # ADR: Gateway Data-Plane and Management-Plane Separation
 
-Status: accepted; first parent-child control-pipe increment implemented, full management IPC and authorization remain incomplete.
+Status: accepted; public management routes are closed and a first parent-child control-pipe increment is implemented. Acknowledged command protocol and service-grade IPC remain incomplete.
 
 Date: 2026-12-05
 
 ## Context
 
-The current gateway in `src/p2p.rs` binds a single plain-HTTP listener to `0.0.0.0:8080`. That listener both serves workload HTTP and exposes the legacy management dashboard and state-changing routes:
+The current gateway in `src/p2p.rs` binds a single plain-HTTP listener to `0.0.0.0:8080`. That listener previously served workload HTTP and exposed legacy management routes. The management dashboard and state-changing routes have since been removed from the public listener and reserved paths return 404.
 
-- `/dashboard` renders host/owner/tenant information.
-- `/api/update-policy` mutates and signs the economic policy, then broadcasts it to peers.
-- `/api/deploy` constructs and dispatches a workload.
-
-The current handler parses only the first request line, does not enforce HTTP methods, does not authenticate management callers, and accepts state changes through GET query parameters. The dashboard forms submit GET requests. The listener's effective public reachability depends on firewall, NAT, and routing, but binding to all interfaces makes exposure possible.
-
-The Desktop Tauri application is a separate host console. Its current commands cover host telemetry, logs, and node start/stop; it does not yet provide an authenticated management IPC path for policy changes or workload deployment. It must not be described as an existing replacement for the Gateway dashboard.
+The public listener still uses a minimal HTTP parser and remains a prototype; route removal is not a claim that the complete gateway is production-secure.
 
 ## Decision
 
@@ -25,38 +19,84 @@ Separate the public workload data plane from the local management control plane.
 - The public listener serves only workload/application traffic.
 - It must not render host, owner, tenant, billing, node, or administrative dashboards.
 - It must not expose policy mutation, workload deployment, node configuration, or other management actions.
-- Management paths are reserved and return a non-revealing response (for example, 404 or 405); they must never fall through to workload execution.
-- The listener must continue to support the configured workload ingress behavior. Do not solve this issue by binding the shared public workload listener to loopback.
+- Management paths are reserved and return a non-revealing response; they must never fall through to workload execution.
+- Preserve configured workload ingress. Do not solve this issue by binding a shared workload listener to loopback.
 
 ### Management control plane
 
-- Management operations must use an authenticated local control channel, preferably Tauri-to-node IPC with OS-protected local permissions.
+- Management operations use an authenticated local control channel, preferably Tauri-to-node IPC with OS-protected local permissions.
 - A loopback TCP bind by itself is not authentication. Browser-originated requests, DNS rebinding, CSRF, local untrusted processes, and shared-user environments must be considered.
-- Until authenticated IPC is implemented and tested, sensitive management operations must fail closed rather than remain exposed through the public listener.
-- If a temporary local HTTP management surface is introduced, it requires strong per-process credentials, strict Host and Origin validation, CSRF protection, restrictive CORS, POST-only state changes, bounded request parsing, and explicit local-user threat analysis. Loopback-only binding alone is insufficient.
-- Tauri UI commands must be narrowly scoped and validate all inputs in the Rust backend. The node must independently authorize each operation; the UI is not a security boundary.
+- Sensitive management operations fail closed until authenticated IPC is present.
+- Tauri validates fields, but the node independently validates and authorizes every operation. The UI is not a security boundary.
 
-## Implementation update — 2026-12-05
-
-The first remediation increment is now present in the working branch:
+## Implemented first increment
 
 - The public Gateway reserves `/dashboard`, `/api/update-policy`, and `/api/deploy`; these paths return 404 and do not reach workload execution.
-- The Desktop process starts the node with an inherited stdin pipe. This creates no TCP listener and exposes no new network port; only the parent process retains the writable pipe handle.
-- The node reads newline-delimited, size-bounded JSON control messages from stdin. The initial command set contains only `update_policy`.
-- The Tauri backend validates the allowed policy keys, duplicate keys, numeric values, and fee ceiling before writing a command. The node independently validates the message shape and policy parameters, then signs the updated policy using its local node signing key.
-- The Desktop Settings view now exposes the tariff policy fields and reports that the command was handed to the node; it does not claim that remote peers accepted the update.
-- Workload deployment is deliberately not exposed through this control channel yet. The existing query builder creates a demo WASM workload and uses a hard-coded test tenant key; wiring that into a production host UI would be misleading and unsafe.
+- The Desktop process starts the node with an inherited stdin pipe. This creates no TCP listener and exposes no new network port.
+- The node reads newline-delimited, size-bounded JSON control messages from stdin. The only enabled command is `update_policy`.
+- Both Tauri and the node validate the policy query. The node signs an accepted local policy update with its node signing key and broadcasts it to currently connected peers.
+- The Desktop UI reports only that the command was handed to the node. It does not claim that the node applied it or that remote peers accepted it.
+- Workload deployment remains disabled. The legacy query builder creates a demo WASM workload and uses a hard-coded test tenant key; it is not suitable for production deployment.
 
-This inherited-pipe transport is a first parent-child IPC step, not the final IPC design for a persistent daemon/service. It relies on the OS process handle boundary and the trusted bundled Tauri frontend. It does not yet provide a separately ACL-protected named pipe / Unix domain socket, cross-user access policy, a response/acknowledgement protocol, or service lifecycle independent of the GUI. Those are required before the node is converted into a persistent service.
+The inherited pipe is a parent-child prototype, not final IPC for a persistent service. It has no separate ACL-protected Windows named pipe / Unix domain socket, cross-user access policy, acknowledgement protocol, durable audit log, or service lifecycle independent of the GUI.
+
+## Required acknowledged command protocol
+
+The next control-channel increment must distinguish transport delivery from execution and remote propagation. A successful write to stdin is not proof that the node applied a command.
+
+### Request envelope
+
+Every command must carry:
+- `protocol_version`: explicit integer version.
+- `command_id`: cryptographically random, globally unique identifier generated by the Desktop client.
+- `command`: allow-listed command name.
+- `payload`: command-specific, strictly validated object.
+
+The node must reject unknown fields, unsupported protocol versions, malformed IDs, oversized frames, and unknown commands. The ID is an idempotency key, not an authorization credential.
+
+### Response envelope
+
+The node returns one bounded, newline-delimited response for each syntactically valid request:
+- `command_id`: exact request identifier.
+- `status`: one of `rejected`, `applied_locally`, or `accepted_for_propagation`.
+- `result`: minimal command-specific result, such as the resulting policy version and number of connected peers targeted.
+- `error_code`: stable machine-readable code on rejection; do not expose secrets or stack traces.
+
+A response must be emitted only after the stated state transition has actually occurred. Parse/validation failures with a recoverable command ID should receive a rejection response; malformed frames without a trustworthy ID are logged as protocol errors and must not mutate state.
+
+### Idempotency and replay handling
+
+- Keep a bounded, time-limited cache of recently completed command IDs and their response envelopes.
+- A repeated ID with the same canonical request returns the prior result without reapplying the operation.
+- Reuse of an ID with a different request is rejected.
+- Cache eviction must be bounded and deterministic. The protocol must document that the initial in-memory cache does not survive process restart; durable deduplication is required before commands with irreversible financial or deployment effects are enabled.
+- Never treat command IDs as proof of owner identity or tenant authorization.
+
+### Remote peer outcomes
+
+For a policy broadcast, report the following as distinct facts:
+1. The local policy was applied and signed.
+2. A request was sent to each specific connected peer.
+3. Each peer returned `PolicyAccepted`, returned `Rejected`, timed out, or disconnected before a response.
+
+The aggregate result must not imply unanimous acceptance when some peers are pending, unreachable, or rejected. Correlate each libp2p outbound request ID with the originating command ID and peer ID. Remove pending entries on response, timeout, and connection closure. A late response must not be attributed to a different command.
+
+The first acknowledged implementation may report `applied_locally` plus `peers_targeted`; until per-peer correlation is implemented, it must explicitly say that remote acceptance is not yet confirmed.
+
+### Audit events and UI
+
+- Record command submitted, node accepted/rejected, local application result, and peer outcomes as separate events.
+- Include timestamp, command ID, actor context available from the trusted Desktop process, result code, and policy version where relevant.
+- Do not log private payloads, credentials, signing keys, tenant content, or unnecessary peer metadata.
+- The UI must label a successful pipe write as `sent`, not `applied`; it must display node acknowledgement separately.
+- A local audit log is diagnostic evidence, not tamper-proof non-repudiation. Protect file permissions and define retention before production.
 
 ## HTTP and request-handling requirements
 
-- Use a maintained HTTP implementation rather than extending the current one-read, 2048-byte first-line parser.
-- Enforce request methods and content types. State-changing operations must never use GET.
-- Parse bounded request bodies, reject malformed or ambiguous requests, and apply request timeouts and concurrency limits.
-- Add security headers appropriate to the served content.
+- Replace the current one-read, 2048-byte first-line parser with a maintained HTTP implementation before production exposure.
+- Enforce methods and content types. State-changing operations must never use GET.
+- Bound request bodies, reject malformed or ambiguous requests, and apply request timeouts and concurrency limits.
 - Do not trust query parameters, Host, Origin, Referer, or client-supplied identity as authentication.
-- Escape/encode redirects and dashboard notices; do not interpolate untrusted values into HTML.
 - Keep workload routes isolated from reserved management paths.
 
 ## Authorization model
@@ -64,33 +104,33 @@ This inherited-pipe transport is a first parent-child IPC step, not the final IP
 - Separate operator/host-owner permissions from tenant deployment permissions.
 - Policy changes require an authorized owner context.
 - Workload deployment requires an authorized tenant context and, once payments are implemented, a valid deployment authorization.
-- Every management action must be auditable without logging secrets, raw credentials, or unnecessary tenant metadata.
-- Authorization decisions must be enforced in the node/control plane, not only in the Desktop frontend.
+- Authorization decisions are enforced in the node/control plane, not only in the Desktop frontend.
+- Financial/payment state is not exposed to DHON relays.
 
 ## Migration plan
 
-1. Add regression tests that prove public workload routing cannot reach management handlers.
-2. Remove dashboard and management route handling from the public listener; reserve those paths.
-3. Preserve public workload HTTP on its configured interface and verify it still works.
-4. Extend the parent-child control pipe with explicit acknowledgements, command IDs, replay/idempotency handling, and bounded request/response framing.
-5. Add OS-specific ACL-protected IPC for the future Windows service/Linux daemon lifecycle; do not reuse the inherited pipe as a cross-user service endpoint.
-6. Implement production workload deployment only after tenant identity, signed manifests, authorization, and placement policy are connected; do not expose the demo workload builder.
-7. Add security tests for IPC access boundaries, malformed/oversized requests, command authorization, route confusion, and privilege separation.
+1. Keep regression tests proving public workload routing cannot reach management handlers.
+2. Implement request IDs, response framing, local acknowledgements, and bounded idempotency.
+3. Add per-peer request correlation and explicit accepted/rejected/timeout outcomes.
+4. Add a protected audit event stream and UI presentation that distinguishes sent, applied, and propagated.
+5. Add OS-specific ACL-protected IPC for the future Windows service/Linux daemon; do not reuse inherited stdin as a cross-user service endpoint.
+6. Implement production workload deployment only after tenant identity, signed manifests, authorization, and placement enforcement are connected.
+7. Add security tests for IPC access boundaries, malformed/oversized frames, replay, command authorization, route confusion, and privilege separation.
 
 ## Acceptance criteria
 
 - An unauthenticated remote client cannot read management dashboards or invoke management actions through the public workload listener.
 - Public workload routes continue to function as configured.
 - Reserved management paths cannot fall through to workload execution.
-- Management actions are unavailable until an authenticated local control channel is present.
-- Windows and Linux IPC permission tests pass.
-- State-changing management operations are authorized server-side and are not triggered by GET.
-- The legacy management dashboard is not claimed to be protected merely because it binds to loopback.
-- CI includes route-isolation and authorization regression tests.
+- A pipe write is never presented as proof of command application.
+- Every valid command receives a correlated acknowledgement, and duplicate IDs cannot repeat a mutation.
+- Remote peer outcomes are reported individually; partial propagation is not reported as unanimous success.
+- Windows and Linux IPC permission tests pass before service-grade IPC is declared ready.
+- The minimal HTTP parser and inherited pipe are not described as production-ready.
 
 ## Explicit non-goals
 
-- This ADR does not claim that the Gateway has been fixed.
-- This ADR does not claim that the current Tauri application already has secure management IPC.
+- This ADR does not claim that the Gateway is production-secure.
+- This ADR does not claim that current Tauri IPC is suitable for a persistent cross-user service.
 - This ADR does not authorize exposing a management dashboard on a public interface.
-- This ADR does not change the workload's public ingress policy or imply that all hosted workloads should be private.
+- This ADR does not imply that all hosted workloads should have private ingress.
