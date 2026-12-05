@@ -999,7 +999,7 @@ pub async fn run_p2p_node(
                                         new_encrypted_state,
                                     ) {
                                         let _ = workload.store_blindly_on_host();
-                                        let offer_snapshot = host_offer_state.lock().unwrap().clone();
+                                        let offer_snapshot = host_offer_store.local_offer();
                                         let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
                                         let receipt = ServiceReceipt::issue(
                                             &signing_key_arc,
@@ -1045,7 +1045,7 @@ pub async fn run_p2p_node(
                                 .and_then(|bytes| serde_json::from_slice::<SealedWorkload>(&bytes).ok())
                             {
                                 Some(workload) => {
-                                    let offer_snapshot = host_offer_state.lock().unwrap().clone();
+                                    let offer_snapshot = host_offer_store.local_offer();
                                         let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
                                     let receipt = ServiceReceipt::issue(
                                         &signing_key_arc,
