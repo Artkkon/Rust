@@ -1,6 +1,6 @@
 # ADR: Gateway Data-Plane and Management-Plane Separation
 
-Status: accepted; public management routes are closed and a versioned parent-child command/acknowledgement increment is implemented. Per-peer outcome correlation and service-grade IPC remain incomplete.
+Status: accepted; public management routes are closed, local command acknowledgements and first-pass per-peer policy outcome correlation are implemented. Durable audit and service-grade IPC remain incomplete.
 
 Date: 2026-12-05
 
@@ -127,7 +127,7 @@ The first acknowledged implementation may report `applied_locally` plus `peers_t
 
 1. Keep regression tests proving public workload routing cannot reach management handlers.
 2. Implement request IDs, response framing, local acknowledgements, and bounded idempotency.
-3. Add per-peer request correlation and explicit accepted/rejected/timeout outcomes.
+3. ~~Add per-peer request correlation and explicit accepted/rejected/timeout outcomes.~~ Implemented as an in-memory first increment; add durable outcome retention and recovery before production.
 4. Add a protected audit event stream and UI presentation that distinguishes sent, applied, and propagated.
 5. Add OS-specific ACL-protected IPC for the future Windows service/Linux daemon; do not reuse inherited stdin as a cross-user service endpoint.
 6. Implement production workload deployment only after tenant identity, signed manifests, authorization, and placement enforcement are connected.
