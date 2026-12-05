@@ -203,7 +203,7 @@ fn validate_host_offer_query(query: &str) -> Result<(), String> {
     for pair in query.split('&') {
         let (key, value) = pair
             .split_once('=')
-            .ok_or("Every policy parameter must use key=value syntax")?;
+            .ok_or("Every host-offer parameter must use key=value syntax")?;
         if value.is_empty() || !seen.insert(key) {
             return Err("Policy parameters must be non-empty and unique".to_string());
         }
@@ -211,7 +211,7 @@ fn validate_host_offer_query(query: &str) -> Result<(), String> {
             "storage" | "bw" | "ram" | "vram" | "gpu_sec" => {
                 value.parse::<u64>().map_err(|_| "Price parameters must be unsigned integers")?;
             }
-            _ => return Err(format!("Unsupported policy parameter: {key}")),
+            _ => return Err(format!("Unsupported host-offer parameter: {key}")),
         }
     }
     Ok(())
@@ -529,7 +529,7 @@ pub async fn run_p2p_node(
                                                 None,
                                             );
                                         }
-                                        eprintln!("[LOCAL-CONTROL] Локально применена тарифная политика v{}", version);
+                                        eprintln!("[LOCAL-CONTROL] Локально применено предложение хоста v{}", version);
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "applied_locally".to_string(),
@@ -1172,7 +1172,7 @@ pub async fn run_p2p_node(
                                         pending.offer_version,
                                         Some("remote_peer_rejected".to_string()),
                                     );
-                                    eprintln!("[ECONOMY] Пир {} отклонил тарифную политику: {}", peer, reason);
+                                    eprintln!("[ECONOMY] Пир {} отклонил предложение хоста: {}", peer, reason);
                                 } else {
                                     eprintln!("[FAILOVER] Реплика отклонила запрос: {}", reason);
                                     if let Some(next_peer) = failover_replicas.pop_front() {
@@ -1331,7 +1331,7 @@ mod privacy_placement_tests {
     }
 
     #[test]
-    fn local_policy_query_rejects_unknown_duplicate_and_out_of_range_fields() {
+    fn host_offer_query_rejects_unknown_duplicate_and_invalid_fields() {
         assert!(validate_host_offer_query("storage=10&bw=20").is_ok());
         assert!(validate_host_offer_query("fee_bps=5001").is_err());
         assert!(validate_host_offer_query("storage=10&storage=20").is_err());
