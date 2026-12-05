@@ -216,3 +216,9 @@ The listener also serves the tenant's hosted HTTP workload. Changing the entire 
 7. Test Windows and Linux firewall/bind behavior, IPv4 and IPv6 loopback, and confirm the public workload endpoint still works after separation.
 
 No code change is made in this audit update. The route separation must be implemented as a focused security change after mapping the full public workload routing contract and adding regression tests.
+
+## Remediation decision record
+
+The required remediation direction is now specified in [Gateway Data-Plane and Management-Plane Separation ADR](adr-gateway-control-plane-separation.md). It supersedes any interpretation that changing the shared listener to loopback alone is a sufficient fix: the public workload endpoint must remain available according to workload policy, while management actions move behind authenticated local IPC. Until that control channel exists, management operations must fail closed and must not remain exposed through the public listener.
+
+This is a design decision only. No gateway code has been changed by this documentation update.
