@@ -285,6 +285,10 @@ fn ensure_absolute(path: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
+pub(crate) fn node_state_directory() -> Result<PathBuf, String> {
+    state_directory()
+}
+
 fn state_directory() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
@@ -311,7 +315,7 @@ fn state_directory() -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-fn set_private_directory_permissions(path: &Path) -> Result<(), String> {
+pub(crate) fn set_private_directory_permissions(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("cannot restrict node state directory permissions: {error}"))
@@ -323,7 +327,7 @@ fn set_private_directory_permissions(_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn set_private_file_options(options: &mut OpenOptions) {
+pub(crate) fn set_private_file_options(options: &mut OpenOptions) {
     use std::os::unix::fs::OpenOptionsExt;
     options.mode(0o600);
 }
@@ -332,7 +336,7 @@ fn set_private_file_options(options: &mut OpenOptions) {
 fn set_private_file_options(_options: &mut OpenOptions) {}
 
 #[cfg(unix)]
-fn sync_state_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn sync_state_directory(path: &Path) -> Result<(), String> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("host offer store committed but directory sync failed: {error}"))
@@ -344,7 +348,7 @@ fn sync_state_directory(_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::rename(source, destination)
 }
 
