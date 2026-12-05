@@ -278,6 +278,64 @@ mod tests {
     }
 
     #[test]
+    fn rejects_candidates_that_have_not_passed_admission() {
+        let mut unadmitted = candidate("unadmitted", 1, false);
+        unadmitted.admitted = false;
+        let result = select_host(
+            &request(PrivacyProfile::Standard),
+            vec![unadmitted],
+            &ProtocolEconomicPolicy::default(),
+            10_001,
+        );
+        assert_eq!(result.decision, None);
+        assert_eq!(result.rejected[0].1, PlacementRejection::NotAdmitted);
+    }
+
+    #[test]
+    fn rejects_insufficient_disk_and_vram() {
+        let mut low_disk = candidate("low-disk", 1, false);
+        low_disk.capacity.available_disk_mb = 0;
+        let mut low_vram = candidate("low-vram", 1, false);
+        low_vram.capacity.available_vram_mb = Some(1_535);
+        let mut req = request(PrivacyProfile::Standard);
+        req.required_vram_mb = 1_024;
+        let result = select_host(
+            &req,
+            vec![low_disk, low_vram],
+            &ProtocolEconomicPolicy::default(),
+            10_001,
+        );
+        assert_eq!(result.decision, None);
+        assert!(result.rejected.contains(&("low-disk".into(), PlacementRejection::InsufficientDisk)));
+        assert!(result.rejected.contains(&("low-vram".into(), PlacementRejection::InsufficientVram)));
+    }
+
+    #[test]
+    fn uses_peer_id_as_stable_tie_breaker() {
+        let result = select_host(
+            &request(PrivacyProfile::Standard),
+            vec![candidate("peer-z", 10, false), candidate("peer-a", 10, false)],
+            &ProtocolEconomicPolicy::default(),
+            10_001,
+        );
+        assert_eq!(result.decision.unwrap().peer_id, "peer-a");
+    }
+
+    #[test]
+    fn rejects_expired_host_offer() {
+        let mut expired = candidate("expired", 1, false);
+        expired.offer.expires_at_unix = 10_000;
+        let result = select_host(
+            &request(PrivacyProfile::Standard),
+            vec![expired],
+            &ProtocolEconomicPolicy::default(),
+            10_001,
+        );
+        assert_eq!(result.decision, None);
+        assert_eq!(result.rejected[0].1, PlacementRejection::OfferUnavailable);
+    }
+
+    #[test]
     fn enforces_budget_limit() {
         let mut req = request(PrivacyProfile::Standard);
         req.max_total_cost = Some(1);
