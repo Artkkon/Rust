@@ -433,6 +433,49 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+
+    #[test]
+    fn expired_remote_offers_are_pruned_on_restart() {
+        let dir = test_dir();
+        let peer = "12D3KooWExpiredPublisher";
+        {
+            let mut store = HostOfferStore::open(dir.clone()).unwrap();
+            let offer = HostOffer::new_default(unix_now());
+            assert_eq!(store.store_remote_offer(peer, offer, unix_now()), Ok(1));
+        }
+        let state_path = dir.join("host-offers.json");
+        let mut state: PersistedState =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        state.remote_offers.get_mut(peer).unwrap().expires_at_unix = unix_now().saturating_sub(1);
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        {
+            let store = HostOfferStore::open(dir.clone()).unwrap();
+            assert!(store.remote_offers().is_empty());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expired_local_offer_is_renewed_without_resetting_version() {
+        let dir = test_dir();
+        {
+            let _store = HostOfferStore::open(dir.clone()).unwrap();
+        }
+        let state_path = dir.join("host-offers.json");
+        let mut state: PersistedState =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        state.local_offer.offer_version = 7;
+        state.local_offer.issued_at_unix = unix_now().saturating_sub(7_200);
+        state.local_offer.expires_at_unix = unix_now().saturating_sub(1);
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        {
+            let store = HostOfferStore::open(dir.clone()).unwrap();
+            assert_eq!(store.local_offer().offer_version, 8);
+            assert!(store.local_offer().expires_at_unix > unix_now());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn corrupt_store_fails_closed_instead_of_resetting_version() {
         let dir = test_dir();
