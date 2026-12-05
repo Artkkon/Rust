@@ -10,7 +10,7 @@ use crate::host_offer_store::{
     atomic_replace, node_state_directory, set_private_directory_permissions,
     set_private_file_options, sync_state_directory,
 };
-use crate::replica_scheduler::{ReplicaMember, ReplicaSet, ReplicaState};
+use crate::replica_scheduler::{HandoffPlan, ReplicaMember, ReplicaSet, ReplicaState};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -164,11 +164,34 @@ impl ReplicaSetStore {
         self.commit(next)
     }
 
-    /// Atomically advance a product's local writer epoch and change its PRIMARY.
+    /// Revalidate a scheduler handoff plan and persist the new local writer epoch.
     ///
-    /// This compare-and-swap is serialized by this node-local process lock and
-    /// atomic file replacement. It is not a cross-node CAS or consensus protocol.
-    pub fn compare_and_swap_writer(
+    /// This is still only a node-local CAS; it does not fence a remote database.
+    pub fn commit_handoff(
+        &mut self,
+        product_id: &str,
+        plan: &HandoffPlan,
+        next_set: ReplicaSet,
+    ) -> Result<(), String> {
+        let current = self.state.replica_sets.get(product_id)
+            .ok_or_else(|| "replica_set_not_found".to_string())?;
+        if !plan.is_current_for(current) {
+            return Err("stale_or_invalid_handoff_plan".to_string());
+        }
+        if plan.new_writer_epoch != next_set.writer_epoch {
+            return Err("handoff_epoch_mismatch".to_string());
+        }
+        let next_primary = next_set.members.iter()
+            .find(|member| member.state == ReplicaState::Primary)
+            .ok_or_else(|| "next_primary_missing".to_string())?;
+        if next_primary.peer_id != plan.new_primary_peer_id {
+            return Err("handoff_candidate_mismatch".to_string());
+        }
+        self.compare_and_swap_writer(product_id, plan.expected_writer_epoch, next_set)
+    }
+
+    /// Local compare-and-swap primitive. Not a distributed authority.
+    fn compare_and_swap_writer(
         &mut self,
         product_id: &str,
         expected_epoch: u64,
@@ -194,6 +217,12 @@ impl ReplicaSetStore {
             .ok_or_else(|| "next_primary_missing".to_string())?;
         if old_primary.peer_id == new_primary.peer_id {
             return Err("writer_identity_unchanged".to_string());
+        }
+        if !new_primary.admitted || !new_primary.healthy || !new_primary.capacity_available {
+            return Err("next_primary_not_ready".to_string());
+        }
+        if new_primary.applied_seq < old_primary.applied_seq {
+            return Err("next_primary_behind_current_writer".to_string());
         }
 
         let mut next = clone_state(&self.state);
@@ -355,7 +384,12 @@ mod tests {
         {
             let mut store = ReplicaSetStore::open(dir.clone()).unwrap();
             store.create("product-1", initial_set()).unwrap();
-            store.compare_and_swap_writer("product-1", 1, promoted_set()).unwrap();
+            let plan = crate::replica_scheduler::plan_handoff(
+                &initial_set(),
+                "host-b",
+                crate::replica_scheduler::HandoffPolicy { require_attestation: true },
+            ).unwrap();
+            store.commit_handoff("product-1", &plan, promoted_set()).unwrap();
         }
         {
             let store = ReplicaSetStore::open(dir.clone()).unwrap();
@@ -369,7 +403,12 @@ mod tests {
         let dir = test_dir();
         let mut store = ReplicaSetStore::open(dir.clone()).unwrap();
         store.create("product-1", initial_set()).unwrap();
-        store.compare_and_swap_writer("product-1", 1, promoted_set()).unwrap();
+        let plan = crate::replica_scheduler::plan_handoff(
+            &initial_set(),
+            "host-b",
+            crate::replica_scheduler::HandoffPolicy { require_attestation: true },
+        ).unwrap();
+        store.commit_handoff("product-1", &plan, promoted_set()).unwrap();
         assert_eq!(
             store.compare_and_swap_writer("product-1", 1, promoted_set()),
             Err("stale_writer_epoch".to_string())
