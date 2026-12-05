@@ -1,4 +1,3 @@
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,45 +27,52 @@ impl Default for EconomicPolicy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedEconomicPolicy {
-    pub policy: EconomicPolicy,
-    pub owner_pubkey_hex: String,
-    pub signature_hex: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostOffer {
+    pub offer_version: u64,
+    pub price_per_mb_storage: u64,
+    pub price_per_mb_bandwidth: u64,
+    pub price_per_mb_ram: u64,
+    pub price_per_mb_vram: u64,
+    pub price_per_gpu_second: u64,
+    pub issued_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub workload_capabilities: Vec<String>,
+    pub privacy_capabilities: Vec<String>,
 }
 
-impl SignedEconomicPolicy {
-    pub fn sign(policy: EconomicPolicy, owner_key: &SigningKey) -> Result<Self, String> {
-        let payload = serde_json::to_vec(&policy).map_err(|e| e.to_string())?;
-        let signature = owner_key.sign(&payload);
-        Ok(Self {
-            policy,
-            owner_pubkey_hex: hex::encode(owner_key.verifying_key().to_bytes()),
-            signature_hex: hex::encode(signature.to_bytes()),
-        })
+impl HostOffer {
+    pub const MAX_LIFETIME_SECS: u64 = 24 * 60 * 60;
+
+    pub fn from_local_policy(policy: &EconomicPolicy, now_unix: u64) -> Self {
+        Self {
+            offer_version: policy.policy_version,
+            price_per_mb_storage: policy.price_per_mb_storage,
+            price_per_mb_bandwidth: policy.price_per_mb_bandwidth,
+            price_per_mb_ram: policy.price_per_mb_ram,
+            price_per_mb_vram: policy.price_per_mb_vram,
+            price_per_gpu_second: policy.price_per_gpu_second,
+            issued_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(60 * 60),
+            workload_capabilities: Vec::new(),
+            privacy_capabilities: Vec::new(),
+        }
     }
 
-    pub fn verify(&self) -> bool {
-        let Ok(pk_bytes) = hex::decode(&self.owner_pubkey_hex) else {
-            return false;
-        };
-        let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
-            return false;
-        };
-        let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
-            return false;
-        };
-        let Ok(sig_bytes) = hex::decode(&self.signature_hex) else {
-            return false;
-        };
-        let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
-            return false;
-        };
-        let signature = Signature::from_bytes(&sig_arr);
-        let Ok(payload) = serde_json::to_vec(&self.policy) else {
-            return false;
-        };
-        verifying_key.verify(&payload, &signature).is_ok()
+    pub fn validate_at(&self, now_unix: u64) -> Result<(), &'static str> {
+        if self.offer_version == 0 {
+            return Err("invalid_offer_version");
+        }
+        if self.issued_at_unix > now_unix.saturating_add(60) {
+            return Err("offer_issued_in_future");
+        }
+        if self.expires_at_unix <= self.issued_at_unix
+            || self.expires_at_unix <= now_unix
+            || self.expires_at_unix.saturating_sub(self.issued_at_unix) > Self::MAX_LIFETIME_SECS
+        {
+            return Err("offer_expired_or_invalid_lifetime");
+        }
+        Ok(())
     }
 }
 
@@ -80,6 +86,24 @@ pub struct BillingSplit {
 }
 
 impl EconomicPolicy {
+    pub fn update_host_rates(
+        &mut self,
+        storage_price: u64,
+        bandwidth_price: u64,
+        ram_price: u64,
+        vram_price: u64,
+        gpu_sec_price: u64,
+    ) -> Result<(), String> {
+        self.price_per_mb_storage = storage_price;
+        self.price_per_mb_bandwidth = bandwidth_price;
+        self.price_per_mb_ram = ram_price;
+        self.price_per_mb_vram = vram_price;
+        self.price_per_gpu_second = gpu_sec_price;
+        self.policy_version = self.policy_version.checked_add(1)
+            .ok_or_else(|| "Host offer version exhausted".to_string())?;
+        Ok(())
+    }
+
     pub fn update_rates(
         &mut self,
         storage_price: u64,
