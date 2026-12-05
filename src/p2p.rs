@@ -1,6 +1,6 @@
 use crate::economy::{HostOffer, ProtocolEconomicPolicy};
 use crate::host_offer_store::HostOfferStore;
-use crate::placement::HostCapacitySnapshot;
+use crate::placement::{select_host, HostCapacitySnapshot, PlacementCandidate, PlacementRequest};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::tee;
@@ -19,7 +19,7 @@ use libp2p::{
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -307,6 +307,47 @@ fn peer_attestation_priority(
     }
 }
 
+fn select_placement_peer(
+    workload: &SealedWorkload,
+    connected_peers: &HashSet<PeerId>,
+    remote_offers: &BTreeMap<String, HostOffer>,
+    remote_capacity: &HashMap<PeerId, HostCapacitySnapshot>,
+    admitted_peers: &HashSet<PeerId>,
+    attested_peers: &HashSet<PeerId>,
+    excluded_peers: &HashSet<PeerId>,
+    protocol_policy: &ProtocolEconomicPolicy,
+    now_unix: u64,
+) -> Option<PeerId> {
+    let candidates = connected_peers.iter().filter_map(|peer| {
+        if excluded_peers.contains(peer) {
+            return None;
+        }
+        let peer_id = peer.to_string();
+        let offer = remote_offers.get(&peer_id)?.clone();
+        let capacity = remote_capacity.get(peer)?.clone();
+        Some(PlacementCandidate {
+            peer_id,
+            offer,
+            capacity,
+            admitted: admitted_peers.contains(peer),
+            attested: attested_peers.contains(peer),
+        })
+    });
+    let request = PlacementRequest {
+        privacy_profile: workload.privacy_profile,
+        allow_unattested_fallback: false,
+        required_ram_mb: workload.memory_limit_mb,
+        required_vram_mb: workload.capabilities.required_vram_mb,
+        payload_bytes: workload.ciphertext.len(),
+        max_total_cost: None,
+    };
+    let evaluation = select_host(&request, candidates, protocol_policy, now_unix);
+    let selected = evaluation.decision?;
+    connected_peers.iter()
+        .find(|peer| peer.to_string() == selected.peer_id)
+        .cloned()
+}
+
 fn current_capacity_snapshot() -> HostCapacitySnapshot {
     let resources = NodeResources::collect();
     let reported_at_unix = SystemTime::now()
@@ -452,7 +493,9 @@ pub async fn run_p2p_node(
     let challenge_store = tee::AttestationChallengeStore::new();
     let mut admitted_peers: HashSet<PeerId> = HashSet::new();
     let mut attested_peers: HashSet<PeerId> = HashSet::new();
-    let mut pending_deployments: HashMap<PeerId, Vec<SealedWorkload>> = HashMap::new();
+    let mut pending_placement: Option<SealedWorkload> = None;
+    let mut placement_in_flight: Option<PeerId> = None;
+    let mut placement_excluded_peers: HashSet<PeerId> = HashSet::new();
     let mut action_triggered = false;
     let mut relay_listening = false;
     let mut pending_fetch_peers: HashSet<PeerId> = HashSet::new();
@@ -506,6 +549,30 @@ pub async fn run_p2p_node(
                     );
                 }
                 remote_capacity.retain(|_, snapshot| snapshot.is_fresh_at(now_unix));
+                if placement_in_flight.is_none() {
+                    if let Some(workload) = pending_placement.as_ref() {
+                        let remote_offers = host_offer_store.remote_offers();
+                        let policy = protocol_policy_state.lock().unwrap().clone();
+                        if let Some(target) = select_placement_peer(
+                            workload,
+                            &connected_peers,
+                            &remote_offers,
+                            &remote_capacity,
+                            &admitted_peers,
+                            &attested_peers,
+                            &placement_excluded_peers,
+                            &policy,
+                            now_unix,
+                        ) {
+                            println!("[PLACEMENT] Выбран хост {} по offer, capacity, admission, privacy и цене", target);
+                            swarm.behaviour_mut().rpc.send_request(
+                                &target,
+                                HostRpcRequest::DeploySealed(workload.clone()),
+                            );
+                            placement_in_flight = Some(target);
+                        }
+                    }
+                }
                 if last_capacity_broadcast.elapsed() >= Duration::from_secs(30) {
                     let snapshot = current_capacity_snapshot();
                     for peer in connected_peers.iter().copied() {
@@ -820,15 +887,8 @@ pub async fn run_p2p_node(
                                 sealed.replication_factor,
                                 &sealed.blind_slot_id[..16]
                             );
-                            if peer_can_host_workload(&sealed, &peer_id, tee_policy, &admitted_peers, &attested_peers) {
-                                swarm
-                                    .behaviour_mut()
-                                    .rpc
-                                    .send_request(&peer_id, HostRpcRequest::DeploySealed(sealed));
-                            } else {
-                                pending_deployments.entry(peer_id).or_default().push(sealed);
-                                println!("[TEE] Запуск workload для {} ожидает admission handshake", peer_id);
-                            }
+                            pending_placement = Some(sealed);
+                            println!("[PLACEMENT] Workload поставлен в очередь: ожидаем актуальные HostOffer, capacity и admission от кандидатов");
                         }
                     }
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
@@ -838,7 +898,10 @@ pub async fn run_p2p_node(
                         remote_capacity.remove(&peer_id);
                         admitted_peers.remove(&peer_id);
                         attested_peers.remove(&peer_id);
-                        pending_deployments.remove(&peer_id);
+                        if placement_in_flight.as_ref() == Some(&peer_id) {
+                            placement_in_flight = None;
+                            placement_excluded_peers.insert(peer_id);
+                        }
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::RelayClient(event)) => {
                         println!("[RELAY-CLIENT] Событие ретрансляции: {:?}", event);
@@ -867,6 +930,11 @@ pub async fn run_p2p_node(
                             false
                         };
                         if !is_host_offer_request {
+                            if placement_in_flight.as_ref() == Some(&peer) {
+                                placement_in_flight = None;
+                                placement_excluded_peers.insert(peer);
+                                eprintln!("[PLACEMENT] Хост {} недоступен; будет выбран следующий кандидат", peer);
+                            }
                             eprintln!(
                                 "[FAILOVER] Ошибка связи с репликой {} ({:?}). Пробуем следующую реплику...",
                                 peer, error
@@ -1180,35 +1248,30 @@ pub async fn run_p2p_node(
                                         } else {
                                             attested_peers.remove(&peer);
                                         }
-                                        if let Some(workloads) = pending_deployments.remove(&peer) {
-                                            let mut still_pending = Vec::new();
-                                            for workload in workloads {
-                                                if peer_can_host_workload(
-                                                    &workload,
-                                                    &peer,
-                                                    tee_policy,
-                                                    &admitted_peers,
-                                                    &attested_peers,
-                                                ) {
-                                                    swarm.behaviour_mut().rpc.send_request(
-                                                        &peer,
-                                                        HostRpcRequest::DeploySealed(workload),
-                                                    );
-                                                } else {
-                                                    still_pending.push(workload);
-                                                }
-                                            }
-                                            if !still_pending.is_empty() {
-                                                pending_deployments.insert(peer, still_pending);
-                                            }
-                                        }
+
                                     }
                                     Err(reason) => {
                                         admitted_peers.remove(&peer);
                                         attested_peers.remove(&peer);
-                                        pending_deployments.remove(&peer);
                                         eprintln!("[TEE] Узел {} отклонён политикой {:?}: {}", peer, tee_policy, reason);
                                     }
+                                }
+                            }
+                            HostRpcResponse::Deployed { blind_slot_id, stored_bytes, receipt } => {
+                                if placement_in_flight.as_ref() == Some(&peer) {
+                                    placement_in_flight = None;
+                                    pending_placement = None;
+                                    placement_excluded_peers.clear();
+                                    println!("[PLACEMENT] Workload {}... размещён на {} ({} байт, стоимость {})", &blind_slot_id[..blind_slot_id.len().min(16)], peer, stored_bytes, receipt.billing.total_cost);
+                                }
+                            }
+                            HostRpcResponse::Rejected(reason) => {
+                                if placement_in_flight.as_ref() == Some(&peer) {
+                                    placement_in_flight = None;
+                                    placement_excluded_peers.insert(peer);
+                                    eprintln!("[PLACEMENT] Хост отклонил deployment: {}; оцениваем следующего кандидата", reason);
+                                } else {
+                                    println!("[P2P] Запрос отклонён пиром {}: {}", peer, reason);
                                 }
                             }
                             HostRpcResponse::WorkloadData {
