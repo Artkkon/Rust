@@ -1,3 +1,4 @@
+use crate::dashboard::{apply_policy_query, build_workload_from_query};
 use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
@@ -76,6 +77,20 @@ pub struct HostingBehaviour {
     pub relay_client: relay::client::Behaviour,
     pub dcutr: dcutr::Behaviour,
     pub autonat: autonat::Behaviour,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum LocalControlCommand {
+    UpdatePolicy { query: String },
+    DeployWorkload { query: String },
+}
+
+fn parse_local_control_command(line: &str) -> Result<LocalControlCommand, String> {
+    if line.len() > 4096 {
+        return Err("Local control message exceeds 4096 bytes".to_string());
+    }
+    serde_json::from_str(line).map_err(|error| format!("Invalid local control message: {error}"))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -283,9 +298,71 @@ pub async fn run_p2p_node(
     let mut pending_fetch_peers: HashSet<PeerId> = HashSet::new();
     let mut failover_replicas: VecDeque<PeerId> = VecDeque::new();
     let mut gateway_bound = false;
+    let mut control_lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut control_stdin_open = true;
 
     loop {
         tokio::select! {
+            control_line = control_lines.next_line(), if control_stdin_open => {
+                match control_line {
+                    Ok(Some(line)) => match parse_local_control_command(&line) {
+                        Ok(LocalControlCommand::UpdatePolicy { query }) => {
+                            match apply_policy_query(&query, &policy_state, &signing_key_arc) {
+                                Some(signed_policy) => {
+                                    let version = signed_policy.policy.policy_version;
+                                    for peer in connected_peers.iter().copied() {
+                                        swarm.behaviour_mut().rpc.send_request(
+                                            &peer,
+                                            HostRpcRequest::BroadcastEconomicPolicy(signed_policy.clone()),
+                                        );
+                                    }
+                                    println!("[LOCAL-CONTROL] Тарифная политика обновлена до версии {}", version);
+                                }
+                                None => eprintln!("[LOCAL-CONTROL] Отклонено некорректное обновление тарифной политики"),
+                            }
+                        }
+                        Ok(LocalControlCommand::DeployWorkload { query }) => {
+                            match build_workload_from_query(&query) {
+                                Ok(workload) => {
+                                    let mut scheduled = 0usize;
+                                    for peer in connected_peers.iter().copied() {
+                                        if peer_can_host_workload(
+                                            &workload,
+                                            &peer,
+                                            tee_policy,
+                                            &admitted_peers,
+                                            &attested_peers,
+                                        ) {
+                                            swarm.behaviour_mut().rpc.send_request(
+                                                &peer,
+                                                HostRpcRequest::DeploySealed(workload.clone()),
+                                            );
+                                        } else {
+                                            pending_deployments.entry(peer).or_default().push(workload.clone());
+                                        }
+                                        scheduled += 1;
+                                    }
+                                    println!(
+                                        "[LOCAL-CONTROL] Workload {} обработан; узлов в очереди/отправке: {}",
+                                        &workload.blind_slot_id[..16.min(workload.blind_slot_id.len())],
+                                        scheduled
+                                    );
+                                    if scheduled == 0 {
+                                        eprintln!("[LOCAL-CONTROL] Нет подключённых узлов для размещения workload");
+                                    }
+                                }
+                                Err(error) => eprintln!("[LOCAL-CONTROL] Не удалось создать workload: {}", error),
+                            }
+                        }
+                        Err(error) => eprintln!("[LOCAL-CONTROL] {}", error),
+                    },
+                    Ok(None) => control_stdin_open = false,
+                    Err(error) => {
+                        eprintln!("[LOCAL-CONTROL] Ошибка чтения управляющего канала: {}", error);
+                        control_stdin_open = false;
+                    }
+                }
+            }
             event = swarm.select_next_some() => {
                 match event {
                     SwarmEvent::NewListenAddr { address, .. } => {
@@ -961,6 +1038,20 @@ mod privacy_placement_tests {
             encrypted_state: None,
             memory_limit_mb: 64,
         }
+    }
+
+    #[test]
+    fn local_control_accepts_only_known_command_shapes() {
+        assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=250"}"#).is_ok());
+        assert!(parse_local_control_command(r#"{"command":"deploy_workload","query":"profile=bot&privacy=preferred"}"#).is_ok());
+        assert!(parse_local_control_command(r#"{"command":"shutdown"}"#).is_err());
+        assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=1","extra":true}"#).is_err());
+    }
+
+    #[test]
+    fn local_control_rejects_oversized_messages() {
+        let oversized = format!(r#"{{"command":"update_policy","query":"{}"}}"#, "x".repeat(4100));
+        assert!(parse_local_control_command(&oversized).is_err());
     }
 
     #[test]
