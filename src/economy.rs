@@ -34,6 +34,14 @@ impl HostOffer {
         }
     }
 
+    pub fn renew(&mut self, now_unix: u64) -> Result<(), String> {
+        self.offer_version = self.offer_version.checked_add(1)
+            .ok_or_else(|| "Host offer version exhausted".to_string())?;
+        self.issued_at_unix = now_unix;
+        self.expires_at_unix = now_unix.saturating_add(Self::DEFAULT_LIFETIME_SECS);
+        Ok(())
+    }
+
     pub fn update_prices(
         &mut self,
         storage_price: u64,
@@ -183,6 +191,16 @@ mod tests {
         let mut offer = HostOffer::new_default(1_000);
         offer.workload_capabilities.push("x".repeat(65));
         assert_eq!(offer.validate_at(1_001), Err("invalid_offer_capabilities"));
+    }
+
+    #[test]
+    fn host_offer_renewal_advances_version_and_expiry() {
+        let mut offer = HostOffer::new_default(1_000);
+        assert!(offer.renew(2_000).is_ok());
+        assert_eq!(offer.offer_version, 2);
+        assert_eq!(offer.issued_at_unix, 2_000);
+        assert_eq!(offer.expires_at_unix, 2_000 + 3_600);
+        assert!(offer.validate_at(2_001).is_ok());
     }
 
     #[test]
