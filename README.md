@@ -10,6 +10,19 @@ Decentralized workload hosting built with Rust, libp2p and Wasmtime.
 - Host resource telemetry and signed service receipts.
 - CPU TEE admission policy foundation (see below).
 
+## Checking a tenant recovery descriptor
+
+Extract the release archive on the owner’s computer. Run the included
+`dh-owner` from the extracted directory, using the public DHTI v2 file and
+the 32 hexadecimal digits of the fingerprint saved with your trusted backup.
+
+```sh
+./dh-owner verify-descriptor descriptor.bin --expect-fingerprint "$TRUSTED_FINGERPRINT"
+```
+
+On Windows use `.\dh-owner.exe` in PowerShell. A successful check exits
+with status zero. You can run this command without starting a hosting node.
+
 ## Running a node
 
 ```bash
