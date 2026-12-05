@@ -35,7 +35,7 @@ Separate the public workload data plane from the local management control plane.
 - The Desktop process starts the node with an inherited stdin pipe. This creates no TCP listener and exposes no new network port.
 - The node reads newline-delimited, size-bounded JSON control messages from stdin. The only enabled command is `update_policy`.
 - Both Tauri and the node validate the policy query. The node signs an accepted local policy update with its node signing key and broadcasts it to currently connected peers.
-- The Desktop UI reports only that the command was handed to the node. It does not claim that the node applied it or that remote peers accepted it.
+- The Desktop UI distinguishes command submission from the node's local acknowledgement. It does not claim that remote peers accepted the update.
 - Workload deployment remains disabled. The legacy query builder creates a demo WASM workload and uses a hard-coded test tenant key; it is not suitable for production deployment.
 
 The inherited pipe is a parent-child prototype, not final IPC for a persistent service. It has no separate ACL-protected Windows named pipe / Unix domain socket, cross-user access policy, durable audit log, or service lifecycle independent of the GUI.
@@ -48,7 +48,7 @@ The inherited pipe is a parent-child prototype, not final IPC for a persistent s
 - Desktop reads stdout on a dedicated background thread, correlates responses by command ID, and exposes a bounded in-memory event queue to the UI.
 - The UI distinguishes command sent from node acknowledgement. On local application it displays the policy version and number of peers targeted, and explicitly states that remote peer acceptance has not yet been confirmed.
 - The node keeps a bounded 256-entry in-memory idempotency cache. A repeated ID with the same protocol version, command, and query returns the previous response; reuse with different content is rejected. This cache is lost on restart and is not sufficient for irreversible operations.
-- The response queue is bounded to 128 events and is in-memory only. A lost/evicted event can leave the UI without a displayed acknowledgement; it must not be interpreted as success.
+- The response queue is bounded to 128 events and is in-memory only. Desktop reads it without destructive dequeue so an acknowledgement arriving just before the UI registers its pending command is not lost. Events are deduplicated in the UI; queue eviction or process restart can still remove an event, and absence of an acknowledgement must not be interpreted as success.
 - This increment does not correlate libp2p outbound request IDs with command IDs and does not report per-peer acceptance, rejection, timeout, or disconnect outcomes. `peers_targeted` means only that requests were submitted to currently connected peers.
 - No deployment command was added. Workload deployment remains disabled pending tenant authorization and signed manifests.
 
