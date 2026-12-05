@@ -1,5 +1,5 @@
-use crate::dashboard::apply_host_offer_query;
 use crate::economy::{HostOffer, ProtocolEconomicPolicy};
+use crate::host_offer_store::HostOfferStore;
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
 use crate::tee;
@@ -164,6 +164,7 @@ struct PendingHostOfferPeer {
     deadline: Instant,
 }
 
+#[cfg(test)]
 fn store_host_offer(
     offers: &mut HashMap<PeerId, HostOffer>,
     authenticated_publisher: PeerId,
@@ -186,6 +187,33 @@ fn store_host_offer(
             Ok(version)
         }
     }
+}
+
+fn update_host_offer_from_query(
+    store: &mut HostOfferStore,
+    query: &str,
+) -> Result<HostOffer, String> {
+    validate_host_offer_query(query)?;
+    let current = store.local_offer();
+    let value = |key: &str, fallback: u64| -> Result<u64, String> {
+        query
+            .split('&')
+            .find_map(|pair| pair.split_once('=').filter(|(name, _)| *name == key).map(|(_, value)| value))
+            .map(|value| value.parse::<u64>().map_err(|_| format!("invalid {key} value")))
+            .unwrap_or(Ok(fallback))
+    };
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    store.update_local_prices(
+        value("storage", current.price_per_mb_storage)?,
+        value("bw", current.price_per_mb_bandwidth)?,
+        value("ram", current.price_per_mb_ram)?,
+        value("vram", current.price_per_mb_vram)?,
+        value("gpu_sec", current.price_per_gpu_second)?,
+        now,
+    )
 }
 
 fn parse_local_control_command(line: &str) -> Result<LocalControlCommand, String> {
@@ -315,7 +343,8 @@ pub async fn run_p2p_node(
     let local_peer_id = PeerId::from(keypair.public());
     let ws_port = listen_port + 1000;
 
-    let host_offer = HostOffer::default();
+    let mut host_offer_store = HostOfferStore::open_default().map_err(std::io::Error::other)?;
+    let host_offer = host_offer_store.local_offer();
     let mut protocol_policy = ProtocolEconomicPolicy::default();
     if let Ok(fee_env) = std::env::var("PROTOCOL_FEE_BPS") {
         if let Ok(bps) = fee_env.parse::<u16>() {
@@ -330,7 +359,6 @@ pub async fn run_p2p_node(
         (protocol_policy.protocol_fee_bps as f64) / 100.0,
         protocol_policy.treasury_address
     );
-    let host_offer_state = Arc::new(Mutex::new(host_offer));
     let protocol_policy_state = Arc::new(Mutex::new(protocol_policy));
     let signing_key_arc = Arc::new(signing_key);
 
@@ -415,7 +443,6 @@ pub async fn run_p2p_node(
     let mut control_cache: HashMap<String, (String, LocalControlResponse, Instant)> = HashMap::new();
     let mut control_cache_order: VecDeque<String> = VecDeque::new();
     let mut pending_host_offer_peers: HashMap<request_response::OutboundRequestId, PendingHostOfferPeer> = HashMap::new();
-    let mut host_offers: HashMap<PeerId, HostOffer> = HashMap::new();
     let mut policy_peer_timeout = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(500),
         Duration::from_millis(500),
@@ -426,14 +453,18 @@ pub async fn run_p2p_node(
             _ = policy_peer_timeout.tick() => {
                 let now = Instant::now();
                 let now_unix = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                host_offers.retain(|_, offer| offer.expires_at_unix > now_unix);
+                if let Err(error) = host_offer_store.prune_expired_remote(now_unix) {
+                    eprintln!("[HOST-OFFER] Не удалось удалить истёкшие предложения: {error}");
+                }
                 let renewal_offer = {
-                    let mut local_offer = host_offer_state.lock().unwrap();
+                    let local_offer = host_offer_store.local_offer();
                     if local_offer.expires_at_unix <= now_unix.saturating_add(15 * 60) {
-                        if local_offer.renew(now_unix).is_ok() {
-                            Some(local_offer.clone())
-                        } else {
-                            None
+                        match host_offer_store.renew_local_offer(now_unix) {
+                            Ok(renewed) => Some(renewed),
+                            Err(error) => {
+                                eprintln!("[HOST-OFFER] Не удалось сохранить продление: {error}");
+                                None
+                            }
                         }
                     } else {
                         None
@@ -528,7 +559,7 @@ pub async fn run_p2p_node(
                                             error_code: Some("invalid_host_offer".to_string()),
                                         }
                                     } else if let Some(offer) =
-                                        apply_host_offer_query(&request.payload.query, &host_offer_state)
+                                        update_host_offer_from_query(&mut host_offer_store, &request.payload.query)
                                     {
                                         let version = offer.offer_version;
                                         let peers_targeted = connected_peers.len();
@@ -608,22 +639,29 @@ pub async fn run_p2p_node(
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs();
-                        let local_offer = {
-                            let mut offer = host_offer_state.lock().unwrap();
-                            if offer.expires_at_unix <= now_unix {
-                                let _ = offer.renew(now_unix);
+                        let local_offer = host_offer_store.local_offer();
+                        let local_offer = if local_offer.expires_at_unix <= now_unix {
+                            match host_offer_store.renew_local_offer(now_unix) {
+                                Ok(renewed) => Some(renewed),
+                                Err(error) => {
+                                    eprintln!("[HOST-OFFER] Не удалось сохранить продление перед публикацией: {error}");
+                                    None
+                                }
                             }
-                            offer.clone()
+                        } else {
+                            Some(local_offer)
                         };
-                        swarm.behaviour_mut().rpc.send_request(
-                            &peer_id,
-                            HostRpcRequest::PublishHostOffer(local_offer.clone()),
-                        );
-                        println!(
-                            "[HOST-OFFER] Отправлено предложение v{} новому пиру {}",
-                            local_offer.offer_version,
-                            peer_id
-                        );
+                        if let Some(local_offer) = local_offer {
+                            swarm.behaviour_mut().rpc.send_request(
+                                &peer_id,
+                                HostRpcRequest::PublishHostOffer(local_offer.clone()),
+                            );
+                            println!(
+                                "[HOST-OFFER] Отправлено предложение v{} новому пиру {}",
+                                local_offer.offer_version,
+                                peer_id
+                            );
+                        }
                         if tee_policy == tee::TeePolicy::Disabled {
                             admitted_peers.insert(peer_id);
                         }
@@ -848,9 +886,8 @@ pub async fn run_p2p_node(
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_secs();
-                            let response = match store_host_offer(
-                                &mut host_offers,
-                                peer,
+                            let response = match host_offer_store.store_remote_offer(
+                                &peer.to_string(),
                                 offer,
                                 now_unix,
                             ) {
@@ -903,7 +940,7 @@ pub async fn run_p2p_node(
                                         let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
                                         spawn_background_worker_if_needed(&workload);
 
-                                        let offer_snapshot = host_offer_state.lock().unwrap().clone();
+                                        let offer_snapshot = host_offer_store.local_offer();
                                         let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
                                         let receipt = ServiceReceipt::issue(
                                             &signing_key_arc,
