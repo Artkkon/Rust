@@ -186,8 +186,27 @@ fn validate_control_query(query: &str) -> Result<(), String> {
     if query.is_empty() || query.len() > 2048 {
         return Err("Control query must contain 1..=2048 bytes".to_string());
     }
-    if !query.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"=&._-".contains(&byte)) {
-        return Err("Control query contains unsupported characters".to_string());
+
+    let mut seen = std::collections::HashSet::new();
+    for pair in query.split('&') {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or("Every policy parameter must use key=value syntax")?;
+        if value.is_empty() || !seen.insert(key) {
+            return Err("Policy parameters must be non-empty and unique".to_string());
+        }
+        match key {
+            "fee_bps" => {
+                let fee = value.parse::<u16>().map_err(|_| "fee_bps must be an integer")?;
+                if fee > 5000 {
+                    return Err("fee_bps cannot exceed 5000".to_string());
+                }
+            }
+            "storage" | "bw" | "ram" | "vram" | "gpu_sec" => {
+                value.parse::<u64>().map_err(|_| "Price parameters must be unsigned integers")?;
+            }
+            _ => return Err(format!("Unsupported policy parameter: {key}")),
+        }
     }
     Ok(())
 }
