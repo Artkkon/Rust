@@ -343,7 +343,7 @@ pub async fn run_p2p_node(
     let local_peer_id = PeerId::from(keypair.public());
     let ws_port = listen_port + 1000;
 
-    let mut host_offer_store = HostOfferStore::open_default().map_err(std::io::Error::other)?;
+    let mut host_offer_store = HostOfferStore::open_for_node(&listen_port.to_string()).map_err(std::io::Error::other)?;
     let host_offer = host_offer_store.local_offer();
     let mut protocol_policy = ProtocolEconomicPolicy::default();
     if let Ok(fee_env) = std::env::var("PROTOCOL_FEE_BPS") {
