@@ -104,6 +104,14 @@ fn is_reserved_management_path(path: &str) -> bool {
     matches!(path, "/dashboard" | "/api/update-policy" | "/api/deploy")
 }
 
+fn policy_owner_matches(expected_owner: Option<&str>, provided_owner: &str) -> bool {
+    expected_owner
+        .map(str::trim)
+        .filter(|expected| !expected.is_empty())
+        .map(|expected| expected.eq_ignore_ascii_case(provided_owner))
+        .unwrap_or(false)
+}
+
 fn peer_can_host_workload(
     workload: &SealedWorkload,
     peer: &PeerId,
@@ -482,10 +490,10 @@ pub async fn run_p2p_node(
                             ..
                         } => {
                             let allowed_owner = std::env::var("ROOT_OWNER_PUBKEY").ok();
-                            let owner_matches = match &allowed_owner {
-                                Some(expected) => expected.eq_ignore_ascii_case(&signed_pol.owner_pubkey_hex),
-                                None => true,
-                            };
+                            let owner_matches = policy_owner_matches(
+                                allowed_owner.as_deref(),
+                                &signed_pol.owner_pubkey_hex,
+                            );
                             let response = if !owner_matches {
                                 HostRpcResponse::Rejected("Ключ не совпадает с ROOT_OWNER_PUBKEY".to_string())
                             } else if signed_pol.verify() {
@@ -953,6 +961,24 @@ mod privacy_placement_tests {
             encrypted_state: None,
             memory_limit_mb: 64,
         }
+    }
+
+    #[test]
+    fn policy_updates_fail_closed_without_configured_owner() {
+        assert!(!policy_owner_matches(None, "0123456789abcdef"));
+        assert!(!policy_owner_matches(Some(""), "0123456789abcdef"));
+    }
+
+    #[test]
+    fn policy_updates_require_the_configured_owner_key() {
+        assert!(policy_owner_matches(
+            Some("0123456789ABCDEF"),
+            "0123456789abcdef"
+        ));
+        assert!(!policy_owner_matches(
+            Some("0123456789abcdef"),
+            "fedcba9876543210"
+        ));
     }
 
     #[test]
