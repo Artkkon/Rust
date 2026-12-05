@@ -150,7 +150,7 @@ async function pollControlEvents() {
           command_id_reused: "ID команды повторно использован с другим содержимым",
           unsupported_protocol_version: "Версия протокола не поддерживается",
           unknown_command: "Неизвестная команда",
-          invalid_policy: "Предложение хоста отклонено проверкой узла",
+          invalid_host_offer: "Предложение хоста отклонено проверкой узла",
           policy_application_failed: "Узел не смог применить предложение хоста"
         };
         setText("policy-status", "Узел отклонил команду: " +
