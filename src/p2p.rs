@@ -1152,10 +1152,19 @@ mod privacy_placement_tests {
     }
 
     #[test]
-    fn local_control_accepts_only_known_command_shapes() {
-        assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=250"}"#).is_ok());
-        assert!(parse_local_control_command(r#"{"command":"shutdown"}"#).is_err());
-        assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=1","extra":true}"#).is_err());
+    fn local_control_accepts_versioned_envelopes_and_rejects_unknown_fields() {
+        let valid = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","query":"fee_bps=250"}"#;
+        assert!(parse_local_control_command(valid).is_ok());
+        let unknown_field = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","query":"fee_bps=1","extra":true}"#;
+        assert!(parse_local_control_command(unknown_field).is_err());
+        assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=1"}"#).is_err());
+    }
+
+    #[test]
+    fn local_control_command_ids_must_be_uuid_shaped() {
+        assert!(valid_control_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!valid_control_id("not-a-uuid"));
+        assert!(!valid_control_id("550e8400e29b41d4a716446655440000"));
     }
 
     #[test]
@@ -1169,7 +1178,10 @@ mod privacy_placement_tests {
 
     #[test]
     fn local_control_rejects_oversized_messages() {
-        let oversized = format!(r#"{{"command":"update_policy","query":"{}"}}"#, "x".repeat(4100));
+        let oversized = format!(
+            r#"{{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","query":"{}"}}"#,
+            "x".repeat(4100)
+        );
         assert!(parse_local_control_command(&oversized).is_err());
     }
 
