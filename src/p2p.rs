@@ -789,7 +789,7 @@ pub async fn run_p2p_node(
                                 HostRpcResponse::Rejected("Ключ не совпадает с ROOT_OWNER_PUBKEY".to_string())
                             } else if signed_pol.verify() {
                                 match policy_state.lock() {
-                                    Ok(mut pol) if signed_pol.policy.policy_version >= pol.policy_version => {
+                                    Ok(mut pol) if signed_pol.policy.policy_version > pol.policy_version => {
                                         *pol = signed_pol.policy.clone();
                                         println!(
                                             "[HOST -> ECONOMY] Принята подписанная тарифная политика v{} от {}",
@@ -800,8 +800,16 @@ pub async fn run_p2p_node(
                                             policy_version: pol.policy_version,
                                         }
                                     }
+                                    Ok(pol)
+                                        if signed_pol.policy.policy_version == pol.policy_version
+                                            && signed_pol.policy == *pol =>
+                                    {
+                                        HostRpcResponse::PolicyAccepted {
+                                            policy_version: pol.policy_version,
+                                        }
+                                    }
                                     Ok(_) => HostRpcResponse::Rejected(
-                                        "Получена устаревшая версия тарифной политики".to_string(),
+                                        "Получена устаревшая или конфликтующая версия тарифной политики".to_string(),
                                     ),
                                     Err(_) => HostRpcResponse::Rejected(
                                         "Состояние тарифной политики недоступно".to_string(),
