@@ -88,13 +88,14 @@ async function updateNodePolicy() {
 function renderPolicyPeerProgress(pending, timedOut = false) {
   const target = pending.peersTargeted;
   if (target === null) return;
-  const counts = { accepted: 0, rejected: 0, timeout: 0, disconnected: 0, transport_failed: 0 };
+  const counts = { pending: 0, accepted: 0, rejected: 0, timeout: 0, disconnected: 0, transport_failed: 0 };
   for (const status of pending.outcomes.values()) {
     if (Object.prototype.hasOwnProperty.call(counts, status)) counts[status]++;
   }
-  const received = pending.outcomes.size;
+  const received = Array.from(pending.outcomes.values()).filter((status) => status !== "pending").length;
   const waiting = Math.max(0, target - received);
   const parts = [];
+  if (counts.pending) parts.push("ожидают ответа: " + counts.pending);
   if (counts.accepted) parts.push("приняли: " + counts.accepted);
   if (counts.rejected) parts.push("отклонили: " + counts.rejected);
   if (counts.timeout) parts.push("тайм-аут: " + counts.timeout);
@@ -102,6 +103,7 @@ function renderPolicyPeerProgress(pending, timedOut = false) {
   if (counts.transport_failed) parts.push("ошибка связи: " + counts.transport_failed);
   if (waiting) parts.push((timedOut ? "без результата: " : "ожидаются: ") + waiting);
   const statusLabels = {
+    pending: "ожидает ответа",
     accepted: "принял",
     rejected: "отклонил",
     timeout: "тайм-аут",
@@ -138,7 +140,8 @@ async function pollControlEvents() {
       } else if (event.status === "peer_outcome" && event.peer_id) {
         pending.outcomes.set(event.peer_id, event.peer_status || "unknown");
         renderPolicyPeerProgress(pending);
-        if (pending.peersTargeted !== null && pending.outcomes.size >= pending.peersTargeted) {
+        const completedPeers = Array.from(pending.outcomes.values()).filter((status) => status !== "pending").length;
+        if (pending.peersTargeted !== null && completedPeers >= pending.peersTargeted) {
           pendingControlCommands.delete(event.command_id);
         }
       } else {
