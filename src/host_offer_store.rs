@@ -34,8 +34,14 @@ pub struct HostOfferStore {
 }
 
 impl HostOfferStore {
-    pub fn open_default() -> Result<Self, String> {
-        Self::open(state_directory()?)
+    pub fn open_for_node(instance_id: &str) -> Result<Self, String> {
+        if instance_id.is_empty()
+            || instance_id.len() > 64
+            || !instance_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == 45 || byte == 95)
+        {
+            return Err("invalid node state instance id".to_string());
+        }
+        Self::open(state_directory()?.join(format!("node-{instance_id}")))
     }
 
     fn open(state_dir: PathBuf) -> Result<Self, String> {
@@ -52,7 +58,7 @@ impl HostOfferStore {
         let mut lock_file = lock_options.open(&lock_path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 format!(
-                    "node state is already locked ({}); ensure no other node uses this state directory.                      If the previous process crashed, verify it is stopped before removing the stale lock file",
+                    "node state is already locked ({}); ensure no other node uses this state directory. If the previous process crashed, verify it is stopped before removing the stale lock file",
                     lock_path.display()
                 )
             } else {
@@ -65,9 +71,13 @@ impl HostOfferStore {
             .map_err(|error| format!("cannot persist node state lock: {error}"))?;
 
         let state_path = state_dir.join("host-offers.json");
-        let mut state = if state_path.exists() {
-            let metadata = fs::symlink_metadata(&state_path)
-                .map_err(|error| format!("cannot inspect host offer store: {error}"))?;
+        let state_metadata = match fs::symlink_metadata(&state_path) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("cannot inspect host offer store: {error}")),
+        };
+        let first_run = state_metadata.is_none();
+        let mut state = if let Some(metadata) = state_metadata {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err("host offer store must be a regular file, not a symlink".to_string());
             }
@@ -128,7 +138,6 @@ impl HostOfferStore {
             }
         }
 
-        let first_run = !state_path.exists();
         let expired_remote_count = state.remote_offers.len();
         state.remote_offers.retain(|_, offer| offer.expires_at_unix > now);
         let changed = first_run || local_offer_expired || state.remote_offers.len() != expired_remote_count;
@@ -333,7 +342,6 @@ fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "Kernel32")]
     extern "system" {
