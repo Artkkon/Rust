@@ -1,6 +1,6 @@
 # ADR: Gateway Data-Plane and Management-Plane Separation
 
-Status: accepted; public management routes are closed and a first parent-child control-pipe increment is implemented. Acknowledged command protocol and service-grade IPC remain incomplete.
+Status: accepted; public management routes are closed and a versioned parent-child command/acknowledgement increment is implemented. Per-peer outcome correlation and service-grade IPC remain incomplete.
 
 Date: 2026-12-05
 
@@ -38,7 +38,19 @@ Separate the public workload data plane from the local management control plane.
 - The Desktop UI reports only that the command was handed to the node. It does not claim that the node applied it or that remote peers accepted it.
 - Workload deployment remains disabled. The legacy query builder creates a demo WASM workload and uses a hard-coded test tenant key; it is not suitable for production deployment.
 
-The inherited pipe is a parent-child prototype, not final IPC for a persistent service. It has no separate ACL-protected Windows named pipe / Unix domain socket, cross-user access policy, acknowledgement protocol, durable audit log, or service lifecycle independent of the GUI.
+The inherited pipe is a parent-child prototype, not final IPC for a persistent service. It has no separate ACL-protected Windows named pipe / Unix domain socket, cross-user access policy, durable audit log, or service lifecycle independent of the GUI.
+
+### Implemented acknowledgement increment
+
+- Desktop sends protocol version 1 envelopes with a UUID command ID and the allow-listed `update_policy` command.
+- The node validates the envelope, command ID, protocol version, command name, and policy fields independently.
+- The node emits a framed `DH_CONTROL_RESPONSE:` JSON line on stdout only after local policy application or rejection. Ordinary stdout diagnostics are collected into the node log; stderr remains directed to the same log.
+- Desktop reads stdout on a dedicated background thread, correlates responses by command ID, and exposes a bounded in-memory event queue to the UI.
+- The UI distinguishes command sent from node acknowledgement. On local application it displays the policy version and number of peers targeted, and explicitly states that remote peer acceptance has not yet been confirmed.
+- The node keeps a bounded 256-entry in-memory idempotency cache. A repeated ID with the same protocol version, command, and query returns the previous response; reuse with different content is rejected. This cache is lost on restart and is not sufficient for irreversible operations.
+- The response queue is bounded to 128 events and is in-memory only. A lost/evicted event can leave the UI without a displayed acknowledgement; it must not be interpreted as success.
+- This increment does not correlate libp2p outbound request IDs with command IDs and does not report per-peer acceptance, rejection, timeout, or disconnect outcomes. `peers_targeted` means only that requests were submitted to currently connected peers.
+- No deployment command was added. Workload deployment remains disabled pending tenant authorization and signed manifests.
 
 ## Required acknowledged command protocol
 
