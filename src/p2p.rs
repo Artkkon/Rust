@@ -1,4 +1,4 @@
-use crate::dashboard::{apply_policy_query, build_workload_from_query};
+use crate::dashboard::apply_policy_query;
 use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
 use crate::runtime::{build_demo_wasm_app, execute_workload_in_sandbox};
 use crate::telemetry::{NodeResources, ServiceReceipt};
@@ -83,7 +83,6 @@ pub struct HostingBehaviour {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum LocalControlCommand {
     UpdatePolicy { query: String },
-    DeployWorkload { query: String },
 }
 
 fn parse_local_control_command(line: &str) -> Result<LocalControlCommand, String> {
@@ -319,39 +318,6 @@ pub async fn run_p2p_node(
                                     println!("[LOCAL-CONTROL] Тарифная политика обновлена до версии {}", version);
                                 }
                                 None => eprintln!("[LOCAL-CONTROL] Отклонено некорректное обновление тарифной политики"),
-                            }
-                        }
-                        Ok(LocalControlCommand::DeployWorkload { query }) => {
-                            match build_workload_from_query(&query) {
-                                Ok(workload) => {
-                                    let mut scheduled = 0usize;
-                                    for peer in connected_peers.iter().copied() {
-                                        if peer_can_host_workload(
-                                            &workload,
-                                            &peer,
-                                            tee_policy,
-                                            &admitted_peers,
-                                            &attested_peers,
-                                        ) {
-                                            swarm.behaviour_mut().rpc.send_request(
-                                                &peer,
-                                                HostRpcRequest::DeploySealed(workload.clone()),
-                                            );
-                                        } else {
-                                            pending_deployments.entry(peer).or_default().push(workload.clone());
-                                        }
-                                        scheduled += 1;
-                                    }
-                                    println!(
-                                        "[LOCAL-CONTROL] Workload {} обработан; узлов в очереди/отправке: {}",
-                                        &workload.blind_slot_id[..16.min(workload.blind_slot_id.len())],
-                                        scheduled
-                                    );
-                                    if scheduled == 0 {
-                                        eprintln!("[LOCAL-CONTROL] Нет подключённых узлов для размещения workload");
-                                    }
-                                }
-                                Err(error) => eprintln!("[LOCAL-CONTROL] Не удалось создать workload: {}", error),
                             }
                         }
                         Err(error) => eprintln!("[LOCAL-CONTROL] {}", error),
@@ -1043,7 +1009,6 @@ mod privacy_placement_tests {
     #[test]
     fn local_control_accepts_only_known_command_shapes() {
         assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=250"}"#).is_ok());
-        assert!(parse_local_control_command(r#"{"command":"deploy_workload","query":"profile=bot&privacy=preferred"}"#).is_ok());
         assert!(parse_local_control_command(r#"{"command":"shutdown"}"#).is_err());
         assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=1","extra":true}"#).is_err());
     }
