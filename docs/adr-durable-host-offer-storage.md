@@ -57,6 +57,13 @@ The database is local operational state, not a network-wide source of truth. No 
 - This storage layer does not make HostOffers signed, globally authoritative, or suitable as payment evidence.
 - Backups, retention/compaction policy, and recovery tooling are future operational work. The initial implementation must fail closed rather than attempt speculative repair.
 
+
+## Implementation staging note
+
+The first code increment uses a bounded, versioned JSON snapshot rather than introducing SQLite immediately. This is an interim implementation choice for the current single-writer node process: the complete local offer and remote catalogue are committed as one atomic file replacement, with a process lock, an 8 MiB size ceiling, a 4096-publisher ceiling, Unix owner-only permissions, and fail-closed handling for corrupt or unsupported state. Windows replacement uses the native replace-and-flush file operation.
+
+This does not change the intended production storage direction above. Before production, the implementation must either complete the SQLite migration or explicitly revise this ADR after evaluating crash consistency, migrations, backup/recovery, filesystem behavior on Windows, and operational observability. The JSON snapshot must not silently grow into a general-purpose tenant database.
+
 ## Acceptance tests
 
 - First startup creates and persists a default offer.
