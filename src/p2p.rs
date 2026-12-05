@@ -81,11 +81,17 @@ pub struct HostingBehaviour {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LocalControlPayload {
+    query: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LocalControlCommand {
     protocol_version: u16,
     command_id: String,
     command: String,
-    query: String,
+    payload: LocalControlPayload,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,7 +379,7 @@ pub async fn run_p2p_node(
                                 control_cache.retain(|_, (_, _, created)| created.elapsed() < Duration::from_secs(600));
                                 control_cache_order.retain(|id| control_cache.contains_key(id));
                                 let fingerprint = blake3::hash(
-                                    format!("{}:{}:{}", request.protocol_version, request.command, request.query).as_bytes()
+                                    format!("{}:{}:{}", request.protocol_version, request.command, request.payload.query).as_bytes()
                                 ).to_hex().to_string();
                                 let response = if !valid_control_id(&request.command_id) {
                                     LocalControlResponse {
@@ -414,7 +420,7 @@ pub async fn run_p2p_node(
                                             peers_targeted: None,
                                             error_code: Some("unknown_command".to_string()),
                                         }
-                                    } else if validate_local_policy_query(&request.query).is_err() {
+                                    } else if validate_local_policy_query(&request.payload.query).is_err() {
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),
                                             status: "rejected".to_string(),
@@ -423,7 +429,7 @@ pub async fn run_p2p_node(
                                             error_code: Some("invalid_policy".to_string()),
                                         }
                                     } else if let Some(signed_policy) =
-                                        apply_policy_query(&request.query, &policy_state, &signing_key_arc)
+                                        apply_policy_query(&request.payload.query, &policy_state, &signing_key_arc)
                                     {
                                         let version = signed_policy.policy.policy_version;
                                         let peers_targeted = connected_peers.len();
@@ -1155,11 +1161,11 @@ mod privacy_placement_tests {
 
     #[test]
     fn local_control_accepts_versioned_envelopes_and_rejects_unknown_fields() {
-        let valid = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","query":"fee_bps=250"}"#;
+        let valid = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","payload":{"query":"fee_bps=250"}}"#;
         assert!(parse_local_control_command(valid).is_ok());
-        let unknown_field = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","query":"fee_bps=1","extra":true}"#;
+        let unknown_field = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","payload":{"query":"fee_bps=1"},"extra":true}"#;
         assert!(parse_local_control_command(unknown_field).is_err());
-        assert!(parse_local_control_command(r#"{"command":"update_policy","query":"fee_bps=1"}"#).is_err());
+        assert!(parse_local_control_command(r#"{"command":"update_policy","payload":{"query":"fee_bps=1"}}"#).is_err());
     }
 
     #[test]
@@ -1181,7 +1187,7 @@ mod privacy_placement_tests {
     #[test]
     fn local_control_rejects_oversized_messages() {
         let oversized = format!(
-            r#"{{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","query":"{}"}}"#,
+            r#"{{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_policy","payload":{"query":"{}"}}}"#,
             "x".repeat(4100)
         );
         assert!(parse_local_control_command(&oversized).is_err());
