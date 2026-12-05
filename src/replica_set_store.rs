@@ -188,6 +188,9 @@ impl ReplicaSetStore {
         if next_primary.peer_id != plan.new_primary_peer_id {
             return Err("handoff_candidate_mismatch".to_string());
         }
+        if plan.require_attestation && !next_primary.attested {
+            return Err("handoff_candidate_not_attested".to_string());
+        }
         self.compare_and_swap_writer(product_id, plan.expected_writer_epoch, next_set)
     }
 
@@ -462,9 +465,23 @@ mod tests {
             store.compare_and_swap_writer("product-1", 1, epoch_jump),
             Err("invalid_next_writer_epoch".to_string())
         );
+        let mut same_writer = initial_set();
+        same_writer.writer_epoch = 2;
         assert_eq!(
-            store.compare_and_swap_writer("product-1", 1, initial_set()),
+            store.compare_and_swap_writer("product-1", 1, same_writer),
             Err("writer_identity_unchanged".to_string())
+        );
+
+        let plan = crate::replica_scheduler::plan_handoff(
+            &initial_set(),
+            "host-b",
+            crate::replica_scheduler::HandoffPolicy { require_attestation: true },
+        ).unwrap();
+        let mut unattested_next = promoted_set();
+        unattested_next.members[1].attested = false;
+        assert_eq!(
+            store.commit_handoff("product-1", &plan, unattested_next),
+            Err("handoff_candidate_not_attested".to_string())
         );
         drop(store);
         let _ = fs::remove_dir_all(dir);
