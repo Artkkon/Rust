@@ -558,7 +558,7 @@ pub async fn run_p2p_node(
                                             peers_targeted: None,
                                             error_code: Some("invalid_host_offer".to_string()),
                                         }
-                                    } else if let Some(offer) =
+                                    } else if let Ok(offer) =
                                         update_host_offer_from_query(&mut host_offer_store, &request.payload.query)
                                     {
                                         let version = offer.offer_version;
