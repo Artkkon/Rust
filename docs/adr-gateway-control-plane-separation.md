@@ -33,8 +33,8 @@ Separate the public workload data plane from the local management control plane.
 
 - The public Gateway reserves `/dashboard`, `/api/update-policy`, and `/api/deploy`; these paths return 404 and do not reach workload execution.
 - The Desktop process starts the node with an inherited stdin pipe. This creates no TCP listener and exposes no new network port.
-- The node reads newline-delimited, size-bounded JSON control messages from stdin. The only enabled command is `update_policy`.
-- Both Tauri and the node validate the policy query. The node signs an accepted local policy update with its node signing key and broadcasts it to currently connected peers.
+- The node reads newline-delimited, size-bounded JSON control messages from stdin. The enabled command is `update_host_offer`.
+- Both Tauri and the node validate the policy query. The node updates only its local HostOffer and publishes a distinct HostOffer message to currently connected peers. The receiving peer scopes the offer to the authenticated libp2p PeerId; the offer payload contains no asserted publisher identity.
 - The Desktop UI distinguishes command submission from the node's local acknowledgement. It does not claim that remote peers accepted the update.
 - Workload deployment remains disabled. The legacy query builder creates a demo WASM workload and uses a hard-coded test tenant key; it is not suitable for production deployment.
 
@@ -43,18 +43,18 @@ The inherited pipe is a parent-child prototype, not final IPC for a persistent s
 ### Implemented acknowledgement increment
 
 - Desktop sends protocol version 1 envelopes with a UUID command ID and the allow-listed `update_policy` command.
-- The node validates the envelope, command ID, protocol version, command name, and policy fields independently.
-- The node emits a framed `DH_CONTROL_RESPONSE:` JSON line on stdout only after local policy application or rejection. Ordinary stdout diagnostics are collected into the node log; stderr remains directed to the same log.
+- The node validates the envelope, command ID, protocol version, command name, and host-offer price fields independently.
+- The node emits a framed `DH_CONTROL_RESPONSE:` JSON line on stdout only after local host-offer application or rejection. Ordinary stdout diagnostics are collected into the node log; stderr remains directed to the same log.
 - Desktop reads stdout on a dedicated background thread, correlates responses by command ID, and exposes a bounded in-memory event queue to the UI.
-- The UI distinguishes command sent from node acknowledgement. On local application it displays the policy version and number of peers targeted, and explicitly states that remote peer acceptance has not yet been confirmed.
+- The UI distinguishes command sent from node acknowledgement. On local application it displays the host-offer version and number of peers targeted, and explicitly states that remote peer acceptance has not yet been confirmed.
 - The node keeps a bounded 256-entry in-memory idempotency cache. A repeated ID with the same protocol version, command, and query returns the previous response; reuse with different content is rejected. This cache is lost on restart and is not sufficient for irreversible operations.
 - The response queue is bounded to 1024 events and is in-memory only. Desktop reads it without destructive dequeue so an acknowledgement arriving just before the UI registers its pending command is not lost. Events are deduplicated in the UI; queue eviction or process restart can still remove an event, and absence of an acknowledgement must not be interpreted as success.
-- Per-peer policy propagation now correlates each libp2p outbound request ID with the originating command ID, peer ID, and policy version.
+- Per-peer host-offer propagation now correlates each libp2p outbound request ID with the originating command ID, authenticated peer ID, and offer version.
 - Each peer produces a separate outcome event: accepted (only when the acknowledged version matches), rejected, timed out, disconnected, or transport failure. Connection closure and outbound failure remove the pending correlation entry, preventing duplicate outcomes.
 - The node expires pending peer requests after a bounded deadline and emits a timeout outcome. The Desktop UI deduplicates events by command/peer/outcome, displays per-peer aggregate counts, and keeps local application distinct from remote acceptance.
 - These events are in-memory and diagnostic; they are not durable audit evidence. A Desktop restart, bounded event-queue eviction, or lost stdout event can still make a result unavailable. The UI explicitly reports missing outcomes rather than treating them as acceptance.
 - `peers_targeted` continues to mean only that requests were submitted to currently connected peers; it is not itself proof of delivery or acceptance.
-- The current `BroadcastEconomicPolicy` message still carries a combined `EconomicPolicy` containing host resource prices and protocol-level fee/treasury fields. This is a prototype scope/authority conflation; see `docs/adr-host-offer-and-protocol-policy-separation.md`. Do not treat this broadcast path as production multi-host offer distribution or protocol governance.
+- The legacy `BroadcastEconomicPolicy` message and combined `EconomicPolicy` model have been removed. `HostOffer` and `ProtocolEconomicPolicy` are now separate types; billing combines them only when calculating a receipt. The host-offer transport uses the authenticated libp2p sender PeerId for publisher scoping. The offer store is in-memory, not restart-safe, and not yet connected to placement. Protocol policy remains startup configuration only; protocol-authority governance is not implemented. See `docs/adr-host-offer-and-protocol-policy-separation.md`.
 - No deployment command was added. Workload deployment remains disabled pending tenant authorization and signed manifests.
 
 ## Required acknowledged command protocol
@@ -76,7 +76,7 @@ The node must reject unknown fields, unsupported protocol versions, malformed ID
 The node returns one bounded, newline-delimited response for each syntactically valid request:
 - `command_id`: exact request identifier.
 - `status`: one of `rejected`, `applied_locally`, or `accepted_for_propagation`.
-- `result`: minimal command-specific result, such as the resulting policy version and number of connected peers targeted.
+- `result`: minimal command-specific result, such as the resulting host-offer version and number of connected peers targeted.
 - `error_code`: stable machine-readable code on rejection; do not expose secrets or stack traces.
 
 A response must be emitted only after the stated state transition has actually occurred. Parse/validation failures with a recoverable command ID should receive a rejection response; malformed frames without a trustworthy ID are logged as protocol errors and must not mutate state.
@@ -91,10 +91,10 @@ A response must be emitted only after the stated state transition has actually o
 
 ### Remote peer outcomes
 
-For a policy broadcast, report the following as distinct facts:
-1. The local policy was applied and signed.
+For a host-offer publication, report the following as distinct facts:
+1. The local host offer was applied.
 2. A request was sent to each specific connected peer.
-3. Each peer returned `PolicyAccepted`, returned `Rejected`, timed out, or disconnected before a response.
+3. Each peer returned `HostOfferAccepted`, returned `Rejected`, timed out, or disconnected before a response.
 
 The aggregate result must not imply unanimous acceptance when some peers are pending, unreachable, or rejected. Correlate each libp2p outbound request ID with the originating command ID and peer ID. Remove pending entries on response, timeout, and connection closure. A late response must not be attributed to a different command.
 
