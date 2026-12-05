@@ -5,7 +5,7 @@
 //! stages.
 
 use crate::tenant_identity::WorkloadId;
-use crate::workload::PrivacyProfile;
+use crate::privacy_profile::PrivacyProfile;
 use crate::workload_keys::WorkloadKeyMaterial;
 use hpke::{
     aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable,

@@ -18,7 +18,7 @@ use rand::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519SecretKey};
 
-const BUNDLE_LEN: usize = 194;
+pub(crate) const BUNDLE_LEN: usize = 194;
 const CORE_LEN: usize = 114;
 const FORMAT_VERSION: u16 = 2;
 const DERIVATION_SCHEMA_VERSION: u16 = 1;

@@ -1,3 +1,4 @@
+mod privacy_profile;
 mod dashboard;
 mod demo_keys;
 mod economy;
@@ -12,13 +13,7 @@ mod runtime;
 mod telemetry;
 mod tee;
 mod tee_provider;
-mod tenant_derivation;
-mod tenant_identity;
-mod tenant_identity_recovery;
-mod tenant_recovery;
 mod workload;
-mod workload_envelope;
-mod workload_keys;
 
 use identity::NodeIdentity;
 use libp2p::identity::Keypair;

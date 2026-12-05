@@ -332,3 +332,11 @@ Implementation status and remaining stages:
 - Root recovery and device revocation work without platform escrow and are tested on Windows and Linux.
 - Replica split-brain claims are backed by the selected malicious-node protocol, not a local store or scheduler boolean.
 - Tests and audits validate actual call paths. Structures, comments and design documents alone do not prove implementation.
+
+### Проверка публичного DHTI v2
+
+Команда `cargo run --locked --bin dh-owner -- verify-descriptor <файл>` проверяет
+формат, самоподпись и fingerprint публичного descriptor и выводит fingerprint.
+Для подтверждения происхождения сравните его с доверенной копией владельца.
+Модули восстановления и вывода ключей собраны в отдельной цели Cargo
+`dh-owner`. Хранилище секретов и авторизованный IPC остаются отдельными этапами.
