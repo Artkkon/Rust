@@ -779,7 +779,7 @@ pub async fn run_p2p_node(
                                                             if is_reserved_management_path(path) {
                                                                 let body = b"Not Found";
                                                                 let header = format!(
-                                                                    "HTTP/1.1 404 Not Found\r\\nContent-Type: text/plain; charset=utf-8\r\\nContent-Length: {}\r\\nCache-Control: no-store\r\\nConnection: close\r\\n\r\\n",
+                                                                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                                                                     body.len()
                                                                 );
                                                                 let _ = stream.write_all(header.as_bytes()).await;
@@ -796,7 +796,7 @@ pub async fn run_p2p_node(
                                                                 Err(error) => format!("Sandbox error: {}", error).into_bytes(),
                                                             };
                                                             let header = format!(
-                                                                "HTTP/1.1 200 OK\r\\nContent-Type: text/html; charset=utf-8\r\\nContent-Length: {}\r\\nConnection: close\r\\n\r\\n",
+                                                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                                                 body.len()
                                                             );
                                                             let _ = stream.write_all(header.as_bytes()).await;
