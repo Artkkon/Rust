@@ -8,23 +8,55 @@ mod tenant_recovery;
 mod workload_envelope;
 mod workload_keys;
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::path::Path;
+use tenant_recovery::{RecoveryPassphrase, RecoveryPhrase};
 use std::process::ExitCode;
 use tenant_identity_recovery::{TenantRecoveryBundleV2, BUNDLE_LEN};
 
-fn check_backup(descriptor: &TenantRecoveryBundleV2) -> Result<(), &'static str> {
+fn recovery_input() -> Result<(RecoveryPhrase, RecoveryPassphrase), &'static str> {
     let phrase = {
         let words = zeroize::Zeroizing::new(
             rpassword::prompt_password("Recovery phrase (24 English words): ")
                 .map_err(|_| "cannot read recovery phrase from terminal")?,
         );
-        tenant_recovery::RecoveryPhrase::parse(&words)?
+        RecoveryPhrase::parse(&words)?
     };
-    let passphrase = tenant_recovery::RecoveryPassphrase::new(
+    let passphrase = RecoveryPassphrase::new(
         rpassword::prompt_password("BIP-39 passphrase (Enter for empty): ")
             .map_err(|_| "cannot read passphrase from terminal")?,
     );
-    descriptor.verify_recovery(&phrase, &passphrase)
+    Ok((phrase, passphrase))
+}
+
+fn save_new_descriptor(path: &Path, descriptor: &TenantRecoveryBundleV2) -> Result<(), &'static str> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| "cannot create temporary descriptor in destination directory")?;
+    temp.write_all(&descriptor.to_bytes())
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|_| "cannot write descriptor")?;
+    temp.persist_noclobber(path).map_err(|error| match error.error.kind() {
+        std::io::ErrorKind::AlreadyExists => "descriptor destination already exists",
+        _ => "cannot publish descriptor",
+    })?;
+    #[cfg(unix)]
+    std::fs::File::open(parent).and_then(|directory| directory.sync_all())
+        .map_err(|_| "descriptor published but directory sync failed; verify the saved file")?;
+    Ok(())
+}
+
+fn create_identity(path: &Path, slot: u32) -> Result<(), &'static str> {
+    let descriptor = {
+        let (phrase, passphrase) = recovery_input()?;
+        TenantRecoveryBundleV2::create(&phrase, &passphrase, slot)?
+    };
+    eprintln!("Confirm the backup by entering the recovery phrase and passphrase again.");
+    let (phrase, passphrase) = recovery_input()?;
+    descriptor.verify_recovery(&phrase, &passphrase)?;
+    save_new_descriptor(path, &descriptor)?;
+    println!("DHTI v2 fingerprint: {}", hex::encode(descriptor.fingerprint()));
+    Ok(())
 }
 
 fn run() -> Result<(), &'static str> {
@@ -39,8 +71,16 @@ fn run() -> Result<(), &'static str> {
     #[cfg(windows)]
     owner_windows::exclude_heap_from_error_reports()?;
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>";
+    let usage = "usage: dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("create-identity") => {
+            let path = args.next().ok_or(usage)?;
+            let slot = args.next().and_then(|value| value.to_str()?.parse::<u32>().ok())
+                .filter(|slot| *slot < (1 << 31))
+                .ok_or("tenant slot must be an integer from 0 through 2147483647")?;
+            if args.next().is_some() { return Err(usage); }
+            return create_identity(Path::new(&path), slot);
+        }
         Some("verify-descriptor") => false,
         Some("verify-recovery") => true,
         _ => return Err(usage),
@@ -72,7 +112,8 @@ fn run() -> Result<(), &'static str> {
         return Err("descriptor does not match the expected fingerprint");
     }
     if verify_recovery {
-        check_backup(&descriptor)?;
+        let (phrase, passphrase) = recovery_input()?;
+        descriptor.verify_recovery(&phrase, &passphrase)?;
         println!("Recovery verified");
     }
     println!("DHTI v2 fingerprint: {}", hex::encode(descriptor.fingerprint()));
@@ -86,5 +127,25 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishes_a_complete_descriptor_and_preserves_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tenant.dhti");
+        let bytes = hex::decode(include_str!("../tests/fixtures/dhti-v2.hex").trim()).unwrap();
+        let descriptor = TenantRecoveryBundleV2::from_bytes(&bytes).unwrap();
+
+        save_new_descriptor(&path, &descriptor).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, b"existing backup").unwrap();
+        assert!(save_new_descriptor(&path, &descriptor).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing backup");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }

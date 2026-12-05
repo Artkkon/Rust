@@ -10,6 +10,7 @@ name = "dh-owner"
 path = "src/owner.rs"
 
 [dependencies]
+tempfile = "3"
 wat = "1.219"
 tokio = { version = "1", features = ["full"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }

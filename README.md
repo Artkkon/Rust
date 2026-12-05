@@ -10,6 +10,23 @@ Decentralized workload hosting built with Rust, libp2p and Wasmtime.
 - Host resource telemetry and signed service receipts.
 - CPU TEE admission policy foundation (see below).
 
+## Creating a tenant identity
+
+On the owner's computer, use an already backed-up English 24-word BIP-39
+phrase and its passphrase to create a **new** identity. For example, to use
+tenant slot zero, run:
+
+```sh
+./dh-owner create-identity tenant.dhti 0
+```
+
+Enter both values twice at the hidden terminal prompts. The command publishes
+the public descriptor at a new path and prints its fingerprint. Keep a backup
+of the descriptor and an independent trusted copy of its fingerprint. Each
+creation generates a fresh random Tenant ID, even with identical inputs.
+To recover an existing identity, use its original descriptor with
+`verify-recovery`.
+
 ## Checking a tenant recovery descriptor
 
 Extract the release archive on the owner’s computer. Run the included
