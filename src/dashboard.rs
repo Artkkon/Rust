@@ -765,7 +765,6 @@ function showTab(id, btn) {{
         p_vram = host_offer.price_per_mb_vram,
         l_gpu = t.l_gpu,
         p_gpu = host_offer.price_per_gpu_second,
-        btn_save_rates = t.btn_save_rates,
         host_h3 = t.host_h3,
         c_cpu_ram = t.c_cpu_ram,
         cores = hw.cpu_cores,
