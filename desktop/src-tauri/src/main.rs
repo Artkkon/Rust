@@ -218,11 +218,6 @@ fn update_node_policy(query: String, process: State<'_, NodeProcess>) -> Result<
 }
 
 #[tauri::command]
-fn deploy_node_workload(query: String, process: State<'_, NodeProcess>) -> Result<(), String> {
-    send_node_control(process, "deploy_workload", query)
-}
-
-#[tauri::command]
 fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
     let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
     if let Some(mut node) = slot.take() {
@@ -240,7 +235,6 @@ fn main() {
             get_node_logs,
             start_node,
             update_node_policy,
-            deploy_node_workload,
             stop_node
         ])
         .build(tauri::generate_context!())
