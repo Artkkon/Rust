@@ -124,6 +124,46 @@ fn emit_control_response(response: &LocalControlResponse) {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct LocalControlPeerEvent {
+    command_id: String,
+    status: &'static str,
+    peer_id: String,
+    peer_status: &'static str,
+    policy_version: u64,
+    error_code: Option<String>,
+}
+
+fn emit_policy_peer_outcome(
+    command_id: &str,
+    peer_id: &PeerId,
+    peer_status: &'static str,
+    policy_version: u64,
+    error_code: Option<String>,
+) {
+    const PREFIX: &str = "DH_CONTROL_RESPONSE:";
+    let event = LocalControlPeerEvent {
+        command_id: command_id.to_string(),
+        status: "peer_outcome",
+        peer_id: peer_id.to_string(),
+        peer_status,
+        policy_version,
+        error_code,
+    };
+    if let Ok(encoded) = serde_json::to_string(&event) {
+        println!("{PREFIX}{encoded}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+}
+
+struct PendingPolicyPeer {
+    command_id: String,
+    peer_id: PeerId,
+    policy_version: u64,
+    deadline: Instant,
+}
+
 fn parse_local_control_command(line: &str) -> Result<LocalControlCommand, String> {
     if line.len() > 4096 {
         return Err("Local control message exceeds 4096 bytes".to_string());
@@ -368,9 +408,34 @@ pub async fn run_p2p_node(
     let mut control_stdin_open = true;
     let mut control_cache: HashMap<String, (String, LocalControlResponse, Instant)> = HashMap::new();
     let mut control_cache_order: VecDeque<String> = VecDeque::new();
+    let mut pending_policy_peers: HashMap<request_response::OutboundRequestId, PendingPolicyPeer> = HashMap::new();
+    let mut policy_peer_timeout = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(500),
+        Duration::from_millis(500),
+    );
 
     loop {
         tokio::select! {
+            _ = policy_peer_timeout.tick() => {
+                let now = Instant::now();
+                let expired: Vec<_> = pending_policy_peers
+                    .iter()
+                    .filter_map(|(request_id, pending)| {
+                        (pending.deadline <= now).then_some(*request_id)
+                    })
+                    .collect();
+                for request_id in expired {
+                    if let Some(pending) = pending_policy_peers.remove(&request_id) {
+                        emit_policy_peer_outcome(
+                            &pending.command_id,
+                            &pending.peer_id,
+                            "timeout",
+                            pending.policy_version,
+                            Some("peer_response_timeout".to_string()),
+                        );
+                    }
+                }
+            }
             control_line = control_lines.next_line(), if control_stdin_open => {
                 match control_line {
                     Ok(Some(line)) => {
@@ -434,9 +499,18 @@ pub async fn run_p2p_node(
                                         let version = signed_policy.policy.policy_version;
                                         let peers_targeted = connected_peers.len();
                                         for peer in connected_peers.iter().copied() {
-                                            swarm.behaviour_mut().rpc.send_request(
+                                            let request_id = swarm.behaviour_mut().rpc.send_request(
                                                 &peer,
                                                 HostRpcRequest::BroadcastEconomicPolicy(signed_policy.clone()),
+                                            );
+                                            pending_policy_peers.insert(
+                                                request_id,
+                                                PendingPolicyPeer {
+                                                    command_id: request.command_id.clone(),
+                                                    peer_id: peer,
+                                                    policy_version: version,
+                                                    deadline: Instant::now() + Duration::from_secs(20),
+                                                },
                                             );
                                         }
                                         eprintln!("[LOCAL-CONTROL] Локально применена тарифная политика v{}", version);
@@ -621,6 +695,23 @@ pub async fn run_p2p_node(
                         }
                     }
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                        let disconnected: Vec<_> = pending_policy_peers
+                            .iter()
+                            .filter_map(|(request_id, pending)| {
+                                (pending.peer_id == peer_id).then_some(*request_id)
+                            })
+                            .collect();
+                        for request_id in disconnected {
+                            if let Some(pending) = pending_policy_peers.remove(&request_id) {
+                                emit_policy_peer_outcome(
+                                    &pending.command_id,
+                                    &pending.peer_id,
+                                    "disconnected",
+                                    pending.policy_version,
+                                    Some("peer_disconnected".to_string()),
+                                );
+                            }
+                        }
                         connected_peers.remove(&peer_id);
                         admitted_peers.remove(&peer_id);
                         attested_peers.remove(&peer_id);
@@ -633,8 +724,22 @@ pub async fn run_p2p_node(
                         println!("[RELAY-SERVER] Ретранслятор обслужил запрос: {:?}", event);
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
-                        request_response::Event::OutboundFailure { peer, error, .. },
+                        request_response::Event::OutboundFailure { peer, request_id, error },
                     )) => {
+                        if let Some(pending) = pending_policy_peers.remove(&request_id) {
+                            let (peer_status, error_code) = match error {
+                                request_response::OutboundFailure::Timeout => ("timeout", "peer_response_timeout"),
+                                request_response::OutboundFailure::ConnectionClosed => ("disconnected", "peer_disconnected"),
+                                _ => ("transport_failed", "peer_transport_failure"),
+                            };
+                            emit_policy_peer_outcome(
+                                &pending.command_id,
+                                &pending.peer_id,
+                                peer_status,
+                                pending.policy_version,
+                                Some(error_code.to_string()),
+                            );
+                        }
                         eprintln!(
                             "[FAILOVER] Ошибка связи с репликой {} ({:?}). Пробуем следующую реплику...",
                             peer, error
@@ -873,7 +978,21 @@ pub async fn run_p2p_node(
 
                             let _ = swarm.behaviour_mut().rpc.send_response(channel, response);
                         }
-                        request_response::Message::Response { response, .. } => match response {
+                        request_response::Message::Response { request_id, response } => match response {
+                            HostRpcResponse::PolicyAccepted { policy_version } => {
+                                if let Some(pending) = pending_policy_peers.remove(&request_id) {
+                                    let accepted = policy_version == pending.policy_version;
+                                    emit_policy_peer_outcome(
+                                        &pending.command_id,
+                                        &pending.peer_id,
+                                        if accepted { "accepted" } else { "rejected" },
+                                        pending.policy_version,
+                                        (!accepted).then(|| "policy_version_mismatch".to_string()),
+                                    );
+                                } else {
+                                    println!("[ECONOMY] Получено неподтверждённое или устаревшее PolicyAccepted от {}", peer);
+                                }
+                            }
                             HostRpcResponse::AttestationProbeResult { challenge, evidence } => {
                                 let binding = challenge_store.consume(
                                     &challenge,
@@ -1020,7 +1139,18 @@ pub async fn run_p2p_node(
                                 }
                             }
                             HostRpcResponse::Rejected(reason) => {
-                                eprintln!("[FAILOVER] Реплика отклонила запрос: {}", reason);
+                                if let Some(pending) = pending_policy_peers.remove(&request_id) {
+                                    emit_policy_peer_outcome(
+                                        &pending.command_id,
+                                        &pending.peer_id,
+                                        "rejected",
+                                        pending.policy_version,
+                                        Some("remote_peer_rejected".to_string()),
+                                    );
+                                    eprintln!("[ECONOMY] Пир {} отклонил тарифную политику: {}", peer, reason);
+                                } else {
+                                    eprintln!("[FAILOVER] Реплика отклонила запрос: {}", reason);
+                                }
                                 if let Some(next_peer) = failover_replicas.pop_front() {
                                     pending_fetch_peers.insert(next_peer);
                                     let _ = swarm.dial(next_peer);
