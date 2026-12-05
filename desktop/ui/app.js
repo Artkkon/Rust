@@ -90,11 +90,11 @@ async function pollControlEvents() {
     const events = await invoke("get_control_events");
     for (const event of events) {
       if (seenControlEventIds.has(event.command_id)) continue;
+      if (!pendingControlCommands.has(event.command_id)) continue;
       seenControlEventIds.add(event.command_id);
       if (seenControlEventIds.size > 256) {
         seenControlEventIds.delete(seenControlEventIds.values().next().value);
       }
-      if (!pendingControlCommands.has(event.command_id)) continue;
       pendingControlCommands.delete(event.command_id);
       if (event.status === "applied_locally") {
         const peers = Number(event.peers_targeted || 0);
