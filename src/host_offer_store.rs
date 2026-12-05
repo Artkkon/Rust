@@ -416,9 +416,11 @@ mod tests {
             let mut conflict = offer.clone();
             conflict.price_per_mb_storage += 1;
             assert_eq!(store.store_remote_offer(peer, conflict, unix_now()), Err("conflicting_offer_version"));
-            let mut stale = offer.clone();
-            stale.offer_version = 0;
-            assert_eq!(store.store_remote_offer(peer, stale, unix_now()), Err("invalid_offer_version"));
+            let mut newer = offer.clone();
+            newer.offer_version = 2;
+            assert_eq!(store.store_remote_offer(peer, newer, unix_now()), Ok(2));
+            let stale = offer.clone();
+            assert_eq!(store.store_remote_offer(peer, stale, unix_now()), Err("stale_offer_version"));
         }
         let _ = fs::remove_dir_all(dir);
     }
