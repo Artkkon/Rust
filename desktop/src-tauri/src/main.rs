@@ -132,9 +132,9 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
         return Err("Port must be between 1 and 65535".to_string());
     }
     let mut slot = process.0.lock().map_err(|_| "Node process lock poisoned")?;
-    if let Some(child) = slot.as_mut() {
-        if child.try_wait().map_err(|error| error.to_string())?.is_none() {
-            return Ok(child.id());
+    if let Some(node) = slot.as_mut() {
+        if node.child.try_wait().map_err(|error| error.to_string())?.is_none() {
+            return Ok(node.child.id());
         }
         *slot = None;
     }
@@ -207,7 +207,7 @@ fn send_node_control(
         return Err("Node process has exited".to_string());
     }
     node.control_stdin.write_all(&encoded).map_err(|error| format!("Cannot write to node control pipe: {error}"))?;
-    node.control_stdin.write_all(b"\\n").map_err(|error| format!("Cannot delimit node control message: {error}"))?;
+    node.control_stdin.write_all(b"\n").map_err(|error| format!("Cannot delimit node control message: {error}"))?;
     node.control_stdin.flush().map_err(|error| format!("Cannot flush node control pipe: {error}"))?;
     Ok(())
 }
