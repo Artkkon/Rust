@@ -4,6 +4,7 @@ let snapshot = null;
 let toastTimer;
 let activeCommandId = null;
 const pendingControlCommands = new Map();
+const seenControlEventIds = new Set();
 
 function showToast(message) {
   const toast = $("toast");
@@ -88,6 +89,11 @@ async function pollControlEvents() {
   try {
     const events = await invoke("get_control_events");
     for (const event of events) {
+      if (seenControlEventIds.has(event.command_id)) continue;
+      seenControlEventIds.add(event.command_id);
+      if (seenControlEventIds.size > 256) {
+        seenControlEventIds.delete(seenControlEventIds.values().next().value);
+      }
       if (!pendingControlCommands.has(event.command_id)) continue;
       pendingControlCommands.delete(event.command_id);
       if (event.status === "applied_locally") {
