@@ -6,7 +6,8 @@
 
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReplicaState {
     Primary,
     Follower,
@@ -16,7 +17,7 @@ pub enum ReplicaState {
     Quarantined,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplicaMember {
     pub peer_id: String,
     pub state: ReplicaState,
@@ -28,7 +29,7 @@ pub struct ReplicaMember {
     pub attested: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplicaSet {
     /// Monotonically increasing fencing epoch for the single writer.
     pub writer_epoch: u64,
