@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const SCHEMA_VERSION: u32 = 1;
 const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PRODUCT_REPLICA_SETS: usize = 10_000;
+const MAX_REPLICAS_PER_PRODUCT: usize = 1_024;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -298,6 +299,9 @@ fn validate_replica_set(replica_set: &ReplicaSet) -> Result<(), String> {
     if replica_set.members.is_empty() {
         return Err("replica_set_must_not_be_empty".to_string());
     }
+    if replica_set.members.len() > MAX_REPLICAS_PER_PRODUCT {
+        return Err("replica_set_exceeds_member_limit".to_string());
+    }
     let mut peer_ids = HashSet::with_capacity(replica_set.members.len());
     let mut primary_count = 0usize;
     for member in &replica_set.members {
@@ -438,6 +442,10 @@ mod tests {
         let mut two_primaries = initial_set();
         two_primaries.members[1].state = ReplicaState::Primary;
         assert!(store.create("two-primaries", two_primaries).is_err());
+
+        let mut no_primary = initial_set();
+        no_primary.members[0].state = ReplicaState::Follower;
+        assert!(store.create("no-primary", no_primary).is_err());
         drop(store);
         let _ = fs::remove_dir_all(dir);
     }
