@@ -427,6 +427,31 @@ pub async fn run_p2p_node(
                 let now = Instant::now();
                 let now_unix = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                 host_offers.retain(|_, offer| offer.expires_at_unix > now_unix);
+                let renewal_offer = {
+                    let mut local_offer = host_offer_state.lock().unwrap();
+                    if local_offer.expires_at_unix <= now_unix.saturating_add(15 * 60) {
+                        if local_offer.renew(now_unix).is_ok() {
+                            Some(local_offer.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(offer) = renewal_offer {
+                    for peer in connected_peers.iter().copied() {
+                        swarm.behaviour_mut().rpc.send_request(
+                            &peer,
+                            HostRpcRequest::PublishHostOffer(offer.clone()),
+                        );
+                    }
+                    eprintln!(
+                        "[HOST-OFFER] Обновлено предложение v{} и отправлено {} подключённым пирам",
+                        offer.offer_version,
+                        connected_peers.len()
+                    );
+                }
                 let expired: Vec<_> = pending_host_offer_peers
                     .iter()
                     .filter_map(|(request_id, pending)| {
@@ -579,7 +604,17 @@ pub async fn run_p2p_node(
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         connected_peers.insert(peer_id);
-                        let local_offer = host_offer_state.lock().unwrap().clone();
+                        let now_unix = SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let local_offer = {
+                            let mut offer = host_offer_state.lock().unwrap();
+                            if offer.expires_at_unix <= now_unix {
+                                let _ = offer.renew(now_unix);
+                            }
+                            offer.clone()
+                        };
                         swarm.behaviour_mut().rpc.send_request(
                             &peer_id,
                             HostRpcRequest::PublishHostOffer(local_offer.clone()),
