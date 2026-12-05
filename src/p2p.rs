@@ -335,7 +335,7 @@ pub async fn run_p2p_node(
     }
     println!(
         "[ECONOMY] Тарифная политика v{}: комиссия владельца {} bps ({:.2}%), казна: {}",
-        initial_policy.offer_version,
+        initial_policy.policy_version,
         initial_policy.protocol_fee_bps,
         (initial_policy.protocol_fee_bps as f64) / 100.0,
         initial_policy.treasury_address
@@ -1306,11 +1306,11 @@ mod privacy_placement_tests {
 
     #[test]
     fn local_control_accepts_versioned_envelopes_and_rejects_unknown_fields() {
-        let valid = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_host_offer","payload":{"query":"fee_bps=250"}}"#;
+        let valid = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_host_offer","payload":{"query":"storage=250"}}"#;
         assert!(parse_local_control_command(valid).is_ok());
-        let unknown_field = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_host_offer","payload":{"query":"fee_bps=1"},"extra":true}"#;
+        let unknown_field = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_host_offer","payload":{"query":"storage=1"},"extra":true}"#;
         assert!(parse_local_control_command(unknown_field).is_err());
-        assert!(parse_local_control_command(r#"{"command":"update_host_offer","payload":{"query":"fee_bps=1"}}"#).is_err());
+        assert!(parse_local_control_command(r#"{"command":"update_host_offer","payload":{"query":"storage=1"}}"#).is_err());
     }
 
     #[test]
@@ -1322,13 +1322,62 @@ mod privacy_placement_tests {
 
     #[test]
     fn local_policy_query_rejects_unknown_duplicate_and_out_of_range_fields() {
-        assert!(validate_local_policy_query("fee_bps=250&storage=10").is_ok());
+        assert!(validate_local_policy_query("storage=10&bw=20").is_ok());
         assert!(validate_local_policy_query("fee_bps=5001").is_err());
-        assert!(validate_local_policy_query("fee_bps=250&fee_bps=300").is_err());
+        assert!(validate_local_policy_query("storage=10&storage=20").is_err());
         assert!(validate_local_policy_query("unexpected=1").is_err());
-        assert!(validate_local_policy_query("fee_bps=abc").is_err());
+        assert!(validate_local_policy_query("storage=abc").is_err());
     }
 
+    fn test_offer(version: u64, now: u64) -> HostOffer {
+        HostOffer {
+            offer_version: version,
+            price_per_mb_storage: 10,
+            price_per_mb_bandwidth: 5,
+            price_per_mb_ram: 20,
+            price_per_mb_vram: 150,
+            price_per_gpu_second: 50,
+            issued_at_unix: now,
+            expires_at_unix: now + 3600,
+            workload_capabilities: vec!["wasm".to_string()],
+            privacy_capabilities: vec!["standard".to_string()],
+        }
+    }
+
+    #[test]
+    fn host_offer_is_scoped_to_authenticated_publisher_and_does_not_replace_local_offer() {
+        let host_a = peer();
+        let host_b = peer();
+        let mut offers = HashMap::new();
+        let host_b_local_offer = test_offer(7, 1_000);
+        offers.insert(host_b, host_b_local_offer.clone());
+        let accepted = store_host_offer(&mut offers, host_a, test_offer(1, 1_000), 1_000);
+        assert_eq!(accepted, Ok(1));
+        assert_eq!(offers.get(&host_a), Some(&test_offer(1, 1_000)));
+        assert_eq!(offers.get(&host_b), Some(&host_b_local_offer));
+    }
+
+    #[test]
+    fn host_offer_versions_are_monotonic_idempotent_and_conflict_checked() {
+        let publisher = peer();
+        let mut offers = HashMap::new();
+        assert_eq!(store_host_offer(&mut offers, publisher, test_offer(2, 1_000), 1_000), Ok(2));
+        assert_eq!(store_host_offer(&mut offers, publisher, test_offer(2, 1_000), 1_000), Ok(2));
+        let mut conflict = test_offer(2, 1_000);
+        conflict.price_per_mb_storage += 1;
+        assert_eq!(store_host_offer(&mut offers, publisher, conflict, 1_000), Err("conflicting_offer_version"));
+        assert_eq!(store_host_offer(&mut offers, publisher, test_offer(1, 1_000), 1_000), Err("stale_offer_version"));
+    }
+
+    #[test]
+    fn expired_host_offers_are_rejected() {
+        let publisher = peer();
+        let mut offers = HashMap::new();
+        let mut expired = test_offer(1, 1_000);
+        expired.expires_at_unix = 1_100;
+        assert_eq!(store_host_offer(&mut offers, publisher, expired, 1_101), Err("offer_expired_or_invalid_lifetime"));
+        assert!(!offers.contains_key(&publisher));
+    }
     #[test]
     fn local_control_rejects_oversized_messages() {
         let oversized = format!(
