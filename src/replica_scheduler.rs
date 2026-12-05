@@ -81,7 +81,10 @@ impl HandoffPlan {
         let Some(primary) = primaries.next() else {
             return false;
         };
-        if primaries.next().is_some() || primary.peer_id != self.old_primary_peer_id {
+        if primaries.next().is_some()
+            || primary.peer_id != self.old_primary_peer_id
+            || !primary.healthy
+        {
             return false;
         }
 
