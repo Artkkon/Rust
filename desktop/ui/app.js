@@ -110,11 +110,11 @@ function renderPolicyPeerProgress(pending, timedOut = false) {
   };
   const peerDetails = Array.from(pending.outcomes.entries())
     .map(([peerId, status]) => peerId.slice(0, 18) + "…: " + (statusLabels[status] || status))
-    .join("\\n");
+    .join("\n");
   setText("policy-peer-status", target === 0
     ? "Нет подключённых пиров для распространения политики."
     : "Ответы пиров (" + received + "/" + target + "): " + (parts.join("; ") || "ожидание") +
-      (peerDetails ? "\\n" + peerDetails : ""));
+      (peerDetails ? "\n" + peerDetails : ""));
 }
 
 async function pollControlEvents() {
