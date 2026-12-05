@@ -39,7 +39,7 @@ Initial selection rules:
 
 ## Implementation staging
 
-The first code increment introduces a pure placement evaluator and deterministic tests. It deliberately does not yet advertise remote capacity or change the current demo deployment path. The next increment must add authenticated, expiring capacity advertisements, integrate them with peer admission and the tenant scheduler, and add multi-node tests. Production scheduling also requires reservations/leases to prevent concurrent overcommit.
+The first code increment introduces a pure placement evaluator and deterministic tests. Nodes now exchange authenticated, timestamped capacity snapshots over the existing Noise-authenticated libp2p request-response channel. Snapshots are validated, limited to 4096 connected publishers, retained only in memory, and pruned after 90 seconds. They remain advisory and do not reserve resources. The pure selector is not yet wired into the demo deployment path; the next increment must integrate it with peer admission and tenant scheduling, then add multi-node tests. Production scheduling also requires reservations/leases to prevent concurrent overcommit.
 
 ## Acceptance tests
 
