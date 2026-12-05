@@ -59,10 +59,10 @@ impl HostOfferStore {
                 format!("cannot acquire node state lock: {error}")
             }
         })?;
-        writeln!(lock_file, "pid={}", std::process::id())
-            .and_then(|_| lock_file.sync_all())
+        let mut process_lock = ProcessLock { path: lock_path, _file: lock_file };
+        writeln!(process_lock._file, "pid={}", std::process::id())
+            .and_then(|_| process_lock._file.sync_all())
             .map_err(|error| format!("cannot persist node state lock: {error}"))?;
-        let process_lock = ProcessLock { path: lock_path, _file: lock_file };
 
         let state_path = state_dir.join("host-offers.json");
         let mut state = if state_path.exists() {
@@ -74,7 +74,7 @@ impl HostOfferStore {
             if metadata.len() > MAX_STORE_BYTES {
                 return Err("host offer store exceeds the maximum supported size".to_string());
             }
-            let mut file = File::open(&state_path)
+            let file = File::open(&state_path)
                 .map_err(|error| format!("cannot open host offer store: {error}"))?;
             let mut encoded = Vec::with_capacity(metadata.len() as usize);
             file.take(MAX_STORE_BYTES + 1)
@@ -122,8 +122,10 @@ impl HostOfferStore {
             if peer_id.is_empty() || peer_id.len() > 128 {
                 return Err("persisted remote host offer has an invalid publisher id".to_string());
             }
-            offer.validate_at(now)
-                .map_err(|reason| format!("persisted remote offer from {peer_id} is invalid: {reason}"))?;
+            if offer.expires_at_unix > now {
+                offer.validate_at(now)
+                    .map_err(|reason| format!("persisted remote offer from {peer_id} is invalid: {reason}"))?;
+            }
         }
 
         let first_run = !state_path.exists();
