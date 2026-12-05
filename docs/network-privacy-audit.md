@@ -222,3 +222,17 @@ No code change is made in this audit update. The route separation must be implem
 The required remediation direction is now specified in [Gateway Data-Plane and Management-Plane Separation ADR](adr-gateway-control-plane-separation.md). It supersedes any interpretation that changing the shared listener to loopback alone is a sufficient fix: the public workload endpoint must remain available according to workload policy, while management actions move behind authenticated local IPC. Until that control channel exists, management operations must fail closed and must not remain exposed through the public listener.
 
 This is a design decision only. No gateway code has been changed by this documentation update.
+
+
+## Gateway remediation implementation update — 2026-12-05
+
+The earlier statement above that no Gateway code change had been made is superseded by the following branch update:
+
+- The public HTTP handler now reserves `/dashboard`, `/api/update-policy`, and `/api/deploy` and returns 404 for those paths before workload execution.
+- The legacy dashboard and state-changing management handlers were removed from the public listener.
+- The Desktop-launched node now receives a private inherited stdin control pipe. The first implemented operation is a locally signed tariff-policy update; both the Tauri backend and node validate the bounded command payload.
+- No new network listener was introduced for management.
+- Production workload deployment is still intentionally unavailable through Desktop IPC because the existing helper is a demo path using a hard-coded test tenant key.
+- The inherited stdin pipe is a parent-child control channel only. It is not yet a persistent-service IPC endpoint with independent Windows named-pipe ACLs / Linux socket permissions, acknowledgements, or cross-user policy.
+
+The public listener remains a prototype HTTP server with a minimal request parser. This remediation removes the identified public management actions; it does not make the listener a production-grade HTTP server or establish full Gateway security. CI must validate the current implementation before this increment is considered complete.
