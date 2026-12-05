@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 let snapshot = null;
 let toastTimer;
 let activeCommandId = null;
+const pendingControlCommands = new Map();
 
 function showToast(message) {
   const toast = $("toast");
@@ -72,6 +73,7 @@ async function updateNodePolicy() {
   button.disabled = true;
   try {
     activeCommandId = await invoke("update_node_policy", { query: pairs.join("&") });
+    pendingControlCommands.set(activeCommandId, Date.now());
     setText("policy-status", "Команда отправлена узлу (ID: " + activeCommandId + "). Ожидается подтверждение локального применения.");
     showToast("Команда отправлена. Ожидаем подтверждение узла.");
   } catch (error) {
@@ -86,7 +88,8 @@ async function pollControlEvents() {
   try {
     const events = await invoke("get_control_events");
     for (const event of events) {
-      if (event.command_id !== activeCommandId) continue;
+      if (!pendingControlCommands.has(event.command_id)) continue;
+      pendingControlCommands.delete(event.command_id);
       if (event.status === "applied_locally") {
         const peers = Number(event.peers_targeted || 0);
         setText("policy-status",
@@ -104,6 +107,14 @@ async function pollControlEvents() {
         };
         setText("policy-status", "Узел отклонил команду: " +
           (errors[event.error_code] || event.error_code || "неизвестная ошибка") + ".");
+      }
+    }
+    for (const [commandId, sentAt] of pendingControlCommands) {
+      if (Date.now() - sentAt > 15000) {
+        pendingControlCommands.delete(commandId);
+        if (commandId === activeCommandId) {
+          setText("policy-status", "Время ожидания подтверждения истекло. Это не означает, что команда не была применена; проверьте журнал узла.");
+        }
       }
     }
   } catch (error) {
