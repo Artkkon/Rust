@@ -179,6 +179,24 @@ mod tests {
     }
 
     #[test]
+    fn invalid_or_oversized_capability_labels_are_rejected() {
+        let mut offer = HostOffer::new_default(1_000);
+        offer.workload_capabilities.push("x".repeat(65));
+        assert_eq!(offer.validate_at(1_001), Err("invalid_offer_capabilities"));
+    }
+
+    #[test]
+    fn host_price_updates_do_not_change_protocol_policy() {
+        let mut offer = HostOffer::new_default(1_000);
+        let protocol = ProtocolEconomicPolicy::default();
+        assert!(offer.update_prices(100, 50, 20, 10, 5, 1_100).is_ok());
+        assert_eq!(offer.offer_version, 2);
+        assert_eq!(offer.price_per_mb_storage, 100);
+        assert_eq!(protocol.protocol_fee_bps, 1000);
+        assert_eq!(protocol.policy_version, 1);
+    }
+
+    #[test]
     fn billing_uses_host_prices_and_protocol_fee_as_separate_inputs() {
         let offer = HostOffer::new_default(1_000);
         let protocol = ProtocolEconomicPolicy::default();
