@@ -1,0 +1,8 @@
+{
+  "max_cpu_millis": 2000,
+  "max_memory_mb": 1024,
+  "max_disk_mb": 4096,
+  "max_gpu_vram_mb": 0,
+  "max_inbound_ports": 2,
+  "max_outbound_destinations": 0
+}

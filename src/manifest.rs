@@ -18,7 +18,7 @@ pub struct WorkloadManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeRequirement {
     Wasm,
     ManagedService { template: String, version: String },
@@ -70,7 +70,7 @@ pub enum TransportProtocol {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum OutboundPolicy {
     #[default]
     Disabled,
@@ -88,7 +88,8 @@ pub struct StorageRequest {
     pub volume_count: u8,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostExecutionLimits {
     pub max_cpu_millis: u32,
     pub max_memory_mb: u32,
@@ -116,7 +117,30 @@ pub enum ManifestError {
 
 impl std::fmt::Display for ManifestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        f.write_str(match self {
+            Self::UnsupportedSchemaVersion => "schema_version must be 1",
+            Self::InvalidWorkloadId => {
+                "workload_id must contain 1 to 64 ASCII letters, digits, hyphens or underscores"
+            }
+            Self::ZeroCpu => "cpu_millis must be greater than zero",
+            Self::ZeroMemory => "memory_mb must be greater than zero",
+            Self::ZeroDisk => "disk_mb must be greater than zero",
+            Self::ResourceLimitExceeded(resource) => {
+                return write!(f, "{resource} exceeds the supplied host limit")
+            }
+            Self::TooManyInboundPorts => "inbound port count exceeds the supplied host limit",
+            Self::InvalidInboundPort => "inbound port must be greater than zero",
+            Self::DuplicateInboundPort => "duplicate inbound port and protocol",
+            Self::TooManyOutboundDestinations => {
+                "outbound destination count exceeds the supplied host limit"
+            }
+            Self::InvalidOutboundDestination => {
+                "invalid or duplicate restricted outbound destination"
+            }
+            Self::InvalidStorageRequest => {
+                "volume_count must be at most 16 and requires persistent storage when positive"
+            }
+        })
     }
 }
 

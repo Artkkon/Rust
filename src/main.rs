@@ -5,6 +5,7 @@ mod economy;
 mod identity;
 mod host_offer_store;
 mod manifest;
+mod manifest_cli;
 mod p2p;
 mod placement;
 mod replica_scheduler;
@@ -18,9 +19,26 @@ mod workload;
 use identity::NodeIdentity;
 use libp2p::identity::Keypair;
 use std::env;
+use std::ffi::OsStr;
+use std::process::ExitCode;
+
+fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() == Some(OsStr::new("check-manifest")) {
+        return match manifest_cli::run(args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    run_node()?;
+    Ok(ExitCode::SUCCESS)
+}
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw_args: Vec<String> = env::args().collect();
     let args: Vec<String> = if raw_args.len() == 1 {
         let mut defaults = vec![raw_args[0].clone(), "p2p".to_string(), "9001".to_string()];
@@ -70,5 +88,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");
+    println!("{}", manifest_cli::USAGE);
     Ok(())
 }

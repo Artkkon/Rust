@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "workload_id": "web-demo",
+  "runtime": "wasm",
+  "resources": { "cpu_millis": 500, "memory_mb": 256, "disk_mb": 128 },
+  "network": { "inbound": [{ "protocol": "tcp", "port": 8080 }] },
+  "storage": { "persistent": false },
+  "privacy": "standard"
+}

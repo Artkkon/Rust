@@ -57,6 +57,23 @@ After verifying the descriptor, the CLI prompts on the local terminal for the
 the passphrase prompt if the original passphrase was empty. Success confirms
 both the Ed25519 and X25519 public keys match the backup.
 
+## Checking a workload manifest before placement
+
+From the repository root, compare a workload request with a host's limits:
+
+```sh
+cargo run --locked -- check-manifest examples/manifests/web.json --limits examples/manifests/host-limits.json
+```
+
+In a release archive, the same subcommand is available on `decentralhost`
+(`decentralhost.exe` on Windows). Supply both files as UTF-8 JSON, up to 64 KiB
+each. The example limits can be replaced with the operator's own limits.
+The command runs locally and returns zero when the v1 declaration passes
+validation. On failure it writes the reason to stderr and exits with an error.
+Success covers the declaration and the supplied limits. Placement also requires
+an available host, a compatible runtime and, for Confidential workloads, verified
+TEE evidence.
+
 ## Running a node
 
 ```bash
