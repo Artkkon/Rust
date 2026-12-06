@@ -218,6 +218,42 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_descriptor_publishers_cannot_overwrite_each_other() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tenant.dhti");
+        let bytes = hex::decode(include_str!("../tests/fixtures/dhti-v2.hex").trim()).unwrap();
+        let descriptor = TenantRecoveryBundleV2::from_bytes(&bytes).unwrap();
+        let start = Arc::new(Barrier::new(3));
+
+        let first_path = path.clone();
+        let first_descriptor = descriptor.clone();
+        let first_start = Arc::clone(&start);
+        let first = std::thread::spawn(move || {
+            first_start.wait();
+            save_new_descriptor(&first_path, &first_descriptor)
+        });
+
+        let second_path = path.clone();
+        let second_descriptor = descriptor.clone();
+        let second_start = Arc::clone(&start);
+        let second = std::thread::spawn(move || {
+            second_start.wait();
+            save_new_descriptor(&second_path, &second_descriptor)
+        });
+
+        start.wait();
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_ne!(results[0].is_ok(), results[1].is_ok());
+
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(saved, bytes);
+        TenantRecoveryBundleV2::from_bytes(&saved).unwrap();
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
     fn destination_preflight_rejects_existing_files_without_modifying_them() {
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("tenant.dhti");
