@@ -37,3 +37,20 @@ fn verify_descriptor_checks_the_supplied_fingerprint() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn generate_identity_refuses_noninteractive_output_before_revealing_words() {
+    let dir =
+        std::env::temp_dir().join(format!("dh-owner-generate-{:032x}", rand::random::<u128>()));
+    let output = Command::new(env!("CARGO_BIN_EXE_dh-owner"))
+        .arg("generate-identity")
+        .arg(&dir)
+        .arg("0")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
+    assert!(!dir.exists());
+}

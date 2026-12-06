@@ -719,4 +719,85 @@ mod tests {
             &device.verifying_key().to_bytes()
         );
     }
+
+    #[test]
+    fn recovered_tenant_key_opens_serialized_owner_workload_envelope() {
+        use crate::privacy_profile::PrivacyProfile;
+        use crate::workload_envelope::OwnerWrappedWorkloadKey;
+        use crate::workload_keys::WorkloadKeyMaterial;
+
+        let (phrase, passphrase, tenant_id) = vector_recovery();
+        let bundle =
+            TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
+                .unwrap();
+        let workload_id = WorkloadId::from_bytes([0x4d; 32]);
+        let workload_key = WorkloadKeyMaterial::generate(workload_id).unwrap();
+        let manifest_hash = [0x84; 32];
+        let envelope = OwnerWrappedWorkloadKey::seal(
+            &workload_key,
+            bundle.tenant_encryption_public_key(),
+            PrivacyProfile::Standard,
+            manifest_hash,
+        )
+        .unwrap();
+        let encoded = envelope.to_bytes();
+        let decoded = OwnerWrappedWorkloadKey::from_bytes(&encoded).unwrap();
+
+        let opened = bundle
+            .with_owner_encryption_key(&phrase, &passphrase, |owner_key| {
+                decoded.open(
+                    owner_key,
+                    workload_id,
+                    workload_key.key_epoch(),
+                    PrivacyProfile::Standard,
+                    manifest_hash,
+                )
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(opened.as_bytes(), workload_key.as_bytes());
+    }
+
+    #[test]
+    fn invalid_recovery_or_envelope_context_never_opens_owner_workload_key() {
+        use crate::privacy_profile::PrivacyProfile;
+        use crate::workload_envelope::OwnerWrappedWorkloadKey;
+        use crate::workload_keys::WorkloadKeyMaterial;
+        use std::cell::Cell;
+
+        let (phrase, passphrase, tenant_id) = vector_recovery();
+        let bundle =
+            TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
+                .unwrap();
+        let workload_id = WorkloadId::from_bytes([0x5e; 32]);
+        let workload_key = WorkloadKeyMaterial::generate(workload_id).unwrap();
+        let manifest_hash = [0x95; 32];
+        let envelope = OwnerWrappedWorkloadKey::seal(
+            &workload_key,
+            bundle.tenant_encryption_public_key(),
+            PrivacyProfile::Confidential,
+            manifest_hash,
+        )
+        .unwrap();
+        let wrong_passphrase = RecoveryPassphrase::new("wrong".to_owned());
+        let callback_called = Cell::new(false);
+        let wrong_recovery = bundle
+            .with_owner_encryption_key(&phrase, &wrong_passphrase, |_| callback_called.set(true));
+        assert!(wrong_recovery.is_err());
+        assert!(!callback_called.get());
+
+        let wrong_context = bundle
+            .with_owner_encryption_key(&phrase, &passphrase, |owner_key| {
+                envelope.open(
+                    owner_key,
+                    workload_id,
+                    workload_key.key_epoch(),
+                    PrivacyProfile::Standard,
+                    manifest_hash,
+                )
+            })
+            .unwrap();
+        assert!(wrong_context.is_err());
+    }
 }

@@ -12,20 +12,25 @@ Decentralized workload hosting built with Rust, libp2p and Wasmtime.
 
 ## Creating a tenant identity
 
-On the owner's computer, use an already backed-up English 24-word BIP-39
-phrase and its passphrase to create a **new** identity. For example, to use
-tenant slot zero, run:
+On the owner's computer, create a fresh identity and recovery phrase in an
+interactive terminal. For example, to use tenant slot zero, run:
 
 ```sh
-./dh-owner create-identity tenant.dhti 0
+./dh-owner generate-identity tenant.dhti 0
 ```
 
-Enter both values twice at the hidden terminal prompts. The command publishes
-the public descriptor at a new path and prints its fingerprint. Keep a backup
-of the descriptor and an independent trusted copy of its fingerprint. Each
-creation generates a fresh random Tenant ID, even with identical inputs.
-To recover an existing identity, use its original descriptor with
-`verify-recovery`.
+The command displays a newly generated 24-word phrase once, then asks for a
+passphrase and confirmation of both values through hidden terminal prompts.
+It refuses to display the phrase when standard output is redirected. Store
+the phrase offline; never paste it into a file, command line, ticket or chat.
+Only after confirmation does the command publish the public descriptor at a
+new path and print its fingerprint. Keep a backup of the descriptor and an
+independent trusted copy of its fingerprint. Each creation generates a fresh
+random Tenant ID.
+
+To make a descriptor for an already backed-up phrase, use
+`create-identity <file> <tenant-slot>`. To verify recovery of an existing
+identity, use its original descriptor with `verify-recovery`.
 
 ## Checking a tenant recovery descriptor
 
