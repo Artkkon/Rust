@@ -3,6 +3,7 @@ mod owner_windows;
 mod owner_vault;
 mod owner_key_registry;
 mod owner_rotation;
+mod owner_data;
 mod signed_owner_envelope;
 mod owner_file_access;
 #[cfg(target_os = "linux")]
@@ -173,6 +174,7 @@ fn run() -> Result<(), &'static str> {
         Some("verify-registered-key") => return owner_vault::run_registered(args, false),
         Some("prepare-key-rotation") => return owner_vault::run_rotation(args, true),
         Some("verify-prepared-rotation") => return owner_vault::run_rotation(args, false),
+        Some("stage-rotation-data") => return owner_vault::run_stage_data(args),
         Some("verify-descriptor") => false,
         Some("verify-recovery") => true,
         _ => return Err(usage),

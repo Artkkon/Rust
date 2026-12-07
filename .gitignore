@@ -11,3 +11,6 @@
 
 # Prepared owner rotation packages
 *.dhrt
+
+# Experimental owner data records
+*.dhdr

@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -151,6 +151,7 @@ enum Mode {
     VerifyRegistered,
     PrepareRotation,
     VerifyPreparedRotation,
+    StageRotationData,
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
@@ -240,9 +241,67 @@ fn verify_prepared_rotation(
     })?
 }
 
+pub(super) fn run_stage_data(args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+    run_mode(args, Mode::StageRotationData)
+}
+
+struct StageArgs {
+    kind: crate::owner_data::DataKind,
+    sequence: u64,
+    record_id: [u8; 32],
+    source_hash: [u8; 32],
+    package_hash: [u8; 32],
+    source: OsString,
+    output: OsString,
+}
+
+fn path_option(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<OsString, &'static str> {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(name)) { return Err(USAGE); }
+    args.next().ok_or(USAGE)
+}
+
+fn stage_rotation_data(
+    descriptor: &TenantRecoveryBundleV2, phrase: &RecoveryPhrase, passphrase: &RecoveryPassphrase,
+    checkpoint: &KeyCheckpoint, current: &SignedOwnerEnvelope, package: &PreparedRotation,
+    context: KeyContext, args: StageArgs,
+) -> Result<(), &'static str> {
+    use crate::owner_data::{DataContext, MAX_RECORD};
+    if blake3::hash(package.as_bytes()).as_bytes() != &args.package_hash {
+        return Err("prepared rotation does not match trusted package hash");
+    }
+    let old_epoch = checkpoint.epoch();
+    let next_epoch = checked_authority_epoch(u64::from(old_epoch) + 1)?;
+    let old_authority = descriptor.derive_workload_authority(phrase, passphrase, context.workload_id, old_epoch)?;
+    let next_authority = descriptor.derive_workload_authority(phrase, passphrase, context.workload_id, next_epoch)?;
+    verify_record_hash(&current.to_bytes(), checkpoint.envelope_hash())?;
+    let old = current.verify(&old_authority)?;
+    let next_signed = package.verify(checkpoint, &old_authority)?;
+    let next_hash = record_hash(&next_signed.to_bytes())?;
+    let next = next_signed.verify(&next_authority)?;
+    let mut source = Vec::new();
+    crate::owner_file_access::open_regular(Path::new(&args.source), true)?
+        .take((MAX_RECORD + 1) as u64).read_to_end(&mut source)
+        .map_err(|_| "cannot read source owner data")?;
+    let data_context = DataContext {
+        workload_id: context.workload_id, epoch: u64::from(old_epoch),
+        profile: context.profile, manifest_hash: context.manifest_hash,
+        kind: args.kind, sequence: args.sequence, record_id: args.record_id,
+        envelope_hash: *checkpoint.envelope_hash(),
+    };
+    let output = descriptor.with_owner_encryption_key(phrase, passphrase, |owner| {
+        let old_key = old.open(owner, context.workload_id, u64::from(old_epoch), context.profile, context.manifest_hash)?;
+        let next_key = next.open(owner, context.workload_id, u64::from(next_epoch), context.profile, context.manifest_hash)?;
+        crate::owner_data::stage(&old_key, &next_key, data_context, next_hash, &args.source_hash, &source)
+    })??;
+    crate::owner_file_access::publish_new_private(Path::new(&args.output), &output)?;
+    println!("Owner data record staged; no activation occurred.");
+    println!("Staged record BLAKE3 hash: {}", blake3::hash(&output).to_hex());
+    Ok(())
+}
+
 fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
     let create = mode == Mode::Create;
-    let rotation = matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation);
+    let rotation = matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation | Mode::StageRotationData);
     let descriptor_path = args.next().ok_or(USAGE)?;
     let envelope_path = args.next().ok_or(USAGE)?;
     let fingerprint = hex_field::<16>(&option(&mut args, "--expect-fingerprint")?)?;
@@ -290,6 +349,23 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
     } else {
         None
     };
+    let stage_args = if mode == Mode::StageRotationData {
+        let kind = match option(&mut args, "--data-kind")?.as_str() {
+            "payload" => crate::owner_data::DataKind::Payload,
+            "state" => crate::owner_data::DataKind::State,
+            _ => return Err("invalid data kind"),
+        };
+        let sequence = option(&mut args, "--sequence")?.parse::<u64>()
+            .map_err(|_| "invalid data sequence")?;
+        Some(StageArgs {
+            kind, sequence,
+            record_id: hex_field::<32>(&option(&mut args, "--record-id")?)?,
+            source_hash: hex_field::<32>(&option(&mut args, "--expect-source-hash")?)?,
+            package_hash: hex_field::<32>(&option(&mut args, "--expect-prepared-hash")?)?,
+            source: path_option(&mut args, "--source")?,
+            output: path_option(&mut args, "--output")?,
+        })
+    } else { None };
     if args.next().is_some() {
         return Err(USAGE);
     }
@@ -313,8 +389,12 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
             drop(passphrase);
             crate::owner_file_access::publish_new_private(prepared, package.as_bytes())?;
             println!("Rotation package prepared. Current key remains active; no execution key was released.");
+            println!("DHRT v1 package BLAKE3 hash: {}", blake3::hash(package.as_bytes()).to_hex());
         } else {
             let package = PreparedRotation::from_bytes(read_bounded(prepared, PACKAGE_LEN, true)?)?;
+            if let Some(stage) = stage_args {
+                return stage_rotation_data(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context, stage);
+            }
             verify_prepared_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context)?;
             println!("Prepared rotation verified. No activation or execution key release occurred.");
         }
