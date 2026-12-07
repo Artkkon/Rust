@@ -2,15 +2,16 @@
 //!
 //! This is an immutable envelope-file primitive, not a complete owner vault.
 //! Use an owner-controlled directory. The file contains public workload metadata
-//! and ciphertext, never the seed, root key, or plaintext DEK. HPKE Base mode
-//! does not prove sender identity. Authorization, rollback protection, a full OS
-//! vault, and durable key rotation are deliberately separate stages.
+//! and ciphertext, never the seed, root key, or plaintext DEK. A scoped owner
+//! signature authenticates the envelope. Rollback protection, a full OS vault,
+//! and durable key rotation are deliberately separate stages.
 
 use crate::privacy_profile::PrivacyProfile;
 use crate::tenant_identity::WorkloadId;
 use crate::tenant_identity_recovery::{TenantRecoveryBundleV2, BUNDLE_LEN};
 use crate::tenant_recovery::{RecoveryPassphrase, RecoveryPhrase};
-use crate::workload_envelope::{OwnerWrappedWorkloadKey, ENCODED_LEN};
+use crate::workload_envelope::OwnerWrappedWorkloadKey;
+use crate::signed_owner_envelope::{SignedOwnerEnvelope, FILE_LEN};
 use crate::workload_keys::WorkloadKeyMaterial;
 use std::ffi::OsString;
 use std::io::Read;
@@ -48,12 +49,12 @@ fn load_descriptor(
     Ok(descriptor)
 }
 
-fn save_new_envelope(path: &Path, envelope: &OwnerWrappedWorkloadKey) -> Result<(), &'static str> {
+fn save_new_envelope(path: &Path, envelope: &SignedOwnerEnvelope) -> Result<(), &'static str> {
     crate::owner_file_access::publish_new_private(path, &envelope.to_bytes())
 }
 
-fn load_envelope(path: &Path) -> Result<OwnerWrappedWorkloadKey, &'static str> {
-    OwnerWrappedWorkloadKey::from_bytes(&read_bounded(path, ENCODED_LEN, true)?)
+fn load_envelope(path: &Path) -> Result<SignedOwnerEnvelope, &'static str> {
+    SignedOwnerEnvelope::from_bytes(&read_bounded(path, FILE_LEN, true)?)
 }
 
 fn create_envelope(
@@ -61,7 +62,8 @@ fn create_envelope(
     phrase: &RecoveryPhrase,
     passphrase: &RecoveryPassphrase,
     context: KeyContext,
-) -> Result<OwnerWrappedWorkloadKey, &'static str> {
+) -> Result<SignedOwnerEnvelope, &'static str> {
+    let authority = descriptor.derive_workload_authority(phrase, passphrase, context.workload_id, 1)?;
     descriptor.with_owner_encryption_key(phrase, passphrase, |owner| {
         let key = WorkloadKeyMaterial::generate(context.workload_id)?;
         let envelope = OwnerWrappedWorkloadKey::seal(
@@ -80,7 +82,7 @@ fn create_envelope(
         if opened.as_bytes() != key.as_bytes() {
             return Err("workload key envelope self-check failed");
         }
-        Ok(envelope)
+        Ok(SignedOwnerEnvelope::sign(envelope, &authority))
     })?
 }
 
@@ -88,16 +90,29 @@ fn verify_envelope(
     descriptor: &TenantRecoveryBundleV2,
     phrase: &RecoveryPhrase,
     passphrase: &RecoveryPassphrase,
-    envelope: &OwnerWrappedWorkloadKey,
+    envelope: &SignedOwnerEnvelope,
     context: KeyContext,
     epoch: u64,
 ) -> Result<(), &'static str> {
+    let authority_epoch = checked_authority_epoch(epoch)?;
+    let authority = descriptor.derive_workload_authority(
+        phrase, passphrase, context.workload_id, authority_epoch,
+    )?;
+    // Authenticate before invoking HPKE decapsulation.
+    let envelope = envelope.verify(&authority)?;
     descriptor.with_owner_encryption_key(phrase, passphrase, |owner| {
         // Do not return or display decrypted key material.
         envelope
             .open(owner, context.workload_id, epoch, context.profile, context.manifest_hash)
             .map(drop)
     })?
+}
+
+fn checked_authority_epoch(epoch: u64) -> Result<u32, &'static str> {
+    if !(1..(1u64 << 31)).contains(&epoch) {
+        return Err("signed key epoch must be an integer from 1 through 2147483647");
+    }
+    Ok(epoch as u32)
 }
 
 fn option(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<String, &'static str> {
@@ -134,6 +149,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, create: bool) -> Res
             .filter(|epoch| *epoch > 0)
             .ok_or("key epoch must be a positive integer")?
     };
+    checked_authority_epoch(epoch)?;
     if args.next().is_some() {
         return Err(USAGE);
     }
@@ -226,7 +242,7 @@ mod tests {
         bytes.push(0);
         std::fs::write(&path, &bytes).unwrap();
         assert!(load_envelope(&path).is_err());
-        std::fs::write(&path, &bytes[..ENCODED_LEN - 1]).unwrap();
+        std::fs::write(&path, &bytes[..FILE_LEN - 1]).unwrap();
         assert!(load_envelope(&path).is_err());
     }
 
@@ -240,6 +256,15 @@ mod tests {
         let mut wrong = *descriptor.fingerprint();
         wrong[0] ^= 1;
         assert!(load_descriptor(&path, &wrong).is_err());
+    }
+
+    #[test]
+    fn signed_epoch_is_limited_to_the_approved_derivation_range() {
+        assert_eq!(checked_authority_epoch(1), Ok(1));
+        assert_eq!(checked_authority_epoch(2147483647), Ok(2147483647));
+        assert!(checked_authority_epoch(0).is_err());
+        assert!(checked_authority_epoch(2147483648).is_err());
+        assert!(checked_authority_epoch(u64::MAX).is_err());
     }
 
     #[test]

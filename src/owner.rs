@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod owner_windows;
 mod owner_vault;
+mod signed_owner_envelope;
 mod owner_file_access;
 #[cfg(windows)]
 mod private_file_windows;
