@@ -14,10 +14,10 @@ struct CreationAttributes {
     inherit_handle: i32,
 }
 
-struct CreationDescriptor(*mut core::ffi::c_void);
+pub(super) struct CreationDescriptor(*mut core::ffi::c_void);
 
 impl CreationDescriptor {
-    fn new() -> Result<Self, &'static str> {
+    pub(super) fn new() -> Result<Self, &'static str> {
         #[link(name = "Advapi32")]
         unsafe extern "system" {
             fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -34,6 +34,10 @@ impl CreationDescriptor {
             return Err("cannot build private Windows creation descriptor");
         }
         Ok(descriptor)
+    }
+
+    pub(super) fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0
     }
 
     fn attributes(&self) -> CreationAttributes {

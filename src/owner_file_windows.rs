@@ -4,11 +4,14 @@
 //! is opened without following its final reparse point, and all directory
 //! handles are kept open without FILE_SHARE_DELETE for the operation.
 //! Each ancestor is also checked with a conservative owner/DACL policy.
-//! This is not native handle-relative NT access. Privileged and same-account
-//! changes, drive mappings and already-authorized handles remain out of scope.
+//! Publication creates and renames a file relative to the checked parent
+//! handle. Ancestor walking and other opens remain path-based. Privileged
+//! and same-account changes, drive mappings and already-authorized handles
+//! remain out of scope.
 
 use std::fs::{File, OpenOptions};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -111,8 +114,8 @@ fn checked_absolute(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), &
 fn lock_directory(path: &Path) -> Result<File, &'static str> {
     let file = OpenOptions::new()
         .read(true)
-        // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL.
-        .access_mode(0x1 | 0x80 | 0x0002_0000)
+        // FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL.
+        .access_mode(0x1 | 0x20 | 0x80 | 0x0002_0000)
         // FILE_SHARE_READ | FILE_SHARE_WRITE, not FILE_SHARE_DELETE.
         .share_mode(0x1 | 0x2)
         .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
@@ -138,7 +141,90 @@ pub(super) fn lock_parent(path: &Path) -> Result<LockedPath, &'static str> {
     Ok(LockedPath { path: current, directories })
 }
 
-// Win32 FILE_RENAME_INFO uses a variable-length WCHAR array and a
+// Native NT structures use pointer alignment on both 32- and 64-bit Windows.
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: *mut c_void,
+    object_name: *mut UnicodeString,
+    attributes: u32,
+    security_descriptor: *mut c_void,
+    security_quality_of_service: *mut c_void,
+}
+
+// IO_STATUS_BLOCK's first member is a status/pointer union.
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_pointer: usize,
+    information: usize,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        handle: *mut *mut c_void, access: u32, attributes: *mut ObjectAttributes,
+        status: *mut IoStatusBlock, allocation_size: *mut i64, file_attributes: u32,
+        share_access: u32, disposition: u32, options: u32,
+        ea_buffer: *mut c_void, ea_length: u32,
+    ) -> i32;
+    fn NtSetInformationFile(
+        file: *mut c_void, status: *mut IoStatusBlock, information: *mut c_void,
+        length: u32, class: i32,
+    ) -> i32;
+}
+
+/// Create one new, private file in the exact directory represented by parent.
+/// No absolute path, separators, streams or parent traversal are accepted.
+pub(super) fn create_private_at(parent: &File, leaf: &OsStr) -> Result<File, &'static str> {
+    check_component(leaf)?;
+    let mut name: Vec<u16> = leaf.encode_wide().collect();
+    if name.len() > 255 {
+        return Err("Windows private file name too long");
+    }
+    let byte_len = (name.len() * 2) as u16;
+    name.push(0);
+    let mut unicode = UnicodeString {
+        length: byte_len, maximum_length: byte_len + 2, buffer: name.as_mut_ptr(),
+    };
+    let descriptor = crate::private_file_windows::CreationDescriptor::new()?;
+    let mut attributes = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.as_raw_handle().cast(),
+        object_name: &mut unicode,
+        attributes: 0x40, // OBJ_CASE_INSENSITIVE; no inheritable handle.
+        security_descriptor: descriptor.as_ptr(),
+        security_quality_of_service: core::ptr::null_mut(),
+    };
+    let mut handle = core::ptr::null_mut();
+    let mut status = IoStatusBlock { status_or_pointer: 0, information: 0 };
+    // GENERIC_WRITE | DELETE | READ_CONTROL | SYNCHRONIZE | READ_ATTRIBUTES.
+    // FILE_CREATE (not OPEN_IF), no sharing; synchronous non-directory file
+    // with FILE_OPEN_REPARSE_POINT. All buffers outlive the synchronous call.
+    let result = unsafe { NtCreateFile(
+        &mut handle, 0x4000_0000 | 0x0001_0000 | 0x0002_0000 | 0x0010_0000 | 0x80,
+        &mut attributes, &mut status, core::ptr::null_mut(), 0x80,
+        0, 2, 0x20 | 0x40 | 0x0020_0000, core::ptr::null_mut(), 0,
+    ) };
+    if result < 0 || handle.is_null() || handle as isize == -1 {
+        return Err("cannot exclusively create directory-relative Windows file");
+    }
+    // SAFETY: successful NtCreateFile returned an owned file handle.
+    let file = unsafe { File::from_raw_handle(handle) };
+    // FILE_CREATED = 2. Never accept an existing object as new.
+    if result != 0 || status.information != 2 {
+        return Err("unexpected Windows private file creation result");
+    }
+    Ok(file)
+}
+
+// Native FILE_RENAME_INFORMATION uses a variable-length WCHAR array and a
 // pointer-aligned header. Use an aligned allocation, including a terminating
 // NUL (not counted in FileNameLength) and room for the fixed C structure.
 #[repr(C)]
@@ -157,33 +243,35 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Publish exactly the already-open file, never reopen the temporary name.
-/// The destination is the checked absolute path and the caller keeps the
-/// ancestor chain locked. This is not a native NT relative-directory rename.
-pub(super) fn rename_new(file: &File, destination: &Path) -> Result<(), &'static str> {
-    let name: Vec<u16> = destination.as_os_str().encode_wide().collect();
-    if name.is_empty() || name.contains(&0) || name.len() > 32767 {
-        return Err("invalid Windows publication destination");
+/// Publish exactly the already-open file at a single leaf relative to the
+/// checked parent handle. The caller retains the whole ancestor chain.
+pub(super) fn rename_new(file: &File, parent: &File, leaf: &OsStr) -> Result<(), &'static str> {
+    check_component(leaf)?;
+    let name: Vec<u16> = leaf.encode_wide().collect();
+    if name.len() > 255 {
+        return Err("Windows publication name too long");
     }
     let offset = std::mem::offset_of!(RenameInfo, name);
-    let bytes = (offset + (name.len() + 1) * 2).max(std::mem::size_of::<RenameInfo>());
+    let bytes = std::mem::size_of::<RenameInfo>() + (name.len() + 1) * 2;
     let word = std::mem::size_of::<usize>();
     let mut buffer = vec![0usize; (bytes + word - 1) / word];
     let info = buffer.as_mut_ptr().cast::<RenameInfo>();
     // SAFETY: the aligned zero-filled buffer contains the fixed header and
     // sufficient trailing storage for the UTF-16 name, including its NUL.
-    // ReplaceIfExists is FALSE and RootDirectory is NULL.
+    // ReplaceIfExists is FALSE and RootDirectory is the checked parent.
     unsafe {
         (*info).flags = 0;
-        (*info).root_directory = core::ptr::null_mut();
+        (*info).root_directory = parent.as_raw_handle().cast();
         (*info).name_length = (name.len() * 2) as u32;
         core::ptr::copy_nonoverlapping(name.as_ptr(),
             buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(), name.len());
     }
-    // FileRenameInfo = 3. DELETE access is acquired at exclusive creation.
-    // The operating system rejects an already existing destination.
-    if unsafe { SetFileInformationByHandle(file.as_raw_handle().cast(), 3,
-        buffer.as_mut_ptr().cast(), bytes as u32) } == 0 {
+    // Native FileRenameInformation = 10. DELETE access is acquired at
+    // exclusive creation. The synchronous handle ensures completion before
+    // the stack and name buffer are released.
+    let mut status = IoStatusBlock { status_or_pointer: 0, information: 0 };
+    if unsafe { NtSetInformationFile(file.as_raw_handle().cast(), &mut status,
+        buffer.as_mut_ptr().cast(), bytes as u32, 10) } != 0 {
         return Err("cannot publish private Windows file without replacement");
     }
     Ok(())
@@ -211,15 +299,15 @@ mod tests {
         let target = root.path().join("final.dhwe");
         let guard = lock_parent(&target).unwrap();
         let temp = guard.path().parent().unwrap().join("pending");
-        let mut file = crate::private_file_windows::create_private_file(&temp).unwrap();
+        let mut file = create_private_at(guard.parent(), OsStr::new("pending")).unwrap();
         file.write_all(b"new").unwrap();
         file.sync_all().unwrap();
         assert!(fs::rename(&temp, root.path().join("stolen")).is_err());
         crate::owner_file_access::publish_new_private(&target, b"original").unwrap();
-        assert!(rename_new(&file, guard.path()).is_err());
+        assert!(rename_new(&file, guard.parent(), OsStr::new("final.dhwe")).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"original");
         let second = guard.path().with_file_name("new.dhwe");
-        rename_new(&file, &second).unwrap();
+        rename_new(&file, guard.parent(), OsStr::new("new.dhwe")).unwrap();
         drop(file);
         assert!(!temp.exists());
         assert_eq!(fs::read(second).unwrap(), b"new");
@@ -227,11 +315,42 @@ mod tests {
     }
 
     #[test]
+    fn relative_publication_rejects_paths_and_uses_selected_parent() {
+        use std::io::Write;
+        let root = crate::owner_file_access::private_test_dir();
+        let other = crate::owner_file_access::private_test_dir();
+        let guard = lock_parent(&root.path().join("final.dhwe")).unwrap();
+        let other_guard = lock_parent(&other.path().join("final.dhwe")).unwrap();
+        for bad in ["", ".", "..", "../escape", r"..\escape", r"C:\escape", "key:stream", "NUL"] {
+            assert!(create_private_at(guard.parent(), OsStr::new(bad)).is_err(), "{bad}");
+        }
+        let mut first = create_private_at(guard.parent(), OsStr::new("pending")).unwrap();
+        crate::private_file_windows::verify_private_handle(&first).unwrap();
+        first.write_all(b"first").unwrap();
+        first.sync_all().unwrap();
+        assert!(create_private_at(guard.parent(), OsStr::new("pending")).is_err());
+        let mut second = create_private_at(other_guard.parent(), OsStr::new("pending")).unwrap();
+        second.write_all(b"second").unwrap();
+        second.sync_all().unwrap();
+        for bad in ["..", r"..\escape", r"C:\escape", "key:stream"] {
+            assert!(rename_new(&first, guard.parent(), OsStr::new(bad)).is_err());
+        }
+        rename_new(&first, guard.parent(), OsStr::new("final.dhwe")).unwrap();
+        rename_new(&second, other_guard.parent(), OsStr::new("final.dhwe")).unwrap();
+        drop(first);
+        drop(second);
+        assert_eq!(fs::read(root.path().join("final.dhwe")).unwrap(), b"first");
+        assert_eq!(fs::read(other.path().join("final.dhwe")).unwrap(), b"second");
+        assert!(!root.path().join("pending").exists());
+        assert!(!other.path().join("pending").exists());
+    }
+
+    #[test]
     fn discard_uses_exact_open_temporary_file() {
         let root = crate::owner_file_access::private_test_dir();
         let path = root.path().join("pending");
         let guard = lock_parent(&path).unwrap();
-        let file = crate::private_file_windows::create_private_file(guard.path()).unwrap();
+        let file = create_private_at(guard.parent(), OsStr::new("pending")).unwrap();
         discard_temporary(&file);
         drop(file);
         assert!(!path.exists());

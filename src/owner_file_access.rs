@@ -235,8 +235,9 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     let mut random = [0u8; 16];
     rand::rngs::OsRng.try_fill_bytes(&mut random)
         .map_err(|_| "cannot generate temporary envelope name")?;
-    let temp = parent_of(path).join(format!(".owner-{}.pending.dhwe", hex::encode(random)));
-    let file = crate::private_file_windows::create_private_file(&temp)?;
+    let temp = format!(".owner-{}.pending.dhwe", hex::encode(random));
+    let leaf = path.file_name().ok_or("missing Windows publication leaf")?;
+    let file = crate::owner_file_windows::create_private_at(guard.parent(), std::ffi::OsStr::new(&temp))?;
     let mut pending = PendingWindowsFile { file, published: false };
     let metadata = pending.file.metadata().map_err(|_| "cannot inspect new private Windows file")?;
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
@@ -252,7 +253,7 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     #[cfg(test)]
     crash_checkpoint("data_synced");
     // No path lookup of the temporary file and no close/reopen gap.
-    crate::owner_file_windows::rename_new(&pending.file, path)?;
+    crate::owner_file_windows::rename_new(&pending.file, guard.parent(), leaf)?;
     pending.published = true;
     #[cfg(test)]
     crash_checkpoint("published");
