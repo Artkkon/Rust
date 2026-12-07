@@ -138,7 +138,7 @@ fn persist_new_key(path: &Path, signing_key: &SigningKey) -> Result<(), &'static
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct TestDirectory(tempfile::TempDir);
+    struct TestDirectory(crate::owner_file_access::PrivateTestDir);
 
     impl TestDirectory {
         fn new() -> Self {

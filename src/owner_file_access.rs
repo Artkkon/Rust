@@ -189,11 +189,88 @@ pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn private_test_dir() -> tempfile::TempDir {
+// The tests use the same path and ACL policy as production. In particular,
+// a protected child under an untrusted ancestor is not a valid test fixture.
+#[cfg(all(test, not(windows)))]
+pub(super) type PrivateTestDir = tempfile::TempDir;
+
+#[cfg(all(test, not(windows)))]
+pub(super) fn private_test_dir() -> PrivateTestDir {
     let dir = tempfile::tempdir().unwrap();
     protect_new_directory(dir.path()).unwrap();
     dir
+}
+
+#[cfg(all(test, windows))]
+pub(super) struct PrivateTestDir {
+    path: PathBuf,
+}
+
+#[cfg(all(test, windows))]
+impl PrivateTestDir {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(all(test, windows))]
+impl Drop for PrivateTestDir {
+    fn drop(&mut self) {
+        // Only our own exclusively created fixture, never a candidate base.
+        // Cleanup failure (e.g. a leftover open handle) leaves the directory
+        // in place rather than attempting to modify permissions or ancestors.
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("cannot remove private test directory {:?}: {error}", self.path);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+fn private_test_dir_in(base: &Path) -> Result<PrivateTestDir, &'static str> {
+    use rand::RngCore;
+    if !base.is_absolute() {
+        return Err("private test base must be absolute");
+    }
+    let mut random = [0u8; 16];
+    rand::rngs::OsRng.try_fill_bytes(&mut random)
+        .map_err(|_| "cannot generate private test directory name")?;
+    let path = base.join(format!("decentralhost-test-{}", hex::encode(random)));
+    // No chmod of a preexisting object. The production initializer audits
+    // every ancestor, creates an exclusive protected directory and verifies
+    // its ACL. No test data exists before these checks succeed.
+    init_private_directory(&path)?;
+    let dir = PrivateTestDir { path };
+    // Exercise precisely the same private-parent check used for real files.
+    check_private_parent(&dir.path().join("probe.dhwe"))?;
+    Ok(dir)
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn private_test_dir() -> PrivateTestDir {
+    // An explicit override is a single requested base, not permission to
+    // bypass its audit or silently fall back elsewhere.
+    if let Some(base) = std::env::var_os("DH_TEST_PRIVATE_ROOT") {
+        return private_test_dir_in(Path::new(&base))
+            .unwrap_or_else(|error| panic!("DH_TEST_PRIVATE_ROOT failed the production directory policy: {error}"));
+    }
+    // Standard %TEMP% may have an ancestor granting other users mutation
+    // rights. Prefer per-user application data, then the user's home, then
+    // the configured OS temp directory if its entire chain is acceptable.
+    // No process-global environment mutation, including in parallel tests.
+    let mut candidates: Vec<PathBuf> = ["LOCALAPPDATA", "USERPROFILE"].iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .collect();
+    candidates.push(std::env::temp_dir());
+    let mut errors = Vec::new();
+    for candidate in candidates {
+        match private_test_dir_in(&candidate) {
+            Ok(dir) => return dir,
+            Err(error) => errors.push(format!("{candidate:?}: {error}")),
+        }
+    }
+    panic!("No trusted private Windows test base. Set DH_TEST_PRIVATE_ROOT to an existing trusted local directory; no ACL checks were relaxed. {}", errors.join("; "));
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -504,6 +581,29 @@ mod tests {
         // SAFETY: name is a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert!(open_regular(&path, true).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_fixtures_are_distinct_protected_and_cleaned_without_touching_base() {
+        let base = private_test_dir();
+        let marker = base.path().join("keep.dhwe");
+        publish_new_private(&marker, b"preserve").unwrap();
+        let first = private_test_dir_in(base.path()).unwrap();
+        let second = private_test_dir_in(base.path()).unwrap();
+        let first_path = first.path().to_owned();
+        let second_path = second.path().to_owned();
+        assert_ne!(first_path, second_path);
+        assert!(check_private_parent(&first_path.join("test.dhwe")).is_ok());
+        publish_new_private(&first_path.join("test.dhwe"), b"fixture").unwrap();
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(second_path.exists());
+        drop(second);
+        assert!(!second_path.exists());
+        assert_eq!(fs::read(marker).unwrap(), b"preserve");
+        assert!(base.path().exists());
+        assert!(private_test_dir_in(Path::new("relative")).is_err());
     }
 
     #[test]
