@@ -156,6 +156,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, create: bool) -> Res
     let context = KeyContext { workload_id, profile, manifest_hash };
     let descriptor = load_descriptor(Path::new(&descriptor_path), &fingerprint)?;
     let path = Path::new(&envelope_path);
+    let _parent = crate::owner_file_access::check_private_parent(path)?;
     if create {
         match std::fs::symlink_metadata(path) {
             Ok(_) => return Err("workload key envelope destination already exists"),
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn persists_and_recovers_envelope_without_overwriting() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::owner_file_access::private_test_dir();
         let path = dir.path().join("workload.dhwe");
         let (descriptor, phrase, passphrase) = identity();
         let context = context();
@@ -216,7 +217,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_recovery_context_and_corruption() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::owner_file_access::private_test_dir();
         let path = dir.path().join("workload.dhwe");
         let (descriptor, phrase, passphrase) = identity();
         let context = context();
@@ -248,7 +249,7 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_descriptor_fingerprint() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::owner_file_access::private_test_dir();
         let path = dir.path().join("tenant.dhti");
         let (descriptor, _, _) = identity();
         std::fs::write(&path, descriptor.to_bytes()).unwrap();
@@ -280,7 +281,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejects_symlink_input_and_preserves_existing_symlink_destination() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::owner_file_access::private_test_dir();
         let original = dir.path().join("original.dhwe");
         let link = dir.path().join("link.dhwe");
         let (descriptor, phrase, passphrase) = identity();
@@ -296,7 +297,7 @@ mod tests {
     #[test]
     fn concurrent_publishers_cannot_overwrite_envelopes() {
         use std::sync::{Arc, Barrier};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::owner_file_access::private_test_dir();
         let path = dir.path().join("workload.dhwe");
         let (descriptor, phrase, passphrase) = identity();
         let context = context();

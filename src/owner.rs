@@ -132,7 +132,7 @@ fn run() -> Result<(), &'static str> {
     #[cfg(windows)]
     owner_windows::exclude_heap_from_error_reports()?;
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: create-workload-key and verify-workload-key";
+    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key and verify-workload-key";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("create-identity") => {
             let path = args.next().ok_or(usage)?;
@@ -153,6 +153,13 @@ fn run() -> Result<(), &'static str> {
                 return Err(usage);
             }
             return generate_identity(Path::new(&path), slot);
+        }
+        Some("init-vault-directory") => {
+            let path = args.next().ok_or(usage)?;
+            if args.next().is_some() { return Err(usage); }
+            owner_file_access::init_private_directory(Path::new(&path))?;
+            println!("Private owner vault directory created.");
+            return Ok(());
         }
         Some("create-workload-key") => return owner_vault::run(args, true),
         Some("verify-workload-key") => return owner_vault::run(args, false),
