@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -152,6 +152,8 @@ enum Mode {
     PrepareRotation,
     VerifyPreparedRotation,
     StageRotationData,
+    SignRotationInventory,
+    VerifyRotationInventory,
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
@@ -299,9 +301,70 @@ fn stage_rotation_data(
     Ok(())
 }
 
+pub(super) fn run_inventory(args: impl Iterator<Item = OsString>, sign: bool) -> Result<(), &'static str> {
+    run_mode(args, if sign { Mode::SignRotationInventory } else { Mode::VerifyRotationInventory })
+}
+
+struct InventoryArgs {
+    package_hash: [u8;32],
+    source_hash: [u8;32],
+    inventory: OsString,
+    source_dir: OsString,
+    staged_dir: OsString,
+    report: OsString,
+}
+
+fn rotation_inventory(
+    descriptor: &TenantRecoveryBundleV2, phrase: &RecoveryPhrase, passphrase: &RecoveryPassphrase,
+    checkpoint: &KeyCheckpoint, current: &SignedOwnerEnvelope, package: &PreparedRotation,
+    context: KeyContext, args: InventoryArgs, sign: bool,
+) -> Result<(), &'static str> {
+    use crate::owner_rotation_inventory as inventory;
+    if blake3::hash(package.as_bytes()).as_bytes() != &args.package_hash {
+        return Err("prepared rotation does not match trusted package hash");
+    }
+    let old_epoch = checkpoint.epoch();
+    let next_epoch = checked_authority_epoch(u64::from(old_epoch) + 1)?;
+    let old_authority = descriptor.derive_workload_authority(phrase, passphrase, context.workload_id, old_epoch)?;
+    let next_authority = descriptor.derive_workload_authority(phrase, passphrase, context.workload_id, next_epoch)?;
+    verify_record_hash(&current.to_bytes(), checkpoint.envelope_hash())?;
+    let old = current.verify(&old_authority)?;
+    let next_signed = package.verify(checkpoint, &old_authority)?;
+    let next_hash = record_hash(&next_signed.to_bytes())?;
+    let next = next_signed.verify(&next_authority)?;
+    let source_inventory = inventory::read_limited(Path::new(&args.inventory), inventory::MAX_INVENTORY)?;
+    let base = crate::owner_data::DataContext {
+        workload_id: context.workload_id, epoch: u64::from(old_epoch), profile: context.profile,
+        manifest_hash: context.manifest_hash, kind: crate::owner_data::DataKind::Payload,
+        sequence: 0, record_id: [0;32], envelope_hash: *checkpoint.envelope_hash(),
+    };
+    let pins = inventory::InventoryPins {
+        checkpoint: checkpoint.hash(), package: args.package_hash,
+        source_inventory: args.source_hash, next_envelope: next_hash,
+    };
+    let report = descriptor.with_owner_encryption_key(phrase, passphrase, |owner| {
+        let old_key = old.open(owner,context.workload_id,u64::from(old_epoch),context.profile,context.manifest_hash)?;
+        let next_key = next.open(owner,context.workload_id,u64::from(next_epoch),context.profile,context.manifest_hash)?;
+        inventory::collect(&old_key,&next_key,base,&pins,&source_inventory,
+            Path::new(&args.source_dir),Path::new(&args.staged_dir))
+    })??;
+    if sign {
+        let signed = inventory::sign(report,&old_authority);
+        crate::owner_file_access::publish_new_private(Path::new(&args.report),&signed)?;
+        println!("Rotation inventory signed. No activation occurred.");
+        println!("DHRI v1 report BLAKE3 hash: {}",blake3::hash(&signed).to_hex());
+    } else {
+        let signed = inventory::read_limited(Path::new(&args.report),inventory::MAX_REPORT)?;
+        inventory::verify(&signed,&report,&old_authority)?;
+        println!("Rotation inventory verified against pinned source list. No activation occurred.");
+    }
+    Ok(())
+}
+
 fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
     let create = mode == Mode::Create;
-    let rotation = matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation | Mode::StageRotationData);
+    let inventory_mode = matches!(mode, Mode::SignRotationInventory | Mode::VerifyRotationInventory);
+    let rotation = inventory_mode || matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation | Mode::StageRotationData);
     let descriptor_path = args.next().ok_or(USAGE)?;
     let envelope_path = args.next().ok_or(USAGE)?;
     let fingerprint = hex_field::<16>(&option(&mut args, "--expect-fingerprint")?)?;
@@ -366,6 +429,16 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
             output: path_option(&mut args, "--output")?,
         })
     } else { None };
+    let inventory_args = if inventory_mode {
+        Some(InventoryArgs {
+            package_hash: hex_field::<32>(&option(&mut args,"--expect-prepared-hash")?)?,
+            source_hash: hex_field::<32>(&option(&mut args,"--expect-inventory-hash")?)?,
+            inventory: path_option(&mut args,"--inventory")?,
+            source_dir: path_option(&mut args,"--source-dir")?,
+            staged_dir: path_option(&mut args,"--staged-dir")?,
+            report: path_option(&mut args,"--report")?,
+        })
+    } else { None };
     if args.next().is_some() {
         return Err(USAGE);
     }
@@ -392,6 +465,9 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
             println!("DHRT v1 package BLAKE3 hash: {}", blake3::hash(package.as_bytes()).to_hex());
         } else {
             let package = PreparedRotation::from_bytes(read_bounded(prepared, PACKAGE_LEN, true)?)?;
+            if let Some(inventory) = inventory_args {
+                return rotation_inventory(&descriptor,&phrase,&passphrase,&checkpoint,&current,&package,context,inventory,mode == Mode::SignRotationInventory);
+            }
             if let Some(stage) = stage_args {
                 return stage_rotation_data(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context, stage);
             }

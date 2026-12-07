@@ -4,6 +4,7 @@ mod owner_vault;
 mod owner_key_registry;
 mod owner_rotation;
 mod owner_data;
+mod owner_rotation_inventory;
 mod signed_owner_envelope;
 mod owner_file_access;
 #[cfg(target_os = "linux")]
@@ -139,7 +140,7 @@ fn run() -> Result<(), &'static str> {
     #[cfg(windows)]
     owner_windows::exclude_heap_from_error_reports()?;
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, prepare-key-rotation and verify-prepared-rotation";
+    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, prepare-key-rotation, verify-prepared-rotation, stage-rotation-data, sign-rotation-inventory and verify-rotation-inventory";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("create-identity") => {
             let path = args.next().ok_or(usage)?;
@@ -175,6 +176,8 @@ fn run() -> Result<(), &'static str> {
         Some("prepare-key-rotation") => return owner_vault::run_rotation(args, true),
         Some("verify-prepared-rotation") => return owner_vault::run_rotation(args, false),
         Some("stage-rotation-data") => return owner_vault::run_stage_data(args),
+        Some("sign-rotation-inventory") => return owner_vault::run_inventory(args, true),
+        Some("verify-rotation-inventory") => return owner_vault::run_inventory(args, false),
         Some("verify-descriptor") => false,
         Some("verify-recovery") => true,
         _ => return Err(usage),
