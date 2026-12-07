@@ -43,7 +43,7 @@ are complete.
 
 The current code has a node Ed25519 key converted to a libp2p keypair in [`src/identity.rs`](../src/identity.rs) and [`src/main.rs`](../src/main.rs). P2P uses libp2p Noise and derives the PeerId from that keypair in [`src/p2p.rs`](../src/p2p.rs). This remains node transport identity only.
 
-Tenant Identity and owner-signed workload authorization are not implemented in the P2P execution path. `SealedWorkload` in [`src/workload.rs`](../src/workload.rs) uses ChaCha20-Poly1305, while P2P demo paths still contain `[42u8; 32]` and `epoch-1`. The P2P request enum has deploy, fetch and state-sync requests, but those requests do not carry the proposed tenant authorization envelope. The current state update applies a greater sequence number; it does not verify owner or replica authority.
+Tenant Identity and owner-signed workload authorization are not implemented in the P2P execution path. `SealedWorkload` in [`src/workload.rs`](../src/workload.rs) uses ChaCha20-Poly1305, while the explicit P2P demo actions now obtain a random local key from `DemoWorkloadKey` rather than the historical fixed `[42u8; 32]` key. Demo keys are not a production authorization mechanism. The P2P request enum has deploy, fetch and state-sync requests, but those requests do not carry the proposed tenant authorization envelope. The current state update applies a greater sequence number; it does not verify owner or replica authority.
 
 [`WorkloadManifest`](../src/manifest.rs) validates declarations but does not authenticate their author. [`ReplicaSetStore`](../src/replica_set_store.rs) stores local replica metadata, and [`replica_scheduler::plan_handoff`](../src/replica_scheduler.rs) returns a plan; they do not establish distributed consensus or enforce a network write lease. The P2P deployment path does not currently use `ReplicaSetStore`.
 
@@ -301,7 +301,7 @@ Even with these controls, a host sees the workload it executes, its resource dec
 
 ## 10. Compatibility and staged work
 
-The implementation preserves existing code formats and ChaCha20-Poly1305 behavior. It does not remove legacy v1 support or migrate stored workloads. The test key `[42u8; 32]` remains a known implementation gap; removing it from executable paths is a later, separately planned change. Demo behavior must have a dedicated random demo identity/key provider and must not become a production fallback.
+The implementation preserves existing code formats and ChaCha20-Poly1305 behavior. It does not remove legacy v1 support or migrate stored workloads. The historical fixed demo key `[42u8; 32]` is no longer used in the reviewed P2P and workload execution paths. Explicit demo actions use a dedicated random local demo-key provider; ordinary nodes do not fall back to it. This does not integrate tenant authorization or migrate legacy ciphertext.
 
 Implementation status and remaining stages:
 

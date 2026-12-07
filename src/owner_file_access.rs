@@ -345,17 +345,12 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     return Err("owner file access is unsupported on this platform");
 
     let parent_handle = check_private_parent(path)?;
-    #[cfg(windows)]
-    let path = parent_handle.path();
     let parent = parent_of(path);
     let mut random = [0u8; 16];
     use rand::RngCore;
     rand::rngs::OsRng.try_fill_bytes(&mut random)
         .map_err(|_| "cannot generate temporary envelope name")?;
     let temporary_path = parent.join(format!(".owner-{}.pending.dhwe", hex::encode(random)));
-    #[cfg(windows)]
-    let mut file = crate::private_file_windows::create_private_file(&temporary_path)?;
-    #[cfg(not(windows))]
     let mut file = {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -375,15 +370,6 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|_| "cannot set owner-only envelope permissions")?;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            let metadata = file.metadata().map_err(|_| "cannot inspect new private Windows file")?;
-            if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
-                return Err("new Windows object is not a regular non-reparse file");
-            }
-            crate::private_file_windows::verify_private_handle(&file)?;
         }
         #[cfg(test)]
         crash_checkpoint("temporary_created");
