@@ -166,8 +166,14 @@ fn publish_at(dir: &File, leaf: &CStr, bytes: &[u8]) -> Result<(), &'static str>
     let mut pending = Pending { dir, leaf: temp, active: true };
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|_| "cannot set owner-only envelope permissions")?;
+    #[cfg(test)]
+    crate::owner_file_access::crash_checkpoint("temporary_created");
+    #[cfg(test)]
+    crate::owner_file_access::crash_during_write(&mut file, bytes);
     file.write_all(bytes).and_then(|_| file.sync_all())
         .map_err(|_| "cannot write workload key envelope")?;
+    #[cfg(test)]
+    crate::owner_file_access::crash_checkpoint("data_synced");
     // SAFETY: both names resolve in the very same checked directory fd.
     // linkat without AT_SYMLINK_FOLLOW never replaces an existing leaf.
     if unsafe { libc::linkat(dir.as_raw_fd(), pending.leaf.as_ptr(),
@@ -177,11 +183,17 @@ fn publish_at(dir: &File, leaf: &CStr, bytes: &[u8]) -> Result<(), &'static str>
             _ => "cannot publish workload key envelope (filesystem must support hard links)",
         });
     }
+    #[cfg(test)]
+    crate::owner_file_access::crash_checkpoint("published");
     unlink_at(dir, &pending.leaf)
         .map_err(|_| "envelope published but temporary cleanup failed; verify the saved file")?;
     pending.active = false;
+    #[cfg(test)]
+    crate::owner_file_access::crash_checkpoint("temporary_removed");
     dir.sync_all()
         .map_err(|_| "envelope published but directory sync failed; verify the saved file")?;
+    #[cfg(test)]
+    crate::owner_file_access::crash_checkpoint("completed");
     Ok(())
 }
 

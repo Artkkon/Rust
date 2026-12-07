@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 #[cfg(not(target_os = "linux"))]
 use std::io::Write;
 use std::path::Path;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(test, not(target_os = "linux")))]
 use std::path::PathBuf;
 
 pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static str> {
@@ -243,31 +243,168 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
                 .map_err(|_| "cannot set owner and SYSTEM envelope ACL")?;
             crate::private_file_windows::verify_private_handle(&file)?;
         }
+        #[cfg(test)]
+        crash_checkpoint("temporary_created");
+        #[cfg(test)]
+        crash_during_write(&mut file, bytes);
         file.write_all(bytes).and_then(|_| file.sync_all())
             .map_err(|_| "cannot write workload key envelope")
     })();
     drop(file);
     result?;
+    #[cfg(test)]
+    crash_checkpoint("data_synced");
     // The final name refers to the same protected inode/file record.
     // A hard link never overwrites an existing destination.
     fs::hard_link(&pending.0, path).map_err(|error| match error.kind() {
         std::io::ErrorKind::AlreadyExists => "workload key envelope destination already exists",
         _ => "cannot publish workload key envelope (filesystem must support hard links)",
     })?;
+    #[cfg(test)]
+    crash_checkpoint("published");
     fs::remove_file(&pending.0)
         .map_err(|_| "envelope published but temporary cleanup failed; verify the saved file")?;
     pending.1 = false;
     drop(pending);
+    #[cfg(test)]
+    crash_checkpoint("temporary_removed");
     #[cfg(unix)]
     parent_handle.sync_all()
         .map_err(|_| "envelope published but directory sync failed; verify the saved file")?;
     drop(parent_handle);
+    #[cfg(test)]
+    crash_checkpoint("completed");
     Ok(())
+}
+
+// Fault injection exists exclusively in the unit-test executable. The
+// production dh-owner binary has no environment-controlled crash hooks.
+// Exit bypasses Rust destructors while letting the OS close process handles.
+#[cfg(test)]
+const CRASH_CODE: i32 = 86;
+#[cfg(test)]
+const CRASH_STAGE_ENV: &str = "DH_OWNER_TEST_CRASH_STAGE";
+#[cfg(test)]
+const CRASH_TARGET_ENV: &str = "DH_OWNER_TEST_CRASH_TARGET";
+
+#[cfg(test)]
+pub(super) fn crash_checkpoint(stage: &str) {
+    if std::env::var(CRASH_STAGE_ENV).ok().as_deref() == Some(stage)
+        && std::env::var_os(CRASH_TARGET_ENV).is_some()
+    {
+        std::process::exit(CRASH_CODE);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn crash_during_write(file: &mut File, bytes: &[u8]) {
+    if std::env::var(CRASH_STAGE_ENV).ok().as_deref() == Some("partial_write")
+        && std::env::var_os(CRASH_TARGET_ENV).is_some()
+    {
+        use std::io::Write;
+        file.write_all(&bytes[..bytes.len() / 2]).unwrap();
+        std::process::exit(CRASH_CODE);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These are synthetic bytes, not real recovery material or workload keys.
+    const RECORD: &[u8] = b"synthetic authenticated-envelope test payload";
+    const RETRY_RECORD: &[u8] = b"different synthetic envelope for retry";
+
+    #[test]
+    fn crash_child() {
+        let Some(target) = std::env::var_os(CRASH_TARGET_ENV) else {
+            return;
+        };
+        assert!(std::env::var_os(CRASH_STAGE_ENV).is_some());
+        publish_new_private(Path::new(&target), RECORD).unwrap();
+        panic!("child did not reach the requested crash checkpoint");
+    }
+
+    fn run_crash_child(path: &Path, stage: &str) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "owner_file_access::tests::crash_child", "--nocapture"])
+            .env(CRASH_STAGE_ENV, stage)
+            .env(CRASH_TARGET_ENV, path)
+            .status().unwrap();
+        assert_eq!(status.code(), Some(CRASH_CODE), "checkpoint {stage}");
+    }
+
+    fn read_private_bytes(path: &Path) -> Vec<u8> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        open_regular(path, true).unwrap().read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn pending_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with(".owner-") && name.ends_with(".pending.dhwe")
+            }).collect()
+    }
+
+    #[test]
+    fn crash_before_publication_never_exposes_partial_final_file() {
+        for stage in ["temporary_created", "partial_write", "data_synced"] {
+            let dir = private_test_dir();
+            let path = dir.path().join("key.dhwe");
+            run_crash_child(&path, stage);
+            assert!(!path.exists(), "{stage}");
+            let pending = pending_files(dir.path());
+            assert_eq!(pending.len(), 1, "{stage}");
+            let expected: &[u8] = match stage {
+                "temporary_created" => b"",
+                "partial_write" => &RECORD[..RECORD.len() / 2],
+                "data_synced" => RECORD,
+                _ => unreachable!(),
+            };
+            assert_eq!(read_private_bytes(&pending[0]), expected, "{stage}");
+            // An orphaned temporary file is not selected or silently promoted.
+            publish_new_private(&path, RETRY_RECORD).unwrap();
+            assert_eq!(read_private_bytes(&path), RETRY_RECORD);
+            assert_eq!(read_private_bytes(&pending[0]), expected);
+            assert_eq!(pending_files(dir.path()).len(), 1);
+        }
+    }
+
+    #[test]
+    fn crash_after_publication_keeps_complete_record_and_rejects_retry() {
+        for stage in ["published", "temporary_removed", "completed"] {
+            let dir = private_test_dir();
+            let path = dir.path().join("key.dhwe");
+            run_crash_child(&path, stage);
+            assert_eq!(read_private_bytes(&path), RECORD, "{stage}");
+            assert!(publish_new_private(&path, RETRY_RECORD).is_err());
+            assert_eq!(read_private_bytes(&path), RECORD);
+            let pending = pending_files(dir.path());
+            assert_eq!(pending.len(), if stage == "published" { 1 } else { 0 });
+            if stage == "published" {
+                assert_eq!(read_private_bytes(&pending[0]), RECORD);
+                // Removing the extra name must not remove the published inode.
+                fs::remove_file(&pending[0]).unwrap();
+                assert_eq!(read_private_bytes(&path), RECORD);
+            }
+        }
+    }
+
+    #[test]
+    fn crash_while_retrying_existing_destination_preserves_original() {
+        for stage in ["partial_write", "data_synced"] {
+            let dir = private_test_dir();
+            let path = dir.path().join("key.dhwe");
+            publish_new_private(&path, RETRY_RECORD).unwrap();
+            run_crash_child(&path, stage);
+            assert_eq!(read_private_bytes(&path), RETRY_RECORD);
+            assert!(publish_new_private(&path, RECORD).is_err());
+            assert_eq!(read_private_bytes(&path), RETRY_RECORD);
+        }
+    }
 
     #[cfg(unix)]
     #[test]
