@@ -35,3 +35,6 @@ identity.systemd.cred
 
 # Durable local node restore intent
 restore-node-*.dhnr
+
+# Owner-only encrypted device custody records
+*.dhdc

@@ -15,6 +15,8 @@ mod identity_systemd;
 mod identity_systemd_prepare;
 #[cfg(windows)]
 mod identity_dpapi;
+#[cfg(windows)]
+mod user_dpapi;
 mod owner_file_access;
 #[cfg(target_os = "linux")]
 mod owner_file_linux;
