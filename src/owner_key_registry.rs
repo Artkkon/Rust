@@ -7,7 +7,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const HEADER: &[u8; 6] = b"DHKR\x00\x01";
-const LEN: usize = 6 + 16 + 32 + 4 + 32 + 32;
+pub(super) const CHECKPOINT_LEN: usize = 6 + 16 + 32 + 4 + 32 + 32;
+const LEN: usize = CHECKPOINT_LEN;
 const MAX_EPOCH: u32 = 0x7fff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,10 +44,8 @@ impl KeyCheckpoint {
         Ok(Self { fingerprint, workload_id, epoch, envelope_hash, previous_hash })
     }
 
-    // Reserved for a future rotation transaction. A valid local transition
-    // is not evidence that ciphertext and replica state have been committed.
-    #[cfg(test)]
-    fn successor(&self, envelope_hash: [u8; 32]) -> Result<Self, &'static str> {
+    // Constructs a proposed successor, never an activation.
+    pub(super) fn successor(&self, envelope_hash: [u8; 32]) -> Result<Self, &'static str> {
         if envelope_hash == self.envelope_hash {
             return Err("successor must reference a new envelope");
         }
@@ -54,7 +53,7 @@ impl KeyCheckpoint {
         Self::checked(self.fingerprint, self.workload_id, epoch, envelope_hash, self.hash())
     }
 
-    fn to_bytes(&self) -> [u8; LEN] {
+    pub(super) fn to_bytes(&self) -> [u8; LEN] {
         let mut bytes = [0; LEN];
         bytes[..6].copy_from_slice(HEADER);
         bytes[6..22].copy_from_slice(&self.fingerprint);
@@ -81,6 +80,10 @@ impl KeyCheckpoint {
 
     pub(super) fn hash(&self) -> [u8; 32] {
         *blake3::hash(&self.to_bytes()).as_bytes()
+    }
+
+    pub(super) fn epoch(&self) -> u32 {
+        self.epoch
     }
 
     pub(super) fn envelope_hash(&self) -> &[u8; 32] {

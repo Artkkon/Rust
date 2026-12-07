@@ -8,3 +8,6 @@
 
 # Owner-local key checkpoint metadata
 *.dhkr
+
+# Prepared owner rotation packages
+*.dhrt

@@ -9,6 +9,7 @@
 
 use crate::privacy_profile::PrivacyProfile;
 use crate::owner_key_registry::KeyCheckpoint;
+use crate::owner_rotation::{PreparedRotation, PACKAGE_LEN};
 use crate::tenant_identity::WorkloadId;
 use crate::tenant_identity_recovery::{TenantRecoveryBundleV2, BUNDLE_LEN};
 use crate::tenant_recovery::{RecoveryPassphrase, RecoveryPhrase};
@@ -19,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -148,6 +149,8 @@ enum Mode {
     Verify,
     Register,
     VerifyRegistered,
+    PrepareRotation,
+    VerifyPreparedRotation,
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
@@ -158,8 +161,88 @@ pub(super) fn run_registered(args: impl Iterator<Item = OsString>, register: boo
     run_mode(args, if register { Mode::Register } else { Mode::VerifyRegistered })
 }
 
+pub(super) fn run_rotation(args: impl Iterator<Item = OsString>, prepare: bool) -> Result<(), &'static str> {
+    run_mode(args, if prepare { Mode::PrepareRotation } else { Mode::VerifyPreparedRotation })
+}
+
+fn prepare_rotation(
+    descriptor: &TenantRecoveryBundleV2,
+    phrase: &RecoveryPhrase,
+    passphrase: &RecoveryPassphrase,
+    current: &KeyCheckpoint,
+    current_envelope: &SignedOwnerEnvelope,
+    context: KeyContext,
+) -> Result<PreparedRotation, &'static str> {
+    let epoch = u64::from(current.epoch());
+    let next_epoch = checked_authority_epoch(epoch + 1)?;
+    let old_authority = descriptor.derive_workload_authority(
+        phrase, passphrase, context.workload_id, current.epoch(),
+    )?;
+    let next_authority = descriptor.derive_workload_authority(
+        phrase, passphrase, context.workload_id, next_epoch,
+    )?;
+    verify_record_hash(&current_envelope.to_bytes(), current.envelope_hash())?;
+    let old_envelope = current_envelope.verify(&old_authority)?;
+    let next = descriptor.with_owner_encryption_key(phrase, passphrase, |owner| {
+        let mut key = old_envelope.open(
+            owner, context.workload_id, epoch, context.profile, context.manifest_hash,
+        )?;
+        let old_key = key.rotate()?;
+        if old_key.as_bytes() == key.as_bytes() {
+            return Err("rotation generated the same DEK");
+        }
+        let wrapped = OwnerWrappedWorkloadKey::seal(
+            &key, &owner.public_key_bytes(), context.profile, context.manifest_hash,
+        )?;
+        let opened = wrapped.open(
+            owner, context.workload_id, u64::from(next_epoch), context.profile, context.manifest_hash,
+        )?;
+        if opened.as_bytes() != key.as_bytes() {
+            return Err("prepared key envelope self-check failed");
+        }
+        Ok(SignedOwnerEnvelope::sign(wrapped, &next_authority))
+    })??;
+    PreparedRotation::create(current, &next, &old_authority)
+}
+
+fn verify_prepared_rotation(
+    descriptor: &TenantRecoveryBundleV2,
+    phrase: &RecoveryPhrase,
+    passphrase: &RecoveryPassphrase,
+    current: &KeyCheckpoint,
+    current_envelope: &SignedOwnerEnvelope,
+    package: &PreparedRotation,
+    context: KeyContext,
+) -> Result<(), &'static str> {
+    let epoch = u64::from(current.epoch());
+    let next_epoch = checked_authority_epoch(epoch + 1)?;
+    let old_authority = descriptor.derive_workload_authority(
+        phrase, passphrase, context.workload_id, current.epoch(),
+    )?;
+    let next_authority = descriptor.derive_workload_authority(
+        phrase, passphrase, context.workload_id, next_epoch,
+    )?;
+    verify_record_hash(&current_envelope.to_bytes(), current.envelope_hash())?;
+    let old = current_envelope.verify(&old_authority)?;
+    let next = package.verify(current, &old_authority)?;
+    let next = next.verify(&next_authority)?;
+    descriptor.with_owner_encryption_key(phrase, passphrase, |owner| {
+        let old_key = old.open(
+            owner, context.workload_id, epoch, context.profile, context.manifest_hash,
+        )?;
+        let next_key = next.open(
+            owner, context.workload_id, u64::from(next_epoch), context.profile, context.manifest_hash,
+        )?;
+        if old_key.as_bytes() == next_key.as_bytes() {
+            return Err("prepared rotation reuses the current DEK");
+        }
+        Ok(())
+    })?
+}
+
 fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
     let create = mode == Mode::Create;
+    let rotation = matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation);
     let descriptor_path = args.next().ok_or(USAGE)?;
     let envelope_path = args.next().ok_or(USAGE)?;
     let fingerprint = hex_field::<16>(&option(&mut args, "--expect-fingerprint")?)?;
@@ -187,11 +270,20 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
     let expected_hash = if create {
         None
     } else {
-        let flag = if mode == Mode::VerifyRegistered { "--expect-checkpoint-hash" } else { "--expect-envelope-hash" };
+        let flag = if mode == Mode::VerifyRegistered || rotation { "--expect-checkpoint-hash" } else { "--expect-envelope-hash" };
         Some(hex_field::<32>(&option(&mut args, flag)?)?)
     };
-    let registry_path = if matches!(mode, Mode::Register | Mode::VerifyRegistered) {
+    let registry_path = if matches!(mode, Mode::Register | Mode::VerifyRegistered) || rotation {
         if args.next().as_deref() != Some(std::ffi::OsStr::new("--registry")) {
+            return Err(USAGE);
+        }
+        Some(args.next().ok_or(USAGE)?)
+    } else {
+        None
+    };
+    let prepared_path = if rotation {
+        checked_authority_epoch(epoch + 1)?;
+        if args.next().as_deref() != Some(std::ffi::OsStr::new("--prepared")) {
             return Err(USAGE);
         }
         Some(args.next().ok_or(USAGE)?)
@@ -205,6 +297,29 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
     let descriptor = load_descriptor(Path::new(&descriptor_path), &fingerprint)?;
     let path = Path::new(&envelope_path);
     let _parent = crate::owner_file_access::check_private_parent(path)?;
+    if rotation {
+        let checkpoint = KeyCheckpoint::load_pinned(
+            Path::new(registry_path.as_ref().ok_or(USAGE)?), &fingerprint,
+            workload_id, checked_authority_epoch(epoch)?, &expected_hash.ok_or(USAGE)?,
+        )?;
+        let current = load_pinned_envelope(path, checkpoint.envelope_hash())?;
+        let prepared = Path::new(prepared_path.as_ref().ok_or(USAGE)?);
+        let _prepared_parent = crate::owner_file_access::check_private_parent(prepared)?;
+        let (phrase, passphrase) = super::recovery_input()?;
+        if mode == Mode::PrepareRotation {
+            let package = prepare_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, context)?;
+            verify_prepared_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context)?;
+            drop(phrase);
+            drop(passphrase);
+            crate::owner_file_access::publish_new_private(prepared, package.as_bytes())?;
+            println!("Rotation package prepared. Current key remains active; no execution key was released.");
+        } else {
+            let package = PreparedRotation::from_bytes(read_bounded(prepared, PACKAGE_LEN, true)?)?;
+            verify_prepared_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context)?;
+            println!("Prepared rotation verified. No activation or execution key release occurred.");
+        }
+        return Ok(());
+    }
     if create {
         match std::fs::symlink_metadata(path) {
             Ok(_) => return Err("workload key envelope destination already exists"),
@@ -267,6 +382,55 @@ mod tests {
         let passphrase = RecoveryPassphrase::empty();
         let descriptor = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
         (descriptor, phrase, passphrase)
+    }
+
+    #[test]
+    fn prepared_rotation_preserves_current_checkpoint_and_envelope() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let path = dir.path().join("current.dhwe");
+        let prepared = dir.path().join("next.dhrt");
+        let (descriptor, phrase, passphrase) = identity();
+        let context = context();
+        let current = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let checkpoint = KeyCheckpoint::initial(
+            *descriptor.fingerprint(), context.workload_id, record_hash(&current.to_bytes()).unwrap(),
+        ).unwrap();
+        save_new_envelope(&path, &current).unwrap();
+        checkpoint.publish_initial(dir.path()).unwrap();
+        let package = prepare_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, context).unwrap();
+        verify_prepared_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context).unwrap();
+        crate::owner_file_access::publish_new_private(&prepared, package.as_bytes()).unwrap();
+        let loaded = PreparedRotation::from_bytes(read_bounded(&prepared, PACKAGE_LEN, true).unwrap()).unwrap();
+        verify_prepared_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, &loaded, context).unwrap();
+        assert!(crate::owner_file_access::publish_new_private(&prepared, package.as_bytes()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), current.to_bytes());
+        assert!(KeyCheckpoint::load_pinned(dir.path(), descriptor.fingerprint(), context.workload_id, 1, &checkpoint.hash()).is_ok());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 3);
+    }
+
+    #[test]
+    fn prepared_rotation_rejects_tampering_and_wrong_checkpoint() {
+        let (descriptor, phrase, passphrase) = identity();
+        let context = context();
+        let current = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let checkpoint = KeyCheckpoint::initial(
+            *descriptor.fingerprint(), context.workload_id, record_hash(&current.to_bytes()).unwrap(),
+        ).unwrap();
+        let package = prepare_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, context).unwrap();
+        let other = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let other_checkpoint = KeyCheckpoint::initial(
+            *descriptor.fingerprint(), context.workload_id, record_hash(&other.to_bytes()).unwrap(),
+        ).unwrap();
+        assert!(verify_prepared_rotation(&descriptor, &phrase, &passphrase, &other_checkpoint, &other, &package, context).is_err());
+        for offset in [6, 100, PACKAGE_LEN - 65, PACKAGE_LEN - 1] {
+            let mut bytes = package.as_bytes().to_vec();
+            bytes[offset] ^= 1;
+            let changed = PreparedRotation::from_bytes(bytes).unwrap();
+            assert!(verify_prepared_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, &changed, context).is_err());
+        }
+        assert!(PreparedRotation::from_bytes(package.as_bytes()[..PACKAGE_LEN - 1].to_vec()).is_err());
+        let wrong = KeyContext { manifest_hash: [0; 32], ..context };
+        assert!(verify_prepared_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, wrong).is_err());
     }
 
     #[test]
