@@ -3,21 +3,22 @@
 //! This is an immutable envelope-file primitive, not a complete owner vault.
 //! Use an owner-controlled directory. The file contains public workload metadata
 //! and ciphertext, never the seed, root key, or plaintext DEK. A scoped owner
-//! signature authenticates the envelope. Rollback protection, a full OS vault,
-//! and durable key rotation are deliberately separate stages.
+//! signature authenticates the envelope. Verification also requires an
+//! independently trusted exact-record hash and epoch. Maintaining that trust
+//! anchor, a full OS vault and durable rotation are separate stages.
 
 use crate::privacy_profile::PrivacyProfile;
 use crate::tenant_identity::WorkloadId;
 use crate::tenant_identity_recovery::{TenantRecoveryBundleV2, BUNDLE_LEN};
 use crate::tenant_recovery::{RecoveryPassphrase, RecoveryPhrase};
 use crate::workload_envelope::OwnerWrappedWorkloadKey;
-use crate::signed_owner_envelope::{SignedOwnerEnvelope, FILE_LEN};
+use crate::signed_owner_envelope::{record_hash, verify_record_hash, SignedOwnerEnvelope, FILE_LEN};
 use crate::workload_keys::WorkloadKeyMaterial;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <positive integer>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -53,6 +54,18 @@ fn save_new_envelope(path: &Path, envelope: &SignedOwnerEnvelope) -> Result<(), 
     crate::owner_file_access::publish_new_private(path, &envelope.to_bytes())
 }
 
+fn load_pinned_envelope(
+    path: &Path,
+    expected_hash: &[u8; 32],
+) -> Result<SignedOwnerEnvelope, &'static str> {
+    let bytes = read_bounded(path, FILE_LEN, true)?;
+    // Compare the exact bytes that will be parsed, not a second file read.
+    verify_record_hash(&bytes, expected_hash)?;
+    SignedOwnerEnvelope::from_bytes(&bytes)
+}
+
+// Structural parsing without a trust anchor is only used by negative tests.
+#[cfg(test)]
 fn load_envelope(path: &Path) -> Result<SignedOwnerEnvelope, &'static str> {
     SignedOwnerEnvelope::from_bytes(&read_bounded(path, FILE_LEN, true)?)
 }
@@ -150,6 +163,11 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, create: bool) -> Res
             .ok_or("key epoch must be a positive integer")?
     };
     checked_authority_epoch(epoch)?;
+    let expected_hash = if create {
+        None
+    } else {
+        Some(hex_field::<32>(&option(&mut args, "--expect-envelope-hash")?)?)
+    };
     if args.next().is_some() {
         return Err(USAGE);
     }
@@ -167,10 +185,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, create: bool) -> Res
         let envelope = create_envelope(&descriptor, &phrase, &passphrase, context)?;
         drop(phrase);
         drop(passphrase);
+        let hash = record_hash(&envelope.to_bytes())?;
         save_new_envelope(path, &envelope)?;
         println!("Workload key envelope created (epoch 1). No execution key was released.");
+        println!("DHWS v1 envelope BLAKE3 hash: {}", hex::encode(hash));
+        println!("Keep the workload context, epoch and hash in an independently trusted record.");
     } else {
-        let envelope = load_envelope(path)?;
+        let expected_hash = expected_hash.ok_or("verification requires a trusted envelope hash")?;
+        let envelope = load_pinned_envelope(path, &expected_hash)?;
         let (phrase, passphrase) = super::recovery_input()?;
         verify_envelope(&descriptor, &phrase, &passphrase, &envelope, context, epoch)?;
         println!("Workload key envelope verified. No execution key was released.");
@@ -213,6 +235,78 @@ mod tests {
         assert!(save_new_envelope(&path, &other).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn trusted_pin_rejects_another_valid_record_at_same_epoch_and_modified_bytes() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let path = dir.path().join("workload.dhwe");
+        let (descriptor, phrase, passphrase) = identity();
+        let context = context();
+        let first = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let second = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let first_hash = record_hash(&first.to_bytes()).unwrap();
+        let second_hash = record_hash(&second.to_bytes()).unwrap();
+        assert_ne!(first_hash, second_hash);
+        save_new_envelope(&path, &first).unwrap();
+        let loaded = load_pinned_envelope(&path, &first_hash).unwrap();
+        verify_envelope(&descriptor, &phrase, &passphrase, &loaded, context, 1).unwrap();
+
+        // Both independently created envelopes have valid owner signatures,
+        // identical workload context and the same epoch.
+        verify_envelope(&descriptor, &phrase, &passphrase, &second, context, 1).unwrap();
+        std::fs::write(&path, second.to_bytes()).unwrap();
+        assert!(load_pinned_envelope(&path, &first_hash).is_err());
+        assert!(load_pinned_envelope(&path, &second_hash).is_ok());
+
+        let mut modified = second.to_bytes();
+        modified[FILE_LEN - 1] ^= 1;
+        std::fs::write(&path, &modified).unwrap();
+        assert!(load_pinned_envelope(&path, &second_hash).is_err());
+        // A matching hash is not a substitute for the signature check.
+        let loaded = load_pinned_envelope(&path, &record_hash(&modified).unwrap()).unwrap();
+        assert!(verify_envelope(&descriptor, &phrase, &passphrase, &loaded, context, 1).is_err());
+    }
+
+    #[test]
+    fn trusted_epoch_and_hash_reject_old_valid_envelope_after_key_rotation() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let path = dir.path().join("workload.dhwe");
+        let (descriptor, phrase, passphrase) = identity();
+        let context = context();
+        let first = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let first_authority = descriptor.derive_workload_authority(
+            &phrase, &passphrase, context.workload_id, 1,
+        ).unwrap();
+        let next_authority = descriptor.derive_workload_authority(
+            &phrase, &passphrase, context.workload_id, 2,
+        ).unwrap();
+        // Exercise the existing in-memory rotation primitive only. This
+        // does not change application data, replica state or active keys.
+        let next = descriptor.with_owner_encryption_key(&phrase, &passphrase, |owner| {
+            let mut key = first.verify(&first_authority)?.open(
+                owner, context.workload_id, 1, context.profile, context.manifest_hash,
+            )?;
+            let old = key.rotate()?;
+            assert_eq!(old.key_epoch(), 1);
+            let wrapped = OwnerWrappedWorkloadKey::seal(
+                &key, &owner.public_key_bytes(), context.profile, context.manifest_hash,
+            )?;
+            Ok::<_, &'static str>(SignedOwnerEnvelope::sign(wrapped, &next_authority))
+        }).unwrap().unwrap();
+        let latest_hash = record_hash(&next.to_bytes()).unwrap();
+        save_new_envelope(&path, &next).unwrap();
+        let loaded = load_pinned_envelope(&path, &latest_hash).unwrap();
+        verify_envelope(&descriptor, &phrase, &passphrase, &loaded, context, 2).unwrap();
+
+        std::fs::write(&path, first.to_bytes()).unwrap();
+        assert!(load_pinned_envelope(&path, &latest_hash).is_err());
+        let stale_hash = record_hash(&first.to_bytes()).unwrap();
+        let stale = load_pinned_envelope(&path, &stale_hash).unwrap();
+        assert!(verify_envelope(&descriptor, &phrase, &passphrase, &stale, context, 2).is_err());
+        // Rolling back BOTH trusted epoch and hash defeats this local check.
+        // An independent freshness authority is still required.
+        assert!(verify_envelope(&descriptor, &phrase, &passphrase, &stale, context, 1).is_ok());
     }
 
     #[test]

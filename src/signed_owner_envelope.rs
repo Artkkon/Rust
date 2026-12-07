@@ -56,6 +56,26 @@ impl SignedOwnerEnvelope {
     }
 }
 
+/// BLAKE3 over the exact fixed-width signed record (including its signature).
+/// This public digest identifies a file; it is not a signature or proof of
+/// freshness. The expected digest must come from an independent trust anchor.
+pub(crate) fn record_hash(bytes: &[u8]) -> Result<[u8; 32], &'static str> {
+    if bytes.len() != FILE_LEN {
+        return Err("invalid signed owner envelope length");
+    }
+    Ok(*blake3::hash(bytes).as_bytes())
+}
+
+pub(crate) fn verify_record_hash(
+    bytes: &[u8],
+    expected: &[u8; 32],
+) -> Result<(), &'static str> {
+    if &record_hash(bytes)? != expected {
+        return Err("signed owner envelope does not match the trusted hash");
+    }
+    Ok(())
+}
+
 fn signed_bytes(envelope: &OwnerWrappedWorkloadKey) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(SIGNED_LEN);
     bytes.extend_from_slice(HEADER);

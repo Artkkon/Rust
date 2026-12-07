@@ -54,3 +54,29 @@ fn generate_identity_refuses_noninteractive_output_before_revealing_words() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
     assert!(!dir.exists());
 }
+
+
+#[test]
+fn verify_workload_key_requires_an_independent_hash_before_opening_files() {
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dh-owner"))
+            .args([
+                "verify-workload-key", "missing.dhti", "missing.dhwe",
+                "--expect-fingerprint", "2353934ce7d0bd324c744bf846b369f4",
+                "--workload-id",
+                "0101010101010101010101010101010101010101010101010101010101010101",
+                "--profile", "standard", "--manifest-hash",
+                "0202020202020202020202020202020202020202020202020202020202020202",
+                "--epoch", "1",
+            ])
+            .args(extra)
+            .output().unwrap()
+    };
+    for extra in [vec![], vec!["--expect-envelope-hash"], vec!["--expect-envelope-hash", "00"]] {
+        let output = run(&extra);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--expect-envelope-hash") || stderr.contains("invalid hex field or length"));
+    }
+}
