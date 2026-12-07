@@ -240,14 +240,39 @@ fn set_handle_acl(file: &File, directory: bool, sddl: &str) -> Result<(), String
 /// Accept only explicit full-access ACEs for the actual owner (or OWNER RIGHTS)
 /// and SYSTEM, with no inheritance, deny, callback or unknown ACE types.
 pub(crate) fn verify_private_handle(file: &File) -> Result<(), &'static str> {
-    verify_handle_policy(file, true)
+    verify_handle_policy(file, true, None)
 }
 
 /// Conservative ancestor policy: trust only the current user, SYSTEM,
 /// local Administrators and the specific Windows servicing identity.
 /// Do not attempt to calculate effective permissions from group membership.
 pub(crate) fn verify_ancestor_handle(file: &File) -> Result<(), &'static str> {
-    verify_handle_policy(file, false)
+    verify_handle_policy(file, false, None)
+}
+
+/// Explicit, offline node identity repair only. Require the current user as
+/// owner and reject untrusted mutation rights even before the ACL is repaired.
+/// A file (unlike a directory) must not grant other users write/append data.
+pub(crate) fn verify_identity_migration_handle(file: &File, directory: bool) -> Result<(), &'static str> {
+    verify_handle_policy(file, false, Some(directory))
+}
+
+/// Refuse multiply linked secret files before changing their ACL in place.
+pub(crate) fn verify_single_link(file: &File) -> Result<(), &'static str> {
+    use std::os::windows::io::AsRawHandle;
+    use core::ffi::c_void;
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut c_void, information: *mut u32) -> i32;
+    }
+    // BY_HANDLE_FILE_INFORMATION: 13 DWORDs (three two-DWORD FILETIMEs).
+    // nNumberOfLinks is DWORD index 10. The buffer has DWORD alignment.
+    let mut information = [0u32; 13];
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), information.as_mut_ptr()) } == 0
+        || information[10] != 1 {
+        return Err("node identity must have exactly one hard link");
+    }
+    Ok(())
 }
 
 // For an ordinary directory, read/list/traverse and creation of new names
@@ -258,7 +283,7 @@ const SAFE_ANCESTOR_GRANTS: u32 =
     0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0020 |
     0x0000_0080 | 0x0002_0000 | 0x0010_0000 | 0x8000_0000 | 0x2000_0000;
 
-fn verify_handle_policy(file: &File, private: bool) -> Result<(), &'static str> {
+fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> Result<(), &'static str> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
@@ -356,8 +381,8 @@ fn verify_handle_policy(file: &File, private: bool) -> Result<(), &'static str> 
             || EqualSid(sid, administrators.0) != 0
             || EqualSid(sid, trusted_installer.0) != 0
     };
-    if (private && unsafe { EqualSid(owner, user) } == 0)
-        || (!private && !trusted(owner)) {
+    if ((private || migration.is_some()) && unsafe { EqualSid(owner, user) } == 0)
+        || (!private && migration.is_none() && !trusted(owner)) {
         return Err("Windows object has an untrusted owner");
     }
 
@@ -410,8 +435,11 @@ fn verify_handle_policy(file: &File, private: bool) -> Result<(), &'static str> 
             if kind == 1 || flags & 0x08 != 0 {
                 continue;
             }
+            let allowed = if migration == Some(false) {
+                SAFE_ANCESTOR_GRANTS & !(0x2 | 0x4)
+            } else { SAFE_ANCESTOR_GRANTS };
             if !trusted(sid) && unsafe { EqualSid(sid, owner_rights.0) } == 0
-                && mask & !SAFE_ANCESTOR_GRANTS != 0 {
+                && mask & !allowed != 0 {
                 return Err("untrusted Windows ancestor grants mutation or deletion rights");
             }
             continue;

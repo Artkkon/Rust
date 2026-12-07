@@ -3,6 +3,8 @@ use libp2p::identity::{ed25519 as libp2p_ed25519, Keypair};
 use rand::rngs::OsRng;
 use std::fs;
 use std::io::Read;
+use std::ffi::OsString;
+use libp2p::PeerId;
 use zeroize::Zeroizing;
 use std::path::Path;
 
@@ -29,14 +31,7 @@ impl NodeIdentity {
         legacy_path: &Path,
         state_root: &Path,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        if instance_id.is_empty()
-            || instance_id.len() > 64
-            || !instance_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err("Invalid node state instance id".into());
-        }
+        validate_instance_id(instance_id)?;
 
         if !state_root.is_absolute() {
             return Err("Node state directory must be absolute".into());
@@ -118,6 +113,10 @@ fn read_signing_key(path: &Path) -> Result<SigningKey, Box<dyn std::error::Error
     // opening. Legacy sources must also be in a verified private directory.
     let file = crate::owner_file_access::open_regular(path, true)
         .map_err(|error| format!("Unsafe or unreadable node identity at {path:?}: {error}; do not delete the key"))?;
+    read_key_handle(&file, path)
+}
+
+fn read_key_handle(file: &std::fs::File, path: &Path) -> Result<SigningKey, Box<dyn std::error::Error + Send + Sync>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(33));
     file.take(33).read_to_end(&mut bytes)?;
     if bytes.len() != 32 {
@@ -133,6 +132,109 @@ fn persist_new_key(path: &Path, signing_key: &SigningKey) -> Result<(), &'static
     // File contents are flushed before no-clobber publication. Linux also
     // flushes the containing directory; Windows power-loss durability is open.
     crate::owner_file_access::publish_new_private(path, &bytes[..])
+}
+
+type IdentityError = Box<dyn std::error::Error + Send + Sync>;
+
+fn validate_instance_id(instance_id: &str) -> Result<(), IdentityError> {
+    if instance_id.is_empty() || instance_id.len() > 64
+        || !instance_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("Invalid node state instance id".into());
+    }
+    Ok(())
+}
+
+pub(crate) const PROTECT_USAGE: &str =
+    "protect-node-identity <instance-id> --expect-peer-id <trusted-peer-id>";
+
+/// Offline maintenance only. Never creates directories or keys, never
+/// changes identity bytes, and never starts the network.
+pub(crate) fn run_protect(mut args: impl Iterator<Item = OsString>) -> Result<(), IdentityError> {
+    let instance = args.next().and_then(|x| x.into_string().ok()).ok_or(PROTECT_USAGE)?;
+    validate_instance_id(&instance)?;
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--expect-peer-id")) {
+        return Err(PROTECT_USAGE.into());
+    }
+    let expected: PeerId = args.next().and_then(|x| x.into_string().ok())
+        .ok_or(PROTECT_USAGE)?.parse().map_err(|_| "Invalid expected PeerId")?;
+    if args.next().is_some() { return Err(PROTECT_USAGE.into()); }
+    let root = crate::host_offer_store::node_state_directory()?;
+    protect_existing(&root, &instance, &expected)?;
+    println!("Node identity permissions verified for PeerId {expected}; key bytes unchanged.");
+    Ok(())
+}
+
+fn verify_expected_peer(file: &std::fs::File, path: &Path, expected: &PeerId) -> Result<(), IdentityError> {
+    let identity = NodeIdentity { signing_key: read_key_handle(file, path)? };
+    let actual = PeerId::from(identity.to_libp2p_keypair()?.public());
+    if &actual != expected {
+        return Err("Node identity does not match independently trusted PeerId; no permission changes made".into());
+    }
+    Ok(())
+}
+
+fn protect_existing(root: &Path, instance: &str, expected: &PeerId) -> Result<(), IdentityError> {
+    validate_instance_id(instance)?;
+    if !root.is_absolute() { return Err("Node state directory must be absolute".into()); }
+    let path = root.join(format!("node-{instance}")).join("identity.ed25519");
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (directory, file) = crate::owner_file_linux::open_identity_migration(&path)?;
+        verify_expected_peer(&file, &path, expected)?;
+        // Tighten the key first, then its dedicated node state directory.
+        // On interruption the operation is repeatable with the same pin.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+        directory.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use crate::private_file_windows as acl;
+        let guard = crate::owner_file_windows::lock_parent(&path)?;
+        let directory = OpenOptions::new().read(true)
+            .access_mode(0x8000_0000 | 0x0002_0000 | 0x0004_0000)
+            .share_mode(0x1 | 0x2)
+            .custom_flags(0x0020_0000 | 0x0200_0000)
+            .open(guard.path().parent().ok_or("Missing node identity directory")?)?;
+        let m = directory.metadata()?;
+        if !m.is_dir() || m.file_attributes() & 0x400 != 0 {
+            return Err("Node identity directory must be non-reparse".into());
+        }
+        acl::verify_identity_migration_handle(&directory, true)?;
+        // Exclusive read plus WRITE_DAC, without data-write access or
+        // following a final reparse point. No ACL change until pin matches.
+        let file = OpenOptions::new().read(true)
+            .access_mode(0x8000_0000 | 0x0002_0000 | 0x0004_0000)
+            .share_mode(0)
+            .custom_flags(0x0020_0000)
+            .open(guard.path())?;
+        let m = file.metadata()?;
+        if !m.is_file() || m.file_attributes() & 0x400 != 0 {
+            return Err("Node identity must be a regular non-reparse file".into());
+        }
+        acl::verify_identity_migration_handle(&file, false)?;
+        acl::verify_single_link(&file)?;
+        verify_expected_peer(&file, &path, expected)?;
+        acl::restrict_windows_handle_acl(&file, false)?;
+        acl::verify_private_handle(&file)?;
+        acl::restrict_windows_handle_acl(&directory, true)?;
+        acl::verify_private_handle(&directory)?;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    return Err("Explicit node identity permission migration is unsupported on this platform".into());
+
+    // Verify with the ordinary production reader after releasing repair
+    // handles. No automatic regeneration or fallback on failure.
+    let key = NodeIdentity { signing_key: read_signing_key(&path)? };
+    if PeerId::from(key.to_libp2p_keypair()?.public()) != *expected {
+        return Err("Node identity changed during migration; stop and inspect the original".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -218,6 +320,55 @@ mod tests {
         persist_new_key(&path, &first).unwrap();
         assert!(persist_new_key(&path, &second).is_err());
         assert_eq!(read_signing_key(&path).unwrap().to_bytes(), first.to_bytes());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn explicit_migration_requires_matching_peer_id_and_preserves_bytes() {
+        let temp = TestDirectory::new();
+        let root = temp.0.path();
+        let directory = root.join("node-9001");
+        crate::owner_file_access::init_private_directory(&directory).unwrap();
+        let path = directory.join("identity.ed25519");
+        let identity = NodeIdentity { signing_key: SigningKey::generate(&mut OsRng) };
+        let expected = PeerId::from(identity.to_libp2p_keypair().unwrap().public());
+        let wrong = PeerId::from(Keypair::generate_ed25519().public());
+        persist_new_key(&path, &identity.signing_key).unwrap();
+        assert!(protect_existing(root, "9001", &wrong).is_err());
+        assert_eq!(fs::read(&path).unwrap(), identity.signing_key.to_bytes());
+        protect_existing(root, "9001", &expected).unwrap();
+        protect_existing(root, "9001", &expected).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), identity.signing_key.to_bytes());
+        assert!(protect_existing(root, "9002", &expected).is_err());
+        assert!(!root.join("node-9002").exists());
+        let alias = directory.join("alias.key");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(protect_existing(root, "9001", &expected).is_err());
+        assert_eq!(fs::read(alias).unwrap(), identity.signing_key.to_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_migration_tightens_old_modes_only_after_peer_check() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let temp = TestDirectory::new();
+        let root = temp.0.path();
+        let directory = root.join("node-9001");
+        crate::owner_file_access::init_private_directory(&directory).unwrap();
+        let path = directory.join("identity.ed25519");
+        let identity = NodeIdentity { signing_key: SigningKey::generate(&mut OsRng) };
+        let expected = PeerId::from(identity.to_libp2p_keypair().unwrap().public());
+        let wrong = PeerId::from(Keypair::generate_ed25519().public());
+        persist_new_key(&path, &identity.signing_key).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(protect_existing(root, "9001", &wrong).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o644);
+        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o755);
+        protect_existing(root, "9001", &expected).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(&path).unwrap(), identity.signing_key.to_bytes());
     }
 
     #[cfg(unix)]

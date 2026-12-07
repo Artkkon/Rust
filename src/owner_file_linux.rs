@@ -115,6 +115,26 @@ pub(super) fn open_private(path: &Path) -> Result<File, &'static str> {
     Ok(file)
 }
 
+/// Offline identity repair: checked ancestor walk, current owner and no
+/// untrusted write permission. Unlike normal private reads, allow old
+/// read permissions until the independently pinned PeerId is verified.
+pub(super) fn open_identity_migration(path: &Path) -> Result<(File, File), &'static str> {
+    let (dir, leaf) = parent(path)?;
+    let directory = dir.metadata().map_err(|_| "cannot inspect node identity directory")?;
+    if directory.uid() != uid() || directory.mode() & 0o022 != 0 {
+        return Err("node identity directory must be owned by this user and not writable by others");
+    }
+    let file = open_at(&dir, &leaf,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC, 0)
+        .map_err(|_| "cannot open existing node identity")?;
+    let metadata = file.metadata().map_err(|_| "cannot inspect node identity")?;
+    if !metadata.is_file() || metadata.uid() != uid() || metadata.nlink() != 1
+        || metadata.mode() & 0o022 != 0 {
+        return Err("node identity must be a single-link regular file owned by this user and not writable by others");
+    }
+    Ok((dir, file))
+}
+
 pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
     let (dir, leaf) = parent(path)?;
     // SAFETY: checked parent fd and NUL-terminated leaf name.
