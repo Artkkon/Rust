@@ -1,6 +1,7 @@
 //! Portable node-key backup, independent of OS custody. Not a tenant
 //! recovery phrase, reputation backup, or password-based format.
 use crate::identity::{self, NodeIdentity};
+use crate::identity_restore_intent::{self as restore_intent, Mode};
 use chacha20poly1305::{aead::{AeadInPlace, KeyInit}, XChaCha20Poly1305, XNonce, Tag};
 use ed25519_dalek::SigningKey;
 use libp2p::PeerId;
@@ -110,6 +111,9 @@ fn read_record(path: &Path) -> Result<Vec<u8>, Error> {
 fn existing(root: &Path, instance: &str) -> Result<SigningKey, Error> {
     identity::validate_instance_id(instance)?;
     if !root.is_absolute() { return Err("node state root must be absolute".into()); }
+    if let Some(intent) = restore_intent::read(root, instance)? {
+        return restore_intent::load(root, instance, &intent);
+    }
     let directory = root.join(format!("node-{instance}"));
     #[cfg(windows)]
     {
@@ -178,25 +182,35 @@ pub(super) fn run_verify(mut args: impl Iterator<Item=OsString>) -> Result<(), E
     Ok(())
 }
 
-fn unused_directory(root: &Path, instance: &str, legacy: &Path) -> Result<PathBuf, Error> {
+fn restore_directory(root: &Path, instance: &str, legacy: &Path) -> Result<PathBuf, Error> {
     identity::validate_instance_id(instance)?;
     if !root.is_absolute() { return Err("node state root must be absolute".into()); }
     let directory = root.join(format!("node-{instance}"));
-    if identity::exists_checked(&directory)? || identity::exists_checked(legacy)? {
-        return Err("restore requires an unused node instance and no legacy key".into());
+    if identity::exists_checked(legacy)? {
+        return Err("legacy key exists; restore refused".into());
+    }
+    let intent = restore_intent::read(root, instance)?;
+    if identity::exists_checked(&directory)? && intent.is_none() {
+        return Err("restore requires an unused destination or its existing restore intent".into());
     }
     Ok(directory)
 }
 
 fn restore_record(root: &Path, instance: &str, legacy: &Path, record: &[u8],
-    code: &[u8;32], expected: &PeerId,
+    code: &[u8;32], expected: &PeerId, mode: Mode,
     install: impl FnOnce(&Path, &SigningKey) -> Result<(), Error>) -> Result<(), Error> {
-    let directory = unused_directory(root, instance, legacy)?;
+    let directory = restore_directory(root, instance, legacy)?;
     let key = open(record, code, expected)?;
-    // The caller must stop other processes. Never reuse an existing
-    // directory, even if it is empty; preserve any partial result on failure.
-    identity::ensure_state_root(root)?;
-    crate::owner_file_access::init_private_directory(&directory)?;
+    // Persist the intent before creating or modifying the destination.
+    // Retry must authenticate the same backup and match the original mode.
+    restore_intent::reserve(root, instance, record, expected, mode, legacy)?;
+    if !identity::exists_checked(&directory)? {
+        crate::owner_file_access::init_private_directory(&directory)?;
+    }
+    crate::owner_file_access::check_private_parent(&directory.join("restore-probe"))?;
+    if identity::exists_checked(&directory.join("identity.ed25519"))? {
+        return Err("unexpected raw identity in restore destination; preserve it for inspection".into());
+    }
     install(&directory, &key)?;
     Ok(())
 }
@@ -224,18 +238,47 @@ pub(super) fn run_restore(mut args: impl Iterator<Item=OsString>) -> Result<(), 
     require_terminal()?;
     let root = crate::host_offer_store::node_state_directory()?;
     let legacy = PathBuf::from(format!("node_{instance}.key"));
-    unused_directory(&root, &instance, &legacy)?;
+    restore_directory(&root, &instance, &legacy)?;
     let record = read_record(&path)?;
     let code = prompt_code("Backup recovery code (hidden): ")?;
-    let result = restore_record(&root, &instance, &legacy, &record, &code, &expected, |dir, key| {
+    #[cfg(windows)]
+    let mode = Mode::Dpapi;
+    #[cfg(target_os = "linux")]
+    let mode = {
+        use crate::identity_systemd_prepare::{Scope, Protection};
+        match (scope, protection) {
+            (Scope::System, Protection::Host) => Mode::SystemHost,
+            (Scope::System, Protection::HostTpm) => Mode::SystemTpm,
+            (Scope::User, Protection::Host) => Mode::UserHost,
+            (Scope::User, Protection::HostTpm) => Mode::UserTpm,
+        }
+    };
+    let result = restore_record(&root, &instance, &legacy, &record, &code, &expected, mode, |dir, key| {
         #[cfg(windows)]
         {
-            identity::publish_dpapi(&instance, &dir.join(identity::DPAPI_FILE), key)
+            let target = dir.join(identity::DPAPI_FILE);
+            if identity::exists_checked(&target)? {
+                let saved = identity::read_dpapi(&instance, &target)?;
+                restore_intent::verify_key(&saved, &expected)?;
+                return Ok(());
+            }
+            identity::publish_dpapi(&instance, &target, key)
         }
         #[cfg(target_os = "linux")]
         {
-            let encrypted = crate::identity_systemd_prepare::protect(&instance, scope, protection, key)?;
             let target = dir.join(crate::identity_systemd::PREPARED);
+            if identity::exists_checked(&dir.join("identity.systemd-peer"))? {
+                if crate::identity_systemd::read_pin(&instance, dir)? != expected {
+                    return Err("existing service binding conflicts with restore PeerId".into());
+                }
+                if !identity::exists_checked(&target)? {
+                    return Err("bound restore credential missing; preserve state for inspection".into());
+                }
+            }
+            if identity::exists_checked(&target)? {
+                return crate::identity_systemd_prepare::verify_prepared(&instance, scope, protection, &target, key);
+            }
+            let encrypted = crate::identity_systemd_prepare::protect(&instance, scope, protection, key)?;
             crate::owner_file_access::publish_new_private(&target, &encrypted)?;
             let mut saved = Vec::new();
             crate::owner_file_access::open_regular(&target, true)?.take((16*1024+1) as u64).read_to_end(&mut saved)?;
@@ -244,7 +287,7 @@ pub(super) fn run_restore(mut args: impl Iterator<Item=OsString>) -> Result<(), 
         }
     });
     if let Err(error) = result {
-        return Err(format!("Restore failed: {error}; do not start this instance until inspected. Preserve backup and any partial state.").into());
+        return Err(format!("Restore failed: {error}; preserve backup and partial state. Resume using the same backup, PeerId and protection mode after inspection.").into());
     }
     println!("Restored PeerId {expected}; original backup preserved.");
     #[cfg(target_os = "linux")]
@@ -256,6 +299,13 @@ pub(super) fn run_restore(mut args: impl Iterator<Item=OsString>) -> Result<(), 
 mod tests {
     use super::*;
     use std::fs;
+
+    fn local_mode() -> Mode {
+        #[cfg(windows)]
+        { Mode::Dpapi }
+        #[cfg(target_os = "linux")]
+        { Mode::SystemHost }
+    }
 
     #[test]
     fn backup_authentication_binds_every_byte_and_peer() {
@@ -297,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_checks_peer_before_creating_state_and_never_replaces_directory() {
+    fn restore_checks_peer_before_creating_state_and_resumes_after_failure() {
         let root = crate::owner_file_access::private_test_dir();
         let key = SigningKey::generate(&mut OsRng);
         let expected = peer(&key).unwrap();
@@ -306,16 +356,29 @@ mod tests {
         let record = seal(&key, &code).unwrap();
         let legacy = root.path().join("legacy.key");
         let directory = root.path().join("node-9002");
-        assert!(restore_record(root.path(), "9002", &legacy, &record, &code, &other,
+        assert!(restore_record(root.path(), "9002", &legacy, &record, &code, &other, local_mode(),
             |_, _| panic!("must not install")).is_err());
         assert!(!directory.exists());
-        restore_record(root.path(), "9002", &legacy, &record, &code, &expected, |dir, recovered| {
+        assert!(restore_intent::read(root.path(), "9002").unwrap().is_none());
+        assert!(restore_record(root.path(), "9002", &legacy, &record, &code, &expected, local_mode(),
+            |_, _| Err("injected interruption after directory creation".into())).is_err());
+        assert!(directory.exists());
+        assert!(NodeIdentity::load_or_generate_in_state_directory("9002", &legacy, root.path()).is_err());
+        assert!(!directory.join("identity.ed25519").exists());
+        #[cfg(windows)]
+        assert!(!directory.join(identity::DPAPI_FILE).exists());
+        restore_record(root.path(), "9002", &legacy, &record, &code, &expected, local_mode(), |dir, recovered| {
             assert_eq!(peer(recovered)?, expected);
             crate::owner_file_access::publish_new_private(&dir.join("marker"), b"preserve")?;
             Ok(())
         }).unwrap();
-        assert!(restore_record(root.path(), "9002", &legacy, &record, &code, &expected,
+        let different_record = seal(&key, &code).unwrap();
+        assert!(restore_record(root.path(), "9002", &legacy, &different_record, &code, &expected, local_mode(),
             |_, _| panic!("must not install")).is_err());
+        restore_record(root.path(), "9002", &legacy, &record, &code, &expected, local_mode(), |dir, _| {
+            assert_eq!(fs::read(dir.join("marker")).unwrap(), b"preserve");
+            Ok(())
+        }).unwrap();
         assert_eq!(fs::read(directory.join("marker")).unwrap(), b"preserve");
     }
 
@@ -327,11 +390,18 @@ mod tests {
         let expected = peer(&key).unwrap();
         let code = Zeroizing::new([73u8;32]);
         let record = seal(&key, &code).unwrap();
-        restore_record(root.path(), "9002", &root.path().join("legacy.key"), &record, &code, &expected,
+        restore_record(root.path(), "9002", &root.path().join("legacy.key"), &record, &code, &expected, Mode::Dpapi,
             |dir, recovered| identity::publish_dpapi("9002", &dir.join(identity::DPAPI_FILE), recovered)).unwrap();
         let directory = root.path().join("node-9002");
         assert!(!directory.join("identity.ed25519").exists());
         let loaded = identity::read_dpapi("9002", &directory.join(identity::DPAPI_FILE)).unwrap();
         assert_eq!(peer(&loaded).unwrap(), expected);
+        let running = NodeIdentity::load_or_generate_in_state_directory("9002", &root.path().join("legacy.key"), root.path()).unwrap();
+        assert_eq!(peer(&running.signing_key).unwrap(), expected);
+        // Even total loss of the destination directory cannot rekey the
+        // restored instance while its durable intent remains.
+        fs::remove_dir_all(&directory).unwrap();
+        assert!(NodeIdentity::load_or_generate_in_state_directory("9002", &root.path().join("legacy.key"), root.path()).is_err());
+        assert!(!directory.exists());
     }
 }

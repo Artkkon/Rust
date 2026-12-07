@@ -32,3 +32,6 @@ identity.systemd.cred
 
 # Portable encrypted node identity backups
 *.dhnb
+
+# Durable local node restore intent
+restore-node-*.dhnr

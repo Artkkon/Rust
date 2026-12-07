@@ -26,7 +26,7 @@ impl NodeIdentity {
         )
     }
 
-    fn load_or_generate_in_state_directory(
+    pub(super) fn load_or_generate_in_state_directory(
         instance_id: &str,
         legacy_path: &Path,
         state_root: &Path,
@@ -35,6 +35,11 @@ impl NodeIdentity {
 
         if !state_root.is_absolute() {
             return Err("Node state directory must be absolute".into());
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(intent) = crate::identity_restore_intent::read(state_root, instance_id)? {
+            let signing_key = crate::identity_restore_intent::load(state_root, instance_id, &intent)?;
+            return Ok(Self { signing_key });
         }
         ensure_state_root(state_root)?;
         let state_dir = state_root.join(format!("node-{instance_id}"));

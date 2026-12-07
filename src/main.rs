@@ -7,6 +7,8 @@ mod economy;
 mod identity;
 #[cfg(any(windows, target_os = "linux"))]
 mod identity_backup;
+#[cfg(any(windows, target_os = "linux"))]
+mod identity_restore_intent;
 #[cfg(target_os = "linux")]
 mod identity_systemd;
 #[cfg(target_os = "linux")]

@@ -110,10 +110,31 @@ pub(super) fn protect(instance: &str, scope: Scope, protection: Protection, key:
     Ok(encrypted.to_vec())
 }
 
+/// Revalidate an already-published credential on restore retry. Never
+/// overwrite it or regenerate ciphertext merely to complete the retry.
+pub(super) fn verify_prepared(instance: &str, scope: Scope, protection: Protection,
+    path: &Path, key: &SigningKey) -> Result<(), Error> {
+    let file = crate::owner_file_access::open_regular(path, true)?;
+    let mut encrypted = Vec::new();
+    file.take((MAX_ENCRYPTED+1) as u64).read_to_end(&mut encrypted)?;
+    if encrypted.is_empty() || encrypted.len() > MAX_ENCRYPTED {
+        return Err("invalid prepared credential length".into());
+    }
+    let decoded = transform(instance, scope, protection, false, &encrypted, 32)?;
+    let seed = Zeroizing::new(key.to_bytes());
+    if decoded.as_slice() != &seed[..] {
+        return Err("existing prepared credential conflicts with recovered key".into());
+    }
+    Ok(())
+}
+
 fn prepare(root: &Path, instance: &str, legacy: &Path, source: Source,
     seal: impl FnOnce(&SigningKey) -> Result<Vec<u8>, Error>) -> Result<PeerId, Error> {
     identity::validate_instance_id(instance)?;
     if !root.is_absolute() { return Err("node state root must be absolute".into()); }
+    if crate::identity_restore_intent::read(root, instance)?.is_some() {
+        return Err("restore intent exists; resume the backup restore command instead".into());
+    }
     let directory = root.join(format!("node-{instance}"));
     let destination = directory.join(identity_systemd::PREPARED);
     let raw = directory.join("identity.ed25519");

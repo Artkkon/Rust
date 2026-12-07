@@ -81,6 +81,14 @@ fn bind(root: &Path, instance: &str, credentials: Option<&Path>,
     if !root.is_absolute() { return Err("node state root must be absolute".into()); }
     let directory = root.join(format!("node-{instance}"));
     let key = credential(instance, credentials)?;
+    if let Some(intent) = crate::identity_restore_intent::read(root, instance)? {
+        if &intent.expected != expected {
+            return Err("systemd binding conflicts with durable restore PeerId".into());
+        }
+        if !identity::exists_checked(&directory.join(PREPARED))? {
+            return Err("restore credential has not yet been prepared".into());
+        }
+    }
     if &peer(&key)? != expected { return Err("credential does not match independently trusted PeerId".into()); }
     if identity::exists_checked(&directory.join(PIN))? {
         if &read_pin(instance, &directory)? != expected { return Err("existing identity binding differs".into()); }
