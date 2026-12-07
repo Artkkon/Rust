@@ -38,3 +38,6 @@ restore-node-*.dhnr
 
 # Owner-only encrypted device custody records
 *.dhdc
+
+# Linux encrypted owner device custody records
+*.dhds

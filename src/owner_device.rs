@@ -10,13 +10,24 @@ use std::io::{IsTerminal, Read};
 use std::path::Path;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+use crate::user_dpapi as backend;
+#[cfg(target_os = "linux")]
+use crate::user_secret_service as backend;
+
+#[cfg(windows)]
 const MAGIC: &[u8;6] = b"DHDC\x00\x01";
+#[cfg(target_os = "linux")]
+const MAGIC: &[u8;6] = b"DHDS\x00\x01";
 const HEADER: usize = 6 + 16 + 32 + 4;
-const MAX_RECORD: usize = crate::user_dpapi::MAX_RECORD;
+const MAX_RECORD: usize = backend::MAX_RECORD;
 const USAGE: &str = "dh-owner enroll-device <descriptor> <new-private-device-file> --expect-fingerprint <32 hex> | dh-owner verify-device <descriptor> <private-device-file> --expect-fingerprint <32 hex> --expect-device-key <64 hex>";
 
 fn context(owner: &TenantRecoveryBundleV2, public: &[u8;32]) -> Vec<u8> {
+    #[cfg(windows)]
     let mut value = b"DecentralHost/OwnerDevice/DPAPI/v1\x00".to_vec();
+    #[cfg(target_os = "linux")]
+    let mut value = b"DecentralHost/OwnerDevice/SecretService/v1\x00".to_vec();
     value.extend_from_slice(owner.fingerprint());
     value.extend_from_slice(owner.root_public_key());
     value.extend_from_slice(public);
@@ -44,7 +55,7 @@ fn seal(owner: &TenantRecoveryBundleV2, key: &SigningKey,
     let mut plaintext = Zeroizing::new(Vec::with_capacity(32 + encoded.len()));
     plaintext.extend_from_slice(&seed[..]);
     plaintext.extend_from_slice(&encoded);
-    let encrypted = crate::user_dpapi::protect(&mut plaintext[..], &context(owner, &public))?;
+    let encrypted = backend::protect(&mut plaintext[..], &context(owner, &public))?;
     if encrypted.len() > MAX_RECORD - HEADER { return Err("device record too large"); }
     let mut record = Vec::with_capacity(HEADER + encrypted.len());
     record.extend_from_slice(MAGIC);
@@ -66,7 +77,7 @@ fn open(owner: &TenantRecoveryBundleV2, expected: &[u8;32], record: &[u8]) -> Re
     }
     let size = u32::from_be_bytes(record[54..58].try_into().map_err(|_| "invalid device header")?) as usize;
     if size != record.len() - HEADER { return Err("invalid device record length"); }
-    let plaintext = crate::user_dpapi::unprotect(&record[HEADER..], &context(owner, expected))?;
+    let plaintext = backend::unprotect(&record[HEADER..], &context(owner, expected))?;
     if plaintext.len() <= 32 || plaintext.len() > 4096 {
         return Err("invalid decrypted device record length");
     }
@@ -151,6 +162,7 @@ mod tests {
         (owner, phrase, passphrase)
     }
 
+    #[cfg(windows)]
     #[test]
     fn enrollment_round_trips_and_never_replaces_record() {
         let (owner, phrase, passphrase) = owner();
@@ -163,6 +175,7 @@ mod tests {
         assert_eq!(read_record(&path).unwrap(), original);
     }
 
+    #[cfg(windows)]
     #[test]
     fn rejects_wrong_owner_device_root_authorization_and_malformed_record() {
         let (first, phrase, passphrase) = owner();
@@ -180,6 +193,23 @@ mod tests {
         let mut changed = record;
         changed[5] ^= 1;
         assert!(open(&first, &public, &changed).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_authorization_and_foreign_format_are_rejected_before_keyring_access() {
+        let (first, phrase, passphrase) = owner();
+        let (second, _, _) = owner();
+        let key = SigningKey::generate(&mut OsRng);
+        let other = SigningKey::generate(&mut OsRng);
+        let public = key.verifying_key().to_bytes();
+        let auth = first.authorize_device(&phrase, &passphrase, public).unwrap();
+        verify_authorization(&first, &key, &auth).unwrap();
+        assert!(verify_authorization(&first, &other, &auth).is_err());
+        assert!(verify_authorization(&second, &key, &auth).is_err());
+        let mut foreign = vec![0u8; HEADER + 128];
+        foreign[..6].copy_from_slice(b"DHDC\x00\x01");
+        assert!(open(&first, &public, &foreign).is_err());
     }
 
     #[test]

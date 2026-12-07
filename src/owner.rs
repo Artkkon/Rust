@@ -2,7 +2,9 @@
 mod owner_windows;
 #[cfg(windows)]
 mod user_dpapi;
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod user_secret_service;
+#[cfg(any(windows, target_os = "linux"))]
 mod owner_device;
 mod owner_vault;
 mod owner_key_registry;
@@ -144,7 +146,7 @@ fn run() -> Result<(), &'static str> {
     #[cfg(windows)]
     owner_windows::exclude_heap_from_error_reports()?;
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, prepare-key-rotation, verify-prepared-rotation, stage-rotation-data, sign-rotation-inventory and verify-rotation-inventory; Windows device custody: enroll-device <descriptor> <new-private-file> --expect-fingerprint <32 hex>, verify-device <descriptor> <private-file> --expect-fingerprint <32 hex> --expect-device-key <64 hex>";
+    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, prepare-key-rotation, verify-prepared-rotation, stage-rotation-data, sign-rotation-inventory and verify-rotation-inventory; Windows/Linux device custody: enroll-device <descriptor> <new-private-file> --expect-fingerprint <32 hex>, verify-device <descriptor> <private-file> --expect-fingerprint <32 hex> --expect-device-key <64 hex>";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("create-identity") => {
             let path = args.next().ok_or(usage)?;
@@ -174,12 +176,12 @@ fn run() -> Result<(), &'static str> {
             return Ok(());
         }
         Some(command @ ("enroll-device" | "verify-device")) => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             return owner_device::run(args, command == "enroll-device");
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 let _ = command;
-                return Err("OS-protected tenant device custody is currently Windows-only; no raw-key fallback");
+                return Err("OS-protected tenant device custody is supported on Windows and Linux only; no raw-key fallback");
             }
         }
         Some("create-workload-key") => return owner_vault::run(args, true),
