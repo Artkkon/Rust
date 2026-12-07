@@ -56,6 +56,17 @@ impl NodeIdentity {
             return load_or_create_windows(instance_id, &state_dir, legacy_path);
         }
 
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(signing_key) = crate::identity_systemd::load_if_bound(
+                instance_id, &state_dir, std::env::var_os("DH_NODE_IDENTITY_BACKEND").as_deref(),
+                std::env::var_os("CREDENTIALS_DIRECTORY").as_deref().map(Path::new),
+            )? {
+                return Ok(Self { signing_key });
+            }
+            eprintln!("[IDENTITY] Linux legacy private-file storage: no OS credential binding configured; this backend does not encrypt the seed");
+        }
+
         #[cfg(not(windows))]
         match fs::symlink_metadata(&key_path) {
             Ok(_) => {
@@ -100,7 +111,7 @@ impl NodeIdentity {
 // the checked vault initializer. Never canonicalize away a symlink ancestor.
 // Existing roots are validated by the checked walk when a node directory
 // is initialized or its private parent is opened.
-fn ensure_state_root(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub(super) fn ensure_state_root(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
         Ok(_) => Err("Node state root must be a regular directory, not a symlink".into()),
@@ -114,7 +125,7 @@ fn ensure_state_root(path: &Path) -> Result<(), Box<dyn std::error::Error + Send
     }
 }
 
-fn read_signing_key(path: &Path) -> Result<SigningKey, Box<dyn std::error::Error + Send + Sync>> {
+pub(super) fn read_signing_key(path: &Path) -> Result<SigningKey, Box<dyn std::error::Error + Send + Sync>> {
     // Includes handle-based owner/DACL or Unix mode verification and no-follow
     // opening. Legacy sources must also be in a verified private directory.
     let file = crate::owner_file_access::open_regular(path, true)
@@ -145,8 +156,8 @@ type IdentityError = Box<dyn std::error::Error + Send + Sync>;
 #[cfg(windows)]
 const DPAPI_FILE: &str = "identity.ed25519.dpapi";
 
-#[cfg(windows)]
-fn exists_checked(path: &Path) -> Result<bool, IdentityError> {
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn exists_checked(path: &Path) -> Result<bool, IdentityError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -244,7 +255,7 @@ fn migrate_dpapi(root: &Path, instance: &str, legacy: &Path, expected: &PeerId) 
 }
 
 
-fn validate_instance_id(instance_id: &str) -> Result<(), IdentityError> {
+pub(super) fn validate_instance_id(instance_id: &str) -> Result<(), IdentityError> {
     if instance_id.is_empty() || instance_id.len() > 64
         || !instance_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err("Invalid node state instance id".into());

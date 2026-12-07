@@ -115,6 +115,39 @@ pub(super) fn open_private(path: &Path) -> Result<File, &'static str> {
     Ok(file)
 }
 
+/// Service-manager credential reads allow searchable, non-listable
+/// ancestor directories; never follow links or read a writable secret.
+pub(super) fn open_service_credential(path: &Path) -> Result<File, &'static str> {
+    if !path.is_absolute() { return Err("credential path must be absolute"); }
+    let leaf = file_name(path)?;
+    let parent_path = path.parent().ok_or("missing credential directory")?;
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut dir = OpenOptions::new().read(true).custom_flags(flags)
+        .open("/").map_err(|_| "cannot open credential filesystem root")?;
+    check_ancestor(&dir)?;
+    for part in parent_path.components() {
+        match part {
+            Component::RootDir | Component::CurDir => (),
+            Component::Normal(value) => {
+                let child = open_at(&dir, &name(value)?, flags, 0)
+                    .map_err(|_| "cannot traverse credential directory without following links")?;
+                check_ancestor(&child)?;
+                dir = child;
+            }
+            _ => return Err("unsupported credential path component"),
+        }
+    }
+    let file = open_at(&dir, &leaf,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC, 0)
+        .map_err(|_| "service credential missing or unreadable")?;
+    let m = file.metadata().map_err(|_| "cannot inspect service credential")?;
+    if !m.is_file() || (m.uid() != 0 && m.uid() != uid()) || m.mode() & 0o077 != 0
+        || m.mode() & 0o222 != 0 || m.nlink() != 1 {
+        return Err("service credential must be a read-only, owner-only regular single-link file");
+    }
+    Ok(file)
+}
+
 /// Offline identity repair: checked ancestor walk, current owner and no
 /// untrusted write permission. Unlike normal private reads, allow old
 /// read permissions until the independently pinned PeerId is verified.

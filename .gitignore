@@ -23,3 +23,6 @@ identity.ed25519
 
 # Windows user-scoped node identity record
 identity.ed25519.dpapi
+
+# Local systemd identity binding
+identity.systemd-peer
