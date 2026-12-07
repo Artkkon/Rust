@@ -295,6 +295,11 @@ fn deployment_allowed(action: &NodeAction, namespace: WorkloadNamespace) -> bool
     action.accepts_demo_workloads() == (namespace == WorkloadNamespace::Demo)
 }
 
+// Legacy wire formats lack owner authorization and fencing.
+fn legacy_write_allowed(action: &NodeAction, namespace: WorkloadNamespace) -> bool {
+    namespace == WorkloadNamespace::Demo && deployment_allowed(action, namespace)
+}
+
 fn workload_dht_record_key(
     workload: &SealedWorkload,
     namespace: WorkloadNamespace,
@@ -1115,11 +1120,11 @@ pub async fn run_p2p_node(
                                 }
                                 _ => unreachable!("request variant was matched above"),
                             };
-                            if !deployment_allowed(&action, namespace) {
+                            if !legacy_write_allowed(&action, namespace) {
                                 let _ = swarm.behaviour_mut().rpc.send_response(
                                     channel,
                                     HostRpcResponse::Rejected(
-                                        "workload namespace is not enabled on this node".to_string(),
+                                        "legacy deployment is demo-only; production requires authenticated fenced transactions".to_string(),
                                     ),
                                 );
                                 continue;
@@ -1215,10 +1220,10 @@ pub async fn run_p2p_node(
                                         (blind_slot_id, new_seq, new_nonce, new_encrypted_state, WorkloadNamespace::Demo),
                                     _ => unreachable!("request variant was matched above"),
                                 };
-                            if !deployment_allowed(&action, namespace) {
+                            if !legacy_write_allowed(&action, namespace) {
                                 let _ = swarm.behaviour_mut().rpc.send_response(
                                     channel,
-                                    HostRpcResponse::Rejected("workload namespace is not enabled on this node".to_string()),
+                                    HostRpcResponse::Rejected("legacy state sync is demo-only; production requires authenticated fenced transactions".to_string()),
                                 );
                                 continue;
                             }
@@ -1240,10 +1245,11 @@ pub async fn run_p2p_node(
                                         new_nonce,
                                         new_encrypted_state,
                                     ) {
-                                        let _ = match namespace {
-                                            WorkloadNamespace::Production => workload.store_blindly_on_host(),
-                                            WorkloadNamespace::Demo => workload.store_demo_blindly_on_host(),
-                                        };
+                                        if let Err(error) = workload.store_demo_blindly_on_host() {
+                                            let _ = swarm.behaviour_mut().rpc.send_response(channel,
+                                                HostRpcResponse::Rejected(format!("state persistence failed: {error}")));
+                                            continue;
+                                        }
                                         let offer_snapshot = host_offer_store.local_offer();
                                         let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
                                         let receipt = ServiceReceipt::issue(
@@ -1644,6 +1650,15 @@ mod privacy_placement_tests {
         assert!(deployment_allowed(&NodeAction::DemoDeployTestApp, WorkloadNamespace::Demo));
         assert!(!deployment_allowed(&NodeAction::DemoDeployTestApp, WorkloadNamespace::Production));
         assert!(deployment_allowed(&NodeAction::ListenOnly, WorkloadNamespace::Production));
+    }
+
+    #[test]
+    fn legacy_write_paths_fail_closed_for_production_nodes_and_slots() {
+        for action in [NodeAction::ListenOnly, NodeAction::HostViaRelay, NodeAction::DemoDeployTestApp] {
+            assert!(!legacy_write_allowed(&action, WorkloadNamespace::Production));
+        }
+        assert!(!legacy_write_allowed(&NodeAction::ListenOnly, WorkloadNamespace::Demo));
+        assert!(legacy_write_allowed(&NodeAction::DemoDeployTestApp, WorkloadNamespace::Demo));
     }
 
     #[test]

@@ -51,3 +51,6 @@ restore-node-*.dhnr
 
 # Local readiness aggregates
 *.dhrg
+
+# Experimental local fenced ciphertext event log
+*.dhfw

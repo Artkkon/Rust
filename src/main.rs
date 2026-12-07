@@ -31,6 +31,7 @@ mod p2p;
 mod placement;
 mod replica_scheduler;
 mod replica_set_store;
+mod writer_fence;
 mod runtime;
 mod telemetry;
 mod tee;
