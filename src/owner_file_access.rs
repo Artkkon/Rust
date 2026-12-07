@@ -1,12 +1,20 @@
 //! File and immediate parent-directory protection for encrypted owner envelopes.
-//! Ancestors must be trusted: pathname operations are not a handle-relative
-//! sandbox. Privileged and same-account processes are outside this boundary.
+//! Linux private operations use a checked, handle-relative directory walk.
+//! Other platforms still require trusted ancestors. Privileged and same-account
+//! processes are outside this boundary.
 
 use std::fs::{self, File, OpenOptions};
+#[cfg(not(target_os = "linux"))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "linux"))]
+use std::path::PathBuf;
 
 pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static str> {
+    #[cfg(target_os = "linux")]
+    if private {
+        return crate::owner_file_linux::open_private(path);
+    }
     let _parent = if private { Some(check_private_parent(path)?) } else { None };
     let mut options = OpenOptions::new();
     options.read(true);
@@ -101,6 +109,12 @@ fn check_directory(file: &File) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn check_private_parent(path: &Path) -> Result<File, &'static str> {
+    crate::owner_file_linux::private_parent(path)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(super) fn check_private_parent(path: &Path) -> Result<File, &'static str> {
     let parent = directory_handle(parent_of(path), false)?;
     check_directory(&parent)?;
@@ -122,6 +136,12 @@ fn protect_new_directory(path: &Path) -> Result<(), &'static str> {
 }
 
 /// Explicit initialization only; never chmod or rewrite an existing directory.
+#[cfg(target_os = "linux")]
+pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
+    crate::owner_file_linux::init_private_directory(path)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
     #[cfg(not(any(unix, windows)))]
     return Err("owner directory access is unsupported on this platform");
@@ -146,14 +166,22 @@ pub(super) fn private_test_dir() -> tempfile::TempDir {
     dir
 }
 
+#[cfg(not(target_os = "linux"))]
 struct PendingFile(PathBuf, bool);
 
+#[cfg(not(target_os = "linux"))]
 impl Drop for PendingFile {
     fn drop(&mut self) {
         if self.1 { let _ = fs::remove_file(&self.0); }
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    crate::owner_file_linux::publish_new_private(path, bytes)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     #[cfg(not(any(unix, windows)))]
     return Err("owner file access is unsupported on this platform");

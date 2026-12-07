@@ -3,6 +3,8 @@ mod owner_windows;
 mod owner_vault;
 mod signed_owner_envelope;
 mod owner_file_access;
+#[cfg(target_os = "linux")]
+mod owner_file_linux;
 #[cfg(windows)]
 mod private_file_windows;
 mod privacy_profile;
