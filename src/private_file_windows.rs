@@ -125,6 +125,25 @@ fn set_handle_acl(file: &File, directory: bool, sddl: &str) -> Result<(), String
 /// Accept only explicit full-access ACEs for the actual owner (or OWNER RIGHTS)
 /// and SYSTEM, with no inheritance, deny, callback or unknown ACE types.
 pub(crate) fn verify_private_handle(file: &File) -> Result<(), &'static str> {
+    verify_handle_policy(file, true)
+}
+
+/// Conservative ancestor policy: trust only the current user, SYSTEM,
+/// local Administrators and the specific Windows servicing identity.
+/// Do not attempt to calculate effective permissions from group membership.
+pub(crate) fn verify_ancestor_handle(file: &File) -> Result<(), &'static str> {
+    verify_handle_policy(file, false)
+}
+
+// For an ordinary directory, read/list/traverse and creation of new names
+// are not permission to change existing trusted directory entries. Each
+// child is checked independently. Reject every other grant to an untrusted
+// trustee, including DELETE_CHILD, WRITE_ATTRIBUTES, WRITE_DAC and WRITE_OWNER.
+const SAFE_ANCESTOR_GRANTS: u32 =
+    0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0020 |
+    0x0000_0080 | 0x0002_0000 | 0x0010_0000 | 0x8000_0000 | 0x2000_0000;
+
+fn verify_handle_policy(file: &File, private: bool) -> Result<(), &'static str> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
@@ -207,24 +226,40 @@ pub(crate) fn verify_private_handle(file: &File) -> Result<(), &'static str> {
         || descriptor.0.is_null() || owner.is_null() || user.is_null() || dacl.is_null() {
         return Err("cannot inspect owner and DACL of private file");
     }
-    if unsafe { IsValidSid(owner) == 0 || IsValidSid(user) == 0 || EqualSid(owner, user) == 0 } {
-        return Err("private file is not owned by the current Windows user");
+    if unsafe { IsValidSid(owner) == 0 || IsValidSid(user) == 0 } {
+        return Err("invalid Windows owner or user SID");
+    }
+    let system = well_known_sid("S-1-5-18")?;
+    let owner_rights = well_known_sid("S-1-3-4")?;
+    let administrators = well_known_sid("S-1-5-32-544")?;
+    let trusted_installer = well_known_sid(
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    )?;
+    let trusted = |sid: Ptr| unsafe {
+        EqualSid(sid, user) != 0
+            || EqualSid(sid, system.0) != 0
+            || EqualSid(sid, administrators.0) != 0
+            || EqualSid(sid, trusted_installer.0) != 0
+    };
+    if (private && unsafe { EqualSid(owner, user) } == 0)
+        || (!private && !trusted(owner)) {
+        return Err("Windows object has an untrusted owner");
     }
 
     let mut control = 0u16;
     let mut revision = 0u32;
     if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0
-        || control & 0x1004 != 0x1004
+        || control & 0x0004 == 0
+        || (private && control & 0x1000 == 0)
         || unsafe { IsValidAcl(dacl) } == 0 {
-        return Err("private file requires a valid protected DACL");
+        return Err("Windows object requires a valid DACL (protected for private objects)");
     }
     let mut size = AclSize { count: 0, used: 0, free: 0 };
     if unsafe { GetAclInformation(dacl, (&mut size as *mut AclSize).cast(),
-        std::mem::size_of::<AclSize>() as u32, 2) } == 0 || size.count != 2 {
-        return Err("private file DACL must contain exactly two explicit grants");
+        std::mem::size_of::<AclSize>() as u32, 2) } == 0
+        || (private && size.count != 2) {
+        return Err("cannot inspect Windows DACL or invalid private grant count");
     }
-    let system = well_known_sid("S-1-5-18")?;
-    let owner_rights = well_known_sid("S-1-3-4")?;
     let mut owner_grant = false;
     let mut system_grant = false;
     for index in 0..size.count {
@@ -239,17 +274,33 @@ pub(crate) fn verify_private_handle(file: &File) -> Result<(), &'static str> {
         let (kind, flags, len) = unsafe {
             (*ptr, *ptr.add(1), u16::from_le_bytes([*ptr.add(2), *ptr.add(3)]) as usize)
         };
-        if kind != 0 || flags != 0 || len < 16 {
-            return Err("unsupported ACE in private file DACL");
+        // Ordinary allow/deny ACEs have the same header and SID layout.
+        // Object-specific, conditional, callback and unknown ACEs fail closed.
+        if len < 16 || (private && (kind != 0 || flags != 0))
+            || (!private && (!matches!(kind, 0 | 1) || flags & !0x1f != 0)) {
+            return Err("unsupported ACE in Windows DACL");
         }
         let mask = unsafe { u32::from_le_bytes([*ptr.add(4), *ptr.add(5), *ptr.add(6), *ptr.add(7)]) };
         let sid = unsafe { ptr.add(8) };
         let subauthorities = unsafe { *sid.add(1) } as usize;
-        if 16 + 4 * subauthorities != len || mask != 0x001f01ff
+        if 16 + 4 * subauthorities != len || (private && mask != 0x001f01ff)
             || unsafe { IsValidSid(sid.cast()) } == 0 {
             return Err("invalid private file ACE");
         }
         let sid = sid.cast::<c_void>();
+        if !private {
+            // Inherit-only entries do not grant rights on this directory.
+            // Deny entries never add access; deliberately do not subtract
+            // them from broad allows (conservative, may reject safe ACLs).
+            if kind == 1 || flags & 0x08 != 0 {
+                continue;
+            }
+            if !trusted(sid) && unsafe { EqualSid(sid, owner_rights.0) } == 0
+                && mask & !SAFE_ANCESTOR_GRANTS != 0 {
+                return Err("untrusted Windows ancestor grants mutation or deletion rights");
+            }
+            continue;
+        }
         if unsafe { EqualSid(sid, system.0) } != 0 && !system_grant {
             system_grant = true;
         } else if unsafe { EqualSid(sid, user) != 0 || EqualSid(sid, owner_rights.0) != 0 } && !owner_grant {
@@ -258,7 +309,7 @@ pub(crate) fn verify_private_handle(file: &File) -> Result<(), &'static str> {
             return Err("unexpected trustee in private file DACL");
         }
     }
-    if !owner_grant || !system_grant {
+    if private && (!owner_grant || !system_grant) {
         return Err("private file DACL lacks owner or SYSTEM grant");
     }
     Ok(())
@@ -269,6 +320,36 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn ancestor_acl_distinguishes_read_and_create_from_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ancestor");
+        std::fs::create_dir(&path).unwrap();
+        let file = OpenOptions::new().read(true)
+            .access_mode(0x8000_0000 | 0x0002_0000 | 0x0004_0000)
+            .custom_flags(0x0020_0000 | 0x0200_0000)
+            .open(&path).unwrap();
+        for grant in ["FR", "0x00000004", "0x00000002", "FX"] {
+            let acl = format!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;{grant};;;WD)");
+            set_handle_acl(&file, true, &acl).unwrap();
+            assert!(verify_ancestor_handle(&file).is_ok(), "{grant}");
+            assert!(verify_private_handle(&file).is_err());
+        }
+        for grant in ["FA", "FW", "0x00000040", "0x00000100", "0x00010000", "0x00040000", "0x00080000"] {
+            let acl = format!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;{grant};;;WD)");
+            set_handle_acl(&file, true, &acl).unwrap();
+            assert!(verify_ancestor_handle(&file).is_err(), "{grant}");
+        }
+        // Inherit-only entries do not apply to the ancestor itself.
+        set_handle_acl(&file, true, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OIIO;FA;;;WD)").unwrap();
+        assert!(verify_ancestor_handle(&file).is_ok());
+        // A broad allow is not made acceptable by guessing deny/group effects.
+        set_handle_acl(&file, true, "D:P(D;;0x00000040;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;WD)").unwrap();
+        assert!(verify_ancestor_handle(&file).is_err());
+        restrict_windows_handle_acl(&file, true).unwrap();
+        assert!(verify_private_handle(&file).is_ok());
+    }
 
     #[test]
     fn rejects_broadened_dacl_without_repairing_it() {

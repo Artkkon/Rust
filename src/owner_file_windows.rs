@@ -3,9 +3,9 @@
 //! Only ordinary local drive paths are supported. Each existing directory
 //! is opened without following its final reparse point, and all directory
 //! handles are kept open without FILE_SHARE_DELETE for the operation.
-//! This is not a native handle-relative NT path API or a full ancestor ACL
-//! audit. The drive mapping and ancestors must be trusted, especially against
-//! reparse-point changes through already-authorized metadata access.
+//! Each ancestor is also checked with a conservative owner/DACL policy.
+//! This is not native handle-relative NT access. Privileged and same-account
+//! changes, drive mappings and already-authorized handles remain out of scope.
 
 use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
@@ -121,6 +121,7 @@ fn lock_directory(path: &Path) -> Result<File, &'static str> {
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err("owner vault ancestor must be a non-reparse directory");
     }
+    crate::private_file_windows::verify_ancestor_handle(&file)?;
     Ok(file)
 }
 
