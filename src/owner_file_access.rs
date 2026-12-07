@@ -1,7 +1,7 @@
 //! File and immediate parent-directory protection for encrypted owner envelopes.
 //! Linux private operations use a checked, handle-relative directory walk.
-//! Other platforms still require trusted ancestors. Privileged and same-account
-//! processes are outside this boundary.
+//! Windows pins the directory chain without delete sharing; ancestor ACLs
+//! still require trust. Privileged and same-account processes are outside this boundary.
 
 use std::fs::{self, File, OpenOptions};
 #[cfg(not(target_os = "linux"))]
@@ -16,6 +16,8 @@ pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static 
         return crate::owner_file_linux::open_private(path);
     }
     let _parent = if private { Some(check_private_parent(path)?) } else { None };
+    #[cfg(windows)]
+    let path = _parent.as_ref().map(|guard| guard.path()).unwrap_or(path);
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -27,6 +29,10 @@ pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static 
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        if private {
+            // Prevent concurrent ordinary writers/deleters during this read.
+            options.share_mode(0x1);
+        }
     }
     #[cfg(not(any(unix, windows)))]
     return Err("owner file access is unsupported on this platform");
@@ -114,7 +120,14 @@ pub(super) fn check_private_parent(path: &Path) -> Result<File, &'static str> {
     crate::owner_file_linux::private_parent(path)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub(super) fn check_private_parent(path: &Path) -> Result<crate::owner_file_windows::LockedPath, &'static str> {
+    let guard = crate::owner_file_windows::lock_parent(path)?;
+    check_directory(guard.parent())?;
+    Ok(guard)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(super) fn check_private_parent(path: &Path) -> Result<File, &'static str> {
     let parent = directory_handle(parent_of(path), false)?;
     check_directory(&parent)?;
@@ -145,6 +158,10 @@ pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
 pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
     #[cfg(not(any(unix, windows)))]
     return Err("owner directory access is unsupported on this platform");
+    #[cfg(windows)]
+    let guard = crate::owner_file_windows::lock_parent(path)?;
+    #[cfg(windows)]
+    let path = guard.path();
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -186,8 +203,10 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     #[cfg(not(any(unix, windows)))]
     return Err("owner file access is unsupported on this platform");
 
-    let parent = parent_of(path);
     let parent_handle = check_private_parent(path)?;
+    #[cfg(windows)]
+    let path = parent_handle.path();
+    let parent = parent_of(path);
     let mut random = [0u8; 16];
     use rand::RngCore;
     rand::rngs::OsRng.try_fill_bytes(&mut random)

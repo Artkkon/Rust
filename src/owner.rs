@@ -6,6 +6,8 @@ mod owner_file_access;
 #[cfg(target_os = "linux")]
 mod owner_file_linux;
 #[cfg(windows)]
+mod owner_file_windows;
+#[cfg(windows)]
 mod private_file_windows;
 mod privacy_profile;
 mod tenant_derivation;
