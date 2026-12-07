@@ -44,3 +44,7 @@ restore-node-*.dhnr
 
 # Owner-local signed rotation decisions
 *.dhrd
+
+# Private offline replica readiness requests and receipts
+*.dhrq
+*.dhra

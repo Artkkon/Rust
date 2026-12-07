@@ -8,6 +8,8 @@ mod identity;
 #[cfg(any(windows, target_os = "linux"))]
 mod identity_backup;
 #[cfg(any(windows, target_os = "linux"))]
+mod replica_readiness;
+#[cfg(any(windows, target_os = "linux"))]
 mod identity_restore_intent;
 #[cfg(target_os = "linux")]
 mod identity_systemd;
@@ -48,6 +50,8 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     {
         let backup_command = match command.as_deref().and_then(OsStr::to_str) {
             Some("export-node-identity") => Some(identity_backup::run_export(&mut args)),
+            Some("attest-replica-readiness") => Some(attest_replica_readiness(&mut args)),
+            Some("node-readiness-public-key") => Some(node_readiness_public_key(&mut args)),
             Some("verify-node-identity-backup") => Some(identity_backup::run_verify(&mut args)),
             Some("restore-node-identity-backup") => Some(identity_backup::run_restore(&mut args)),
             _ => None,
@@ -115,6 +119,39 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     }
     run_node()?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn node_readiness_public_key(mut args: impl Iterator<Item=std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let instance = args.next().and_then(|v| v.into_string().ok()).ok_or("missing instance")?;
+    if args.next().is_some() { return Err("unexpected arguments".into()); }
+    let key = identity_backup::existing(&host_offer_store::node_state_directory()?,&instance)?;
+    let identity = NodeIdentity { signing_key: key };
+    println!("PeerId: {}", libp2p::PeerId::from(identity.to_libp2p_keypair()?.public()));
+    println!("Ed25519 public key: {}", hex::encode(identity.signing_key.verifying_key().to_bytes()));
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn attest_replica_readiness(mut args: impl Iterator<Item=std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::path::Path;
+    let usage = "attest-replica-readiness <instance> <request> <private-staged-dir> <new-receipt> --expect-request-hash <64 hex>";
+    let instance = args.next().and_then(|v| v.into_string().ok()).ok_or(usage)?;
+    let request = args.next().ok_or(usage)?;
+    let directory = args.next().ok_or(usage)?;
+    let output = args.next().ok_or(usage)?;
+    if args.next().as_deref() != Some(OsStr::new("--expect-request-hash")) { return Err(usage.into()); }
+    let pin = replica_readiness::hash_arg(&args.next().ok_or(usage)?)?;
+    if args.next().is_some() { return Err(usage.into()); }
+    let request = replica_readiness::Request::load(Path::new(&request), &pin)?;
+    let key = identity_backup::existing(&host_offer_store::node_state_directory()?,&instance)?;
+    let receipt = request.attest(&key,Path::new(&directory))?;
+    crate::owner_file_access::publish_new_private(Path::new(&output), &receipt)?;
+    replica_readiness::verify_file(&request,Path::new(&output))?;
+    println!("Ciphertext-readiness receipt published. No activation or durability claim.");
+    Ok(())
 }
 
 #[tokio::main]

@@ -108,7 +108,7 @@ fn read_record(path: &Path) -> Result<Vec<u8>, Error> {
     Ok(record)
 }
 
-fn existing(root: &Path, instance: &str) -> Result<SigningKey, Error> {
+pub(super) fn existing(root: &Path, instance: &str) -> Result<SigningKey, Error> {
     identity::validate_instance_id(instance)?;
     if !root.is_absolute() { return Err("node state root must be absolute".into()); }
     if let Some(intent) = restore_intent::read(root, instance)? {

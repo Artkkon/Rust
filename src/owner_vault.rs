@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>\n       dh-owner select-key-rotation or verify-rotation-decision <same verify-rotation-inventory arguments> --expect-report-hash <64 hex>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>\n       dh-owner select-key-rotation or verify-rotation-decision <same verify-rotation-inventory arguments> --expect-report-hash <64 hex>\n       dh-owner request-replica-readiness <same verify-rotation-decision arguments> --replica-key <64 hex> --expect-membership-hash <64 hex> --writer-epoch <u64> --request <new-private-file>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -156,6 +156,7 @@ enum Mode {
     VerifyRotationInventory,
     SelectRotation,
     VerifyRotationDecision,
+    RequestReplicaReadiness,
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
@@ -311,11 +312,23 @@ pub(super) fn run_decision(args: impl Iterator<Item = OsString>, create: bool) -
     run_mode(args, if create { Mode::SelectRotation } else { Mode::VerifyRotationDecision })
 }
 
+pub(super) fn run_readiness_request(args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+    run_mode(args, Mode::RequestReplicaReadiness)
+}
+
+struct ReadinessArgs {
+    replica: [u8;32],
+    membership: [u8;32],
+    writer_epoch: u64,
+    output: OsString,
+}
+
 struct DecisionArgs {
     registry: OsString,
     freshness: OsString,
     report_hash: [u8;32],
     create: bool,
+    readiness: Option<ReadinessArgs>,
 }
 
 struct InventoryArgs {
@@ -386,6 +399,15 @@ fn rotation_inventory(
             println!("Owner-local rotation decision {}. No activation or replica commitment occurred.",
                 if decision.create { "selected" } else { "verified" });
             println!("DHRD v1 decision BLAKE3 hash: {}", blake3::hash(&bytes).to_hex());
+            if let Some(request) = decision.readiness {
+                let request_bytes = crate::replica_readiness::Request::from_verified_report(
+                    &report, *blake3::hash(&bytes).as_bytes(), request.membership,
+                    request.writer_epoch, request.replica)?;
+                crate::owner_file_access::publish_new_private(Path::new(&request.output), request_bytes.bytes())?;
+                crate::replica_readiness::Request::load(Path::new(&request.output), &request_bytes.hash())?;
+                println!("DHRQ v1 request BLAKE3 hash: {}", hex::encode(request_bytes.hash()));
+                println!("Transfer request and independently trusted hash to the intended replica. No key release.");
+            }
         } else {
             println!("Rotation inventory verified against pinned source list. No activation occurred.");
         }
@@ -395,7 +417,7 @@ fn rotation_inventory(
 
 fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
     let create = mode == Mode::Create;
-    let decision_mode = matches!(mode, Mode::SelectRotation | Mode::VerifyRotationDecision);
+    let decision_mode = matches!(mode, Mode::SelectRotation | Mode::VerifyRotationDecision | Mode::RequestReplicaReadiness);
     let inventory_mode = decision_mode || matches!(mode, Mode::SignRotationInventory | Mode::VerifyRotationInventory);
     let rotation = inventory_mode || matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation | Mode::StageRotationData);
     let descriptor_path = args.next().ok_or(USAGE)?;
@@ -481,6 +503,15 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
             freshness: freshness_path.clone().ok_or(USAGE)?,
             report_hash: hex_field::<32>(&option(&mut args, "--expect-report-hash")?)?,
             create: mode == Mode::SelectRotation,
+            readiness: if mode == Mode::RequestReplicaReadiness {
+                Some(ReadinessArgs {
+                    replica: hex_field::<32>(&option(&mut args, "--replica-key")?)?,
+                    membership: hex_field::<32>(&option(&mut args, "--expect-membership-hash")?)?,
+                    writer_epoch: option(&mut args, "--writer-epoch")?.parse::<u64>()
+                        .map_err(|_| "invalid writer epoch")?,
+                    output: path_option(&mut args, "--request")?,
+                })
+            } else { None },
         })
     } else { None };
     if args.next().is_some() {
