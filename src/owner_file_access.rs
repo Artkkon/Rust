@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 #[cfg(not(target_os = "linux"))]
 use std::io::Write;
 use std::path::Path;
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(any(test, not(any(target_os = "linux", windows))))]
 use std::path::PathBuf;
 
 pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static str> {
@@ -196,10 +196,10 @@ pub(super) fn private_test_dir() -> tempfile::TempDir {
     dir
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 struct PendingFile(PathBuf, bool);
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl Drop for PendingFile {
     fn drop(&mut self) {
         if self.1 { let _ = fs::remove_file(&self.0); }
@@ -211,7 +211,63 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     crate::owner_file_linux::publish_new_private(path, bytes)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+struct PendingWindowsFile {
+    file: File,
+    published: bool,
+}
+
+#[cfg(windows)]
+impl Drop for PendingWindowsFile {
+    fn drop(&mut self) {
+        if !self.published {
+            crate::owner_file_windows::discard_temporary(&self.file);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    use std::os::windows::fs::MetadataExt;
+    use rand::RngCore;
+    let guard = check_private_parent(path)?;
+    let path = guard.path();
+    let mut random = [0u8; 16];
+    rand::rngs::OsRng.try_fill_bytes(&mut random)
+        .map_err(|_| "cannot generate temporary envelope name")?;
+    let temp = parent_of(path).join(format!(".owner-{}.pending.dhwe", hex::encode(random)));
+    let file = crate::private_file_windows::create_private_file(&temp)?;
+    let mut pending = PendingWindowsFile { file, published: false };
+    let metadata = pending.file.metadata().map_err(|_| "cannot inspect new private Windows file")?;
+    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+        return Err("new Windows object is not a regular non-reparse file");
+    }
+    crate::private_file_windows::verify_private_handle(&pending.file)?;
+    #[cfg(test)]
+    crash_checkpoint("temporary_created");
+    #[cfg(test)]
+    crash_during_write(&mut pending.file, bytes);
+    pending.file.write_all(bytes).and_then(|_| pending.file.sync_all())
+        .map_err(|_| "cannot write workload key envelope")?;
+    #[cfg(test)]
+    crash_checkpoint("data_synced");
+    // No path lookup of the temporary file and no close/reopen gap.
+    crate::owner_file_windows::rename_new(&pending.file, path)?;
+    pending.published = true;
+    #[cfg(test)]
+    crash_checkpoint("published");
+    drop(pending);
+    // Windows rename already removed the temporary name. Retain the same
+    // test checkpoint vocabulary used by the Unix hard-link path.
+    #[cfg(test)]
+    crash_checkpoint("temporary_removed");
+    drop(guard);
+    #[cfg(test)]
+    crash_checkpoint("completed");
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     #[cfg(not(any(unix, windows)))]
     return Err("owner file access is unsupported on this platform");
@@ -397,8 +453,10 @@ mod tests {
             assert!(publish_new_private(&path, RETRY_RECORD).is_err());
             assert_eq!(read_private_bytes(&path), RECORD);
             let pending = pending_files(dir.path());
-            assert_eq!(pending.len(), if stage == "published" { 1 } else { 0 });
-            if stage == "published" {
+            // Windows publishes by handle rename; Unix uses a hard link.
+            let has_pending = !cfg!(windows) && stage == "published";
+            assert_eq!(pending.len(), if has_pending { 1 } else { 0 });
+            if has_pending {
                 assert_eq!(read_private_bytes(&pending[0]), RECORD);
                 // Removing the extra name must not remove the published inode.
                 fs::remove_file(&pending[0]).unwrap();

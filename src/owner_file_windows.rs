@@ -8,6 +8,7 @@
 //! changes, drive mappings and already-authorized handles remain out of scope.
 
 use std::fs::{File, OpenOptions};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -137,10 +138,104 @@ pub(super) fn lock_parent(path: &Path) -> Result<LockedPath, &'static str> {
     Ok(LockedPath { path: current, directories })
 }
 
+// Win32 FILE_RENAME_INFO uses a variable-length WCHAR array and a
+// pointer-aligned header. Use an aligned allocation, including a terminating
+// NUL (not counted in FileNameLength) and room for the fixed C structure.
+#[repr(C)]
+struct RenameInfo {
+    flags: u32,
+    root_directory: *mut core::ffi::c_void,
+    name_length: u32,
+    name: [u16; 1],
+}
+
+#[link(name = "Kernel32")]
+unsafe extern "system" {
+    fn SetFileInformationByHandle(
+        file: *mut core::ffi::c_void, class: i32,
+        information: *mut core::ffi::c_void, size: u32,
+    ) -> i32;
+}
+
+/// Publish exactly the already-open file, never reopen the temporary name.
+/// The destination is the checked absolute path and the caller keeps the
+/// ancestor chain locked. This is not a native NT relative-directory rename.
+pub(super) fn rename_new(file: &File, destination: &Path) -> Result<(), &'static str> {
+    let name: Vec<u16> = destination.as_os_str().encode_wide().collect();
+    if name.is_empty() || name.contains(&0) || name.len() > 32767 {
+        return Err("invalid Windows publication destination");
+    }
+    let offset = std::mem::offset_of!(RenameInfo, name);
+    let bytes = (offset + (name.len() + 1) * 2).max(std::mem::size_of::<RenameInfo>());
+    let word = std::mem::size_of::<usize>();
+    let mut buffer = vec![0usize; (bytes + word - 1) / word];
+    let info = buffer.as_mut_ptr().cast::<RenameInfo>();
+    // SAFETY: the aligned zero-filled buffer contains the fixed header and
+    // sufficient trailing storage for the UTF-16 name, including its NUL.
+    // ReplaceIfExists is FALSE and RootDirectory is NULL.
+    unsafe {
+        (*info).flags = 0;
+        (*info).root_directory = core::ptr::null_mut();
+        (*info).name_length = (name.len() * 2) as u32;
+        core::ptr::copy_nonoverlapping(name.as_ptr(),
+            buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(), name.len());
+    }
+    // FileRenameInfo = 3. DELETE access is acquired at exclusive creation.
+    // The operating system rejects an already existing destination.
+    if unsafe { SetFileInformationByHandle(file.as_raw_handle().cast(), 3,
+        buffer.as_mut_ptr().cast(), bytes as u32) } == 0 {
+        return Err("cannot publish private Windows file without replacement");
+    }
+    Ok(())
+}
+
+/// Mark the exact open temporary file for deletion on close. Do not retry
+/// cleanup by path if the handle operation fails; an orphan is safer.
+pub(super) fn discard_temporary(file: &File) {
+    // FILE_DISPOSITION_INFO contains one BOOLEAN (not a Win32 BOOL).
+    let mut delete_file = 1u8;
+    // SAFETY: valid open handle and one-byte FileDispositionInfo structure.
+    let _ = unsafe { SetFileInformationByHandle(file.as_raw_handle().cast(), 4,
+        (&mut delete_file as *mut u8).cast(), 1) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn publication_uses_open_file_and_never_replaces_destination() {
+        use std::io::Write;
+        let root = crate::owner_file_access::private_test_dir();
+        let target = root.path().join("final.dhwe");
+        let guard = lock_parent(&target).unwrap();
+        let temp = guard.path().parent().unwrap().join("pending");
+        let mut file = crate::private_file_windows::create_private_file(&temp).unwrap();
+        file.write_all(b"new").unwrap();
+        file.sync_all().unwrap();
+        assert!(fs::rename(&temp, root.path().join("stolen")).is_err());
+        crate::owner_file_access::publish_new_private(&target, b"original").unwrap();
+        assert!(rename_new(&file, guard.path()).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let second = guard.path().with_file_name("new.dhwe");
+        rename_new(&file, &second).unwrap();
+        drop(file);
+        assert!(!temp.exists());
+        assert_eq!(fs::read(second).unwrap(), b"new");
+        assert_eq!(fs::read(target).unwrap(), b"original");
+    }
+
+    #[test]
+    fn discard_uses_exact_open_temporary_file() {
+        let root = crate::owner_file_access::private_test_dir();
+        let path = root.path().join("pending");
+        let guard = lock_parent(&path).unwrap();
+        let file = crate::private_file_windows::create_private_file(guard.path()).unwrap();
+        discard_temporary(&file);
+        drop(file);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn rejects_parent_traversal_and_ambiguous_names() {

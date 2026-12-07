@@ -83,10 +83,10 @@ pub(crate) fn create_private_file(path: &std::path::Path) -> Result<File, &'stat
     let path = wide_path(path)?;
     let descriptor = CreationDescriptor::new()?;
     let mut attributes = descriptor.attributes();
-    // GENERIC_WRITE | READ_CONTROL; no sharing; CREATE_NEW;
+    // GENERIC_WRITE | READ_CONTROL | DELETE; no sharing; CREATE_NEW;
     // FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL.
     // SAFETY: attributes and descriptor remain alive throughout the call.
-    let handle = unsafe { CreateFileW(path.as_ptr(), 0x4000_0000 | 0x0002_0000,
+    let handle = unsafe { CreateFileW(path.as_ptr(), 0x4000_0000 | 0x0002_0000 | 0x0001_0000,
         0, &mut attributes, 1, 0x0020_0000 | 0x80, core::ptr::null_mut()) };
     if handle as isize == -1 || handle.is_null() {
         return Err("cannot exclusively create private Windows file");
