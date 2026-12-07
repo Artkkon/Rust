@@ -190,6 +190,7 @@ enum RelativeMode {
     DirectoryOpen,
     DirectoryCreate,
     FileRead,
+    FileLock,
     FileCreate,
 }
 
@@ -210,6 +211,9 @@ fn relative_file(parent: &File, leaf: &OsStr, mode: RelativeMode) -> Result<File
         RelativeMode::DirectoryOpen => (true, false, 0x1 | 0x20 | 0x80 | 0x0002_0000, 0x1 | 0x2),
         RelativeMode::DirectoryCreate => (true, true, 0x1 | 0x20 | 0x80 | 0x0002_0000, 0x1 | 0x2),
         RelativeMode::FileRead => (false, false, 0x8000_0000 | 0x0002_0000, 0x1),
+        // GENERIC_READ | GENERIC_WRITE | READ_CONTROL, allow competing lock
+        // handles but not deletion or replacement while any is open.
+        RelativeMode::FileLock => (false, false, 0x8000_0000 | 0x4000_0000 | 0x0002_0000, 0x1 | 0x2),
         RelativeMode::FileCreate => (false, true, 0x4000_0000 | 0x0001_0000 | 0x0002_0000 | 0x80, 0),
     };
     let descriptor = if create {
@@ -264,6 +268,13 @@ pub(super) fn create_directory_at(guard: &LockedPath) -> Result<(), &'static str
 pub(super) fn open_private_at(guard: &LockedPath) -> Result<File, &'static str> {
     crate::private_file_windows::verify_private_handle(guard.parent())?;
     let file = relative_file(guard.parent(), guard.leaf(), RelativeMode::FileRead)?;
+    crate::private_file_windows::verify_private_handle(&file)?;
+    Ok(file)
+}
+
+pub(super) fn open_state_lock(guard: &LockedPath) -> Result<File, &'static str> {
+    crate::private_file_windows::verify_private_handle(guard.parent())?;
+    let file = relative_file(guard.parent(), guard.leaf(), RelativeMode::FileLock)?;
     crate::private_file_windows::verify_private_handle(&file)?;
     Ok(file)
 }

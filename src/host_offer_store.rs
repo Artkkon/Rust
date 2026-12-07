@@ -16,16 +16,7 @@ struct PersistedState {
     remote_offers: BTreeMap<String, HostOffer>,
 }
 
-struct ProcessLock {
-    path: PathBuf,
-    _file: File,
-}
-
-impl Drop for ProcessLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
+use crate::process_lock::ProcessLock;
 
 pub struct HostOfferStore {
     state_dir: PathBuf,
@@ -45,30 +36,9 @@ impl HostOfferStore {
     }
 
     fn open(state_dir: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&state_dir)
-            .map_err(|error| format!("cannot create node state directory: {error}"))?;
-        set_private_directory_permissions(&state_dir)?;
-        let state_dir = fs::canonicalize(&state_dir)
-            .map_err(|error| format!("cannot resolve node state directory: {error}"))?;
-
-        let lock_path = state_dir.join("host-offers.lock");
-        let mut lock_options = OpenOptions::new();
-        lock_options.write(true).create_new(true);
-        set_private_file_options(&mut lock_options);
-        let mut lock_file = lock_options.open(&lock_path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "node state is already locked ({}); ensure no other node uses this state directory. If the previous process crashed, verify it is stopped before removing the stale lock file",
-                    lock_path.display()
-                )
-            } else {
-                format!("cannot acquire node state lock: {error}")
-            }
-        })?;
-        let mut process_lock = ProcessLock { path: lock_path, _file: lock_file };
-        writeln!(process_lock._file, "pid={}", std::process::id())
-            .and_then(|_| process_lock._file.sync_all())
-            .map_err(|error| format!("cannot persist node state lock: {error}"))?;
+        crate::identity::ensure_state_root(&state_dir)
+            .map_err(|error| format!("cannot prepare private node state directory: {error}"))?;
+        let process_lock = ProcessLock::acquire(&state_dir.join("host-offers.lock"))?;
 
         let state_path = state_dir.join("host-offers.json");
         let state_metadata = match fs::symlink_metadata(&state_path) {
@@ -141,7 +111,7 @@ impl HostOfferStore {
         let expired_remote_count = state.remote_offers.len();
         state.remote_offers.retain(|_, offer| offer.expires_at_unix > now);
         let changed = first_run || local_offer_expired || state.remote_offers.len() != expired_remote_count;
-        let mut store = Self {
+        let store = Self {
             state_dir,
             state,
             _process_lock: process_lock,
@@ -374,21 +344,12 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-
-    fn test_dir() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "decentralhost-host-offer-store-{}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ))
-    }
 
     #[test]
     fn first_open_persists_default_and_restart_preserves_version() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let first_version;
         {
             let store = HostOfferStore::open(dir.clone()).unwrap();
@@ -399,12 +360,12 @@ mod tests {
             let store = HostOfferStore::open(dir.clone()).unwrap();
             assert_eq!(store.local_offer().offer_version, first_version);
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn local_update_is_durable_before_return_and_advances_after_restart() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         {
             let mut store = HostOfferStore::open(dir.clone()).unwrap();
             let updated = store.update_local_prices(100, 50, 20, 10, 5, unix_now()).unwrap();
@@ -417,12 +378,12 @@ mod tests {
             let renewed = store.renew_local_offer(unix_now()).unwrap();
             assert_eq!(renewed.offer_version, 3);
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn remote_offers_survive_restart_and_keep_version_rules() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let peer = "12D3KooWTestPublisher";
         let offer = HostOffer::new_default(unix_now());
         {
@@ -442,13 +403,13 @@ mod tests {
             let stale = offer.clone();
             assert_eq!(store.store_remote_offer(peer, stale, unix_now()), Err("stale_offer_version"));
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
 
     #[test]
     fn expired_remote_offers_are_pruned_on_restart() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let peer = "12D3KooWExpiredPublisher";
         {
             let mut store = HostOfferStore::open(dir.clone()).unwrap();
@@ -464,12 +425,12 @@ mod tests {
             let store = HostOfferStore::open(dir.clone()).unwrap();
             assert!(store.remote_offers().is_empty());
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn expired_local_offer_is_renewed_without_resetting_version() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         {
             let _store = HostOfferStore::open(dir.clone()).unwrap();
         }
@@ -485,25 +446,24 @@ mod tests {
             assert_eq!(store.local_offer().offer_version, 8);
             assert!(store.local_offer().expires_at_unix > unix_now());
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn corrupt_store_fails_closed_instead_of_resetting_version() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("host-offers.json"), b"{not-json").unwrap();
         assert!(HostOfferStore::open(dir.clone()).is_err());
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn second_process_lock_attempt_is_rejected() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let first = HostOfferStore::open(dir.clone()).unwrap();
         assert!(HostOfferStore::open(dir.clone()).is_err());
         drop(first);
         assert!(HostOfferStore::open(dir.clone()).is_ok());
-        let _ = fs::remove_dir_all(dir);
     }
 }

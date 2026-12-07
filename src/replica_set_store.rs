@@ -7,7 +7,7 @@
 //! tokens in the selected database adapter before enabling tenant writes.
 
 use crate::host_offer_store::{
-    atomic_replace, node_state_directory, set_private_directory_permissions,
+    atomic_replace, node_state_directory,
     set_private_file_options, sync_state_directory,
 };
 use crate::replica_scheduler::{HandoffPlan, ReplicaMember, ReplicaSet, ReplicaState};
@@ -29,16 +29,7 @@ struct PersistedReplicaState {
     replica_sets: BTreeMap<String, ReplicaSet>,
 }
 
-struct ProcessLock {
-    path: PathBuf,
-    _file: File,
-}
-
-impl Drop for ProcessLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
+use crate::process_lock::ProcessLock;
 
 pub struct ReplicaSetStore {
     state_dir: PathBuf,
@@ -61,30 +52,9 @@ impl ReplicaSetStore {
     }
 
     fn open(state_dir: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&state_dir)
-            .map_err(|error| format!("cannot create replica state directory: {error}"))?;
-        set_private_directory_permissions(&state_dir)?;
-        let state_dir = fs::canonicalize(&state_dir)
-            .map_err(|error| format!("cannot resolve replica state directory: {error}"))?;
-
-        let lock_path = state_dir.join("replica-sets.lock");
-        let mut lock_options = OpenOptions::new();
-        lock_options.write(true).create_new(true);
-        set_private_file_options(&mut lock_options);
-        let lock_file = lock_options.open(&lock_path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "replica state is already locked ({}); verify the previous node process is stopped before removing a stale lock",
-                    lock_path.display()
-                )
-            } else {
-                format!("cannot acquire replica state lock: {error}")
-            }
-        })?;
-        let mut process_lock = ProcessLock { path: lock_path, _file: lock_file };
-        writeln!(process_lock._file, "pid={}", std::process::id())
-            .and_then(|_| process_lock._file.sync_all())
-            .map_err(|error| format!("cannot persist replica state lock: {error}"))?;
+        crate::identity::ensure_state_root(&state_dir)
+            .map_err(|error| format!("cannot prepare private node state directory: {error}"))?;
+        let process_lock = ProcessLock::acquire(&state_dir.join("replica-sets.lock"))?;
 
         let state_path = state_dir.join("replica-sets.json");
         let metadata = match fs::symlink_metadata(&state_path) {
@@ -133,7 +103,7 @@ impl ReplicaSetStore {
             validate_replica_set(replica_set)?;
         }
 
-        let mut store = Self { state_dir, state, _process_lock: process_lock };
+        let store = Self { state_dir, state, _process_lock: process_lock };
         if first_run {
             store.persist()?;
         }
@@ -327,17 +297,7 @@ fn validate_replica_set(replica_set: &ReplicaSet) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-
-    fn test_dir() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "decentralhost-replica-store-{}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ))
-    }
 
     fn member(peer_id: &str, state: ReplicaState, applied_seq: u64) -> ReplicaMember {
         ReplicaMember {
@@ -373,7 +333,8 @@ mod tests {
 
     #[test]
     fn membership_survives_store_reopen() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         {
             let mut store = ReplicaSetStore::open(dir.clone()).unwrap();
             store.create("product-1", initial_set()).unwrap();
@@ -382,12 +343,12 @@ mod tests {
             let store = ReplicaSetStore::open(dir.clone()).unwrap();
             assert_eq!(store.get("product-1"), Some(initial_set()));
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn writer_epoch_compare_and_swap_is_durable_and_monotonic() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         {
             let mut store = ReplicaSetStore::open(dir.clone()).unwrap();
             store.create("product-1", initial_set()).unwrap();
@@ -402,12 +363,12 @@ mod tests {
             let store = ReplicaSetStore::open(dir.clone()).unwrap();
             assert_eq!(store.get("product-1"), Some(promoted_set()));
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn stale_epoch_cannot_overwrite_a_newer_writer() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let mut store = ReplicaSetStore::open(dir.clone()).unwrap();
         store.create("product-1", initial_set()).unwrap();
         let plan = crate::replica_scheduler::plan_handoff(
@@ -421,22 +382,22 @@ mod tests {
             Err("stale_writer_epoch".to_string())
         );
         drop(store);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn product_membership_is_isolated_by_product_id() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let mut store = ReplicaSetStore::open(dir.clone()).unwrap();
         store.create("product-a", initial_set()).unwrap();
         assert_eq!(store.get("product-b"), None);
         drop(store);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rejects_duplicate_peer_ids_and_multiple_primaries() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let mut store = ReplicaSetStore::open(dir.clone()).unwrap();
         let mut duplicate = initial_set();
         duplicate.members[1].peer_id = "host-a".to_string();
@@ -450,12 +411,12 @@ mod tests {
         no_primary.members[0].state = ReplicaState::Follower;
         assert!(store.create("no-primary", no_primary).is_err());
         drop(store);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rejects_epoch_jump_and_same_writer_promotion() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let mut store = ReplicaSetStore::open(dir.clone()).unwrap();
         store.create("product-1", initial_set()).unwrap();
 
@@ -484,25 +445,24 @@ mod tests {
             Err("handoff_candidate_not_attested".to_string())
         );
         drop(store);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn corrupt_state_fails_closed_instead_of_resetting_membership() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("replica-sets.json"), b"{broken").unwrap();
         assert!(ReplicaSetStore::open(dir.clone()).is_err());
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn second_store_cannot_open_same_state_directory_concurrently() {
-        let dir = test_dir();
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path().to_path_buf();
         let first = ReplicaSetStore::open(dir.clone()).unwrap();
         assert!(ReplicaSetStore::open(dir.clone()).is_err());
         drop(first);
         assert!(ReplicaSetStore::open(dir.clone()).is_ok());
-        let _ = fs::remove_dir_all(dir);
     }
 }

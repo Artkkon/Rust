@@ -115,6 +115,20 @@ pub(super) fn open_private(path: &Path) -> Result<File, &'static str> {
     Ok(file)
 }
 
+/// Writable, non-following handle to an existing private lock marker.
+pub(super) fn open_state_lock(path: &Path) -> Result<File, &'static str> {
+    let (dir, leaf) = parent(path)?;
+    check_private_directory(&dir)?;
+    let file = open_at(&dir, &leaf,
+        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC, 0)
+        .map_err(|_| "cannot open private state lock without following links")?;
+    let m = file.metadata().map_err(|_| "cannot inspect state lock")?;
+    if !m.is_file() || m.uid() != uid() || m.mode() & 0o777 != 0o600 || m.nlink() != 1 {
+        return Err("state lock must be a single-link current-user regular mode-0600 file");
+    }
+    Ok(file)
+}
+
 /// Service-manager credential reads allow searchable, non-listable
 /// ancestor directories; never follow links or read a writable secret.
 pub(super) fn open_service_credential(path: &Path) -> Result<File, &'static str> {

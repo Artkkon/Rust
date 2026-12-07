@@ -54,3 +54,7 @@ restore-node-*.dhnr
 
 # Experimental local fenced ciphertext event log
 *.dhfw
+
+# Permanent local node state lock markers
+host-offers.lock
+replica-sets.lock

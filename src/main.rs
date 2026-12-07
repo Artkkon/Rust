@@ -25,6 +25,7 @@ mod owner_file_linux;
 #[cfg(windows)]
 mod owner_file_windows;
 mod host_offer_store;
+mod process_lock;
 mod manifest;
 mod manifest_cli;
 mod p2p;
