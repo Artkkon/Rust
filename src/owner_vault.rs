@@ -3,8 +3,8 @@
 //! This is an immutable envelope-file primitive, not a complete owner vault.
 //! Use an owner-controlled directory. The file contains public workload metadata
 //! and ciphertext, never the seed, root key, or plaintext DEK. HPKE Base mode
-//! does not prove sender identity. Authorization, rollback protection, OS vault
-//! permissions, and durable key rotation are deliberately separate stages.
+//! does not prove sender identity. Authorization, rollback protection, a full OS
+//! vault, and durable key rotation are deliberately separate stages.
 
 use crate::privacy_profile::PrivacyProfile;
 use crate::tenant_identity::WorkloadId;
@@ -13,7 +13,7 @@ use crate::tenant_recovery::{RecoveryPassphrase, RecoveryPhrase};
 use crate::workload_envelope::{OwnerWrappedWorkloadKey, ENCODED_LEN};
 use crate::workload_keys::WorkloadKeyMaterial;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <positive integer>";
@@ -25,18 +25,8 @@ struct KeyContext {
     manifest_hash: [u8; 32],
 }
 
-fn read_bounded(path: &Path, exact_len: usize) -> Result<Vec<u8>, &'static str> {
-    // The parent directory must be trusted; this is not a race-proof openat sandbox.
-    if !std::fs::symlink_metadata(path)
-        .map_err(|_| "cannot inspect owner file")?
-        .is_file()
-    {
-        return Err("owner file must be a regular file, not a symlink");
-    }
-    let file = std::fs::File::open(path).map_err(|_| "cannot open owner file")?;
-    if !file.metadata().map_err(|_| "cannot inspect owner file")?.is_file() {
-        return Err("owner file must be a regular file");
-    }
+fn read_bounded(path: &Path, exact_len: usize, private: bool) -> Result<Vec<u8>, &'static str> {
+    let file = crate::owner_file_access::open_regular(path, private)?;
     let mut bytes = Vec::with_capacity(exact_len + 1);
     file.take((exact_len + 1) as u64)
         .read_to_end(&mut bytes)
@@ -51,7 +41,7 @@ fn load_descriptor(
     path: &Path,
     expected: &[u8; 16],
 ) -> Result<TenantRecoveryBundleV2, &'static str> {
-    let descriptor = TenantRecoveryBundleV2::from_bytes(&read_bounded(path, BUNDLE_LEN)?)?;
+    let descriptor = TenantRecoveryBundleV2::from_bytes(&read_bounded(path, BUNDLE_LEN, false)?)?;
     if descriptor.fingerprint() != expected {
         return Err("descriptor does not match the expected fingerprint");
     }
@@ -59,28 +49,11 @@ fn load_descriptor(
 }
 
 fn save_new_envelope(path: &Path, envelope: &OwnerWrappedWorkloadKey) -> Result<(), &'static str> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|_| "cannot create temporary workload key envelope")?;
-    temp.write_all(&envelope.to_bytes())
-        .and_then(|_| temp.as_file().sync_all())
-        .map_err(|_| "cannot write workload key envelope")?;
-    temp.persist_noclobber(path).map_err(|error| match error.error.kind() {
-        std::io::ErrorKind::AlreadyExists => "workload key envelope destination already exists",
-        _ => "cannot publish workload key envelope",
-    })?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| "envelope published but directory sync failed; verify the saved file")?;
-    Ok(())
+    crate::owner_file_access::publish_new_private(path, &envelope.to_bytes())
 }
 
 fn load_envelope(path: &Path) -> Result<OwnerWrappedWorkloadKey, &'static str> {
-    OwnerWrappedWorkloadKey::from_bytes(&read_bounded(path, ENCODED_LEN)?)
+    OwnerWrappedWorkloadKey::from_bytes(&read_bounded(path, ENCODED_LEN, true)?)
 }
 
 fn create_envelope(
@@ -246,6 +219,7 @@ mod tests {
         let mut bytes = envelope.to_bytes();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
+        save_new_envelope(&path, &envelope).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let corrupted = load_envelope(&path).unwrap();
         assert!(verify_envelope(&descriptor, &phrase, &passphrase, &corrupted, context, 1).is_err());

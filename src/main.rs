@@ -1,6 +1,8 @@
 mod privacy_profile;
 mod dashboard;
 mod demo_keys;
+#[cfg(windows)]
+mod private_file_windows;
 mod economy;
 mod identity;
 mod host_offer_store;

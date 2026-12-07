@@ -1,6 +1,9 @@
 #[cfg(windows)]
 mod owner_windows;
 mod owner_vault;
+mod owner_file_access;
+#[cfg(windows)]
+mod private_file_windows;
 mod privacy_profile;
 mod tenant_derivation;
 mod tenant_identity;
