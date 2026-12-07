@@ -154,7 +154,7 @@ fn persist_new_key(path: &Path, signing_key: &SigningKey) -> Result<(), &'static
 type IdentityError = Box<dyn std::error::Error + Send + Sync>;
 
 #[cfg(windows)]
-const DPAPI_FILE: &str = "identity.ed25519.dpapi";
+pub(super) const DPAPI_FILE: &str = "identity.ed25519.dpapi";
 
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) fn exists_checked(path: &Path) -> Result<bool, IdentityError> {
@@ -166,7 +166,7 @@ pub(super) fn exists_checked(path: &Path) -> Result<bool, IdentityError> {
 }
 
 #[cfg(windows)]
-fn read_dpapi(instance: &str, path: &Path) -> Result<SigningKey, IdentityError> {
+pub(super) fn read_dpapi(instance: &str, path: &Path) -> Result<SigningKey, IdentityError> {
     let file = crate::owner_file_access::open_regular(path, true)?;
     let mut record = Vec::new();
     file.take((crate::identity_dpapi::MAX_RECORD + 1) as u64).read_to_end(&mut record)?;
@@ -174,7 +174,7 @@ fn read_dpapi(instance: &str, path: &Path) -> Result<SigningKey, IdentityError> 
 }
 
 #[cfg(windows)]
-fn publish_dpapi(instance: &str, path: &Path, key: &SigningKey) -> Result<(), IdentityError> {
+pub(super) fn publish_dpapi(instance: &str, path: &Path, key: &SigningKey) -> Result<(), IdentityError> {
     let record = crate::identity_dpapi::seal(instance, key)?;
     crate::owner_file_access::publish_new_private(path, &record)?;
     let saved = read_dpapi(instance, path)?;

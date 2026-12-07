@@ -5,6 +5,8 @@ mod demo_keys;
 mod private_file_windows;
 mod economy;
 mod identity;
+#[cfg(any(windows, target_os = "linux"))]
+mod identity_backup;
 #[cfg(target_os = "linux")]
 mod identity_systemd;
 #[cfg(target_os = "linux")]
@@ -38,6 +40,24 @@ use std::process::ExitCode;
 fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let backup_command = match command.as_deref().and_then(OsStr::to_str) {
+            Some("export-node-identity") => Some(identity_backup::run_export(&mut args)),
+            Some("verify-node-identity-backup") => Some(identity_backup::run_verify(&mut args)),
+            Some("restore-node-identity-backup") => Some(identity_backup::run_restore(&mut args)),
+            _ => None,
+        };
+        if let Some(result) = backup_command {
+            return match result {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(error) => {
+                    eprintln!("{error}");
+                    Ok(ExitCode::FAILURE)
+                }
+            };
+        }
+    }
     if command.as_deref() == Some(OsStr::new("prepare-node-identity-systemd")) {
         #[cfg(target_os = "linux")]
         return match identity_systemd_prepare::run(args) {
@@ -147,6 +167,12 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("{}", manifest_cli::USAGE);
     println!("{}", identity::PROTECT_USAGE);
     println!("{}", identity::DPAPI_USAGE);
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        println!("{}", identity_backup::EXPORT_USAGE);
+        println!("{}", identity_backup::VERIFY_USAGE);
+        println!("{}", identity_backup::RESTORE_USAGE);
+    }
     #[cfg(target_os = "linux")]
     println!("{}", identity_systemd::USAGE);
     #[cfg(target_os = "linux")]

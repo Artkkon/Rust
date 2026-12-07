@@ -29,3 +29,6 @@ identity.systemd-peer
 
 # Encrypted local systemd node credential
 identity.systemd.cred
+
+# Portable encrypted node identity backups
+*.dhnb

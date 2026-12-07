@@ -17,10 +17,10 @@ pub(super) const USAGE: &str =
     "prepare-node-identity-systemd <instance-id> --scope <system|user> --with-key <host|host+tpm2> (--new | --expect-peer-id <trusted-peer-id>)";
 
 #[derive(Clone, Copy)]
-enum Scope { System, User }
+pub(super) enum Scope { System, User }
 
 #[derive(Clone, Copy)]
-enum Protection { Host, HostTpm }
+pub(super) enum Protection { Host, HostTpm }
 
 enum Source { New, Existing(PeerId) }
 
@@ -94,7 +94,7 @@ fn transform(instance: &str, scope: Scope, protection: Protection, encrypt: bool
     })
 }
 
-fn protect(instance: &str, scope: Scope, protection: Protection, key: &SigningKey)
+pub(super) fn protect(instance: &str, scope: Scope, protection: Protection, key: &SigningKey)
     -> Result<Vec<u8>, Error> {
     let seed = Zeroizing::new(key.to_bytes());
     let encrypted = transform(instance, scope, protection, true, &seed[..], MAX_ENCRYPTED)?;
