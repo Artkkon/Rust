@@ -97,3 +97,23 @@ fn registration_rejects_noninitial_epoch_before_opening_files() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("only initial key registration"));
 }
+
+
+#[test]
+fn registered_verification_requires_separate_freshness_argument() {
+    let output = Command::new(env!("CARGO_BIN_EXE_dh-owner"))
+        .args([
+            "verify-registered-key", "missing.dhti", "missing.dhwe",
+            "--expect-fingerprint", "2353934ce7d0bd324c744bf846b369f4",
+            "--workload-id",
+            "0101010101010101010101010101010101010101010101010101010101010101",
+            "--profile", "standard", "--manifest-hash",
+            "0202020202020202020202020202020202020202020202020202020202020202",
+            "--epoch", "1", "--expect-checkpoint-hash",
+            "0303030303030303030303030303030303030303030303030303030303030303",
+            "--registry", "missing-registry",
+        ]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--freshness"));
+}

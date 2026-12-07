@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -403,6 +403,9 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
     } else {
         None
     };
+    let freshness_path = if registry_path.is_some() {
+        Some(path_option(&mut args, "--freshness")?)
+    } else { None };
     let prepared_path = if rotation {
         checked_authority_epoch(epoch + 1)?;
         if args.next().as_deref() != Some(std::ffi::OsStr::new("--prepared")) {
@@ -442,6 +445,17 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
     if args.next().is_some() {
         return Err(USAGE);
     }
+    if let (Some(registry), Some(freshness)) = (&registry_path, &freshness_path) {
+        let registry = Path::new(registry);
+        let freshness = Path::new(freshness);
+        crate::owner_file_access::check_private_parent(&registry.join("registry-probe"))?;
+        crate::owner_file_access::check_private_parent(&freshness.join("freshness-probe"))?;
+        let registry = std::fs::canonicalize(registry).map_err(|_| "cannot resolve registry directory")?;
+        let freshness = std::fs::canonicalize(freshness).map_err(|_| "cannot resolve freshness directory")?;
+        if registry == freshness || registry.starts_with(&freshness) || freshness.starts_with(&registry) {
+            return Err("freshness journal must be in a separate nonnested private directory");
+        }
+    }
     let context = KeyContext { workload_id, profile, manifest_hash };
     let descriptor = load_descriptor(Path::new(&descriptor_path), &fingerprint)?;
     let path = Path::new(&envelope_path);
@@ -450,6 +464,10 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
         let checkpoint = KeyCheckpoint::load_pinned(
             Path::new(registry_path.as_ref().ok_or(USAGE)?), &fingerprint,
             workload_id, checked_authority_epoch(epoch)?, &expected_hash.ok_or(USAGE)?,
+        )?;
+        KeyCheckpoint::require_current(
+            Path::new(freshness_path.as_ref().ok_or(USAGE)?), &fingerprint,
+            workload_id, checked_authority_epoch(epoch)?, &checkpoint.hash(),
         )?;
         let current = load_pinned_envelope(path, checkpoint.envelope_hash())?;
         let prepared = Path::new(prepared_path.as_ref().ok_or(USAGE)?);
@@ -498,6 +516,10 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
             let checkpoint = KeyCheckpoint::load_pinned(
                 registry, &fingerprint, workload_id, checked_authority_epoch(epoch)?, &expected_hash,
             )?;
+            KeyCheckpoint::require_current(
+                Path::new(freshness_path.as_ref().ok_or(USAGE)?), &fingerprint,
+                workload_id, checked_authority_epoch(epoch)?, &checkpoint.hash(),
+            )?;
             *checkpoint.envelope_hash()
         } else {
             expected_hash
@@ -510,12 +532,17 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
         if mode == Mode::Register {
             let registry = Path::new(registry_path.as_ref().ok_or(USAGE)?);
             let checkpoint = KeyCheckpoint::initial(fingerprint, workload_id, envelope_hash)?;
-            checkpoint.publish_initial(registry)?;
-            println!("Initial owner key checkpoint registered. No execution key was released.");
+            checkpoint.ensure_initial(registry)?;
+            checkpoint.enroll_freshness(Path::new(freshness_path.as_ref().ok_or(USAGE)?))?;
+            println!("Initial owner key checkpoint registered in registry and freshness journal. No execution key was released.");
             println!("DHKR v1 checkpoint BLAKE3 hash: {}", hex::encode(checkpoint.hash()));
             println!("Keep this current checkpoint hash and epoch in an independent trusted record.");
         } else {
-            println!("Workload key envelope verified. No execution key was released.");
+            if mode == Mode::Verify {
+                println!("Pinned historical envelope verified; current freshness was NOT checked. No execution key was released.");
+            } else {
+                println!("Current registered workload key envelope verified against independent pin and local freshness journal. No execution key was released.");
+            }
         }
     }
     Ok(())
