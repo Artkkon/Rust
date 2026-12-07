@@ -17,3 +17,6 @@
 
 # Owner-local signed rotation inventories
 *.dhri
+
+# Local raw node identity (never commit)
+identity.ed25519

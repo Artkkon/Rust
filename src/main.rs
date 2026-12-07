@@ -5,6 +5,11 @@ mod demo_keys;
 mod private_file_windows;
 mod economy;
 mod identity;
+mod owner_file_access;
+#[cfg(target_os = "linux")]
+mod owner_file_linux;
+#[cfg(windows)]
+mod owner_file_windows;
 mod host_offer_store;
 mod manifest;
 mod manifest_cli;
