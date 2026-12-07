@@ -7,6 +7,8 @@ mod economy;
 mod identity;
 #[cfg(target_os = "linux")]
 mod identity_systemd;
+#[cfg(target_os = "linux")]
+mod identity_systemd_prepare;
 #[cfg(windows)]
 mod identity_dpapi;
 mod owner_file_access;
@@ -36,6 +38,18 @@ use std::process::ExitCode;
 fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(OsStr::new("prepare-node-identity-systemd")) {
+        #[cfg(target_os = "linux")]
+        return match identity_systemd_prepare::run(args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        return Err("systemd credential preparation is Linux-only".into());
+    }
     if command.as_deref() == Some(OsStr::new("bind-node-identity-systemd")) {
         #[cfg(target_os = "linux")]
         return match identity_systemd::run_bind(args) {
@@ -135,5 +149,7 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("{}", identity::DPAPI_USAGE);
     #[cfg(target_os = "linux")]
     println!("{}", identity_systemd::USAGE);
+    #[cfg(target_os = "linux")]
+    println!("{}", identity_systemd_prepare::USAGE);
     Ok(())
 }

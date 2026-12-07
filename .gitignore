@@ -26,3 +26,6 @@ identity.ed25519.dpapi
 
 # Local systemd identity binding
 identity.systemd-peer
+
+# Encrypted local systemd node credential
+identity.systemd.cred

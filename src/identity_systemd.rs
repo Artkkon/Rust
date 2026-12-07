@@ -10,12 +10,13 @@ use zeroize::Zeroizing;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const PIN: &str = "identity.systemd-peer";
+pub(super) const PREPARED: &str = "identity.systemd.cred";
 const MAGIC: &[u8] = b"DHSI\x00\x01";
 const MAX_PIN: usize = 256;
 pub(super) const USAGE: &str =
     "bind-node-identity-systemd <instance-id> --expect-peer-id <trusted-peer-id>";
 
-fn peer(key: &SigningKey) -> Result<PeerId, Error> {
+pub(super) fn peer(key: &SigningKey) -> Result<PeerId, Error> {
     let identity = NodeIdentity { signing_key: key.clone() };
     Ok(PeerId::from(identity.to_libp2p_keypair()?.public()))
 }
@@ -41,7 +42,7 @@ fn pin_bytes(instance: &str, expected: &PeerId) -> Vec<u8> {
     out
 }
 
-fn read_pin(instance: &str, directory: &Path) -> Result<PeerId, Error> {
+pub(super) fn read_pin(instance: &str, directory: &Path) -> Result<PeerId, Error> {
     let file = crate::owner_file_access::open_regular(&directory.join(PIN), true)?;
     let mut bytes = Vec::new();
     file.take((MAX_PIN+1) as u64).read_to_end(&mut bytes)?;
@@ -65,7 +66,8 @@ pub(super) fn load_if_bound(instance: &str, directory: &Path, backend: Option<&O
         Some(value) if value == OsStr::new("systemd-credential") => (),
         _ => return Err("unsupported Linux DH_NODE_IDENTITY_BACKEND".into()),
     }
-    if !bound && backend.is_none() && credentials.is_none() { return Ok(None); }
+    let prepared = identity::exists_checked(&directory.join(PREPARED))?;
+    if !bound && !prepared && backend.is_none() && credentials.is_none() { return Ok(None); }
     if !bound { return Err("systemd identity is not bound; run bind-node-identity-systemd with a trusted PeerId".into()); }
     let expected = read_pin(instance, directory)?;
     let key = credential(instance, credentials)?;
