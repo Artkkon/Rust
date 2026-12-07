@@ -1,0 +1,323 @@
+//! Owner-only persistence of HPKE-wrapped workload keys.
+//!
+//! This is an immutable envelope-file primitive, not a complete owner vault.
+//! Use an owner-controlled directory. The file contains public workload metadata
+//! and ciphertext, never the seed, root key, or plaintext DEK. HPKE Base mode
+//! does not prove sender identity. Authorization, rollback protection, OS vault
+//! permissions, and durable key rotation are deliberately separate stages.
+
+use crate::privacy_profile::PrivacyProfile;
+use crate::tenant_identity::WorkloadId;
+use crate::tenant_identity_recovery::{TenantRecoveryBundleV2, BUNDLE_LEN};
+use crate::tenant_recovery::{RecoveryPassphrase, RecoveryPhrase};
+use crate::workload_envelope::{OwnerWrappedWorkloadKey, ENCODED_LEN};
+use crate::workload_keys::WorkloadKeyMaterial;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::Path;
+
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <positive integer>";
+
+#[derive(Clone, Copy)]
+struct KeyContext {
+    workload_id: WorkloadId,
+    profile: PrivacyProfile,
+    manifest_hash: [u8; 32],
+}
+
+fn read_bounded(path: &Path, exact_len: usize) -> Result<Vec<u8>, &'static str> {
+    // The parent directory must be trusted; this is not a race-proof openat sandbox.
+    if !std::fs::symlink_metadata(path)
+        .map_err(|_| "cannot inspect owner file")?
+        .is_file()
+    {
+        return Err("owner file must be a regular file, not a symlink");
+    }
+    let file = std::fs::File::open(path).map_err(|_| "cannot open owner file")?;
+    if !file.metadata().map_err(|_| "cannot inspect owner file")?.is_file() {
+        return Err("owner file must be a regular file");
+    }
+    let mut bytes = Vec::with_capacity(exact_len + 1);
+    file.take((exact_len + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read owner file")?;
+    if bytes.len() != exact_len {
+        return Err("invalid owner file length");
+    }
+    Ok(bytes)
+}
+
+fn load_descriptor(
+    path: &Path,
+    expected: &[u8; 16],
+) -> Result<TenantRecoveryBundleV2, &'static str> {
+    let descriptor = TenantRecoveryBundleV2::from_bytes(&read_bounded(path, BUNDLE_LEN)?)?;
+    if descriptor.fingerprint() != expected {
+        return Err("descriptor does not match the expected fingerprint");
+    }
+    Ok(descriptor)
+}
+
+fn save_new_envelope(path: &Path, envelope: &OwnerWrappedWorkloadKey) -> Result<(), &'static str> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| "cannot create temporary workload key envelope")?;
+    temp.write_all(&envelope.to_bytes())
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|_| "cannot write workload key envelope")?;
+    temp.persist_noclobber(path).map_err(|error| match error.error.kind() {
+        std::io::ErrorKind::AlreadyExists => "workload key envelope destination already exists",
+        _ => "cannot publish workload key envelope",
+    })?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| "envelope published but directory sync failed; verify the saved file")?;
+    Ok(())
+}
+
+fn load_envelope(path: &Path) -> Result<OwnerWrappedWorkloadKey, &'static str> {
+    OwnerWrappedWorkloadKey::from_bytes(&read_bounded(path, ENCODED_LEN)?)
+}
+
+fn create_envelope(
+    descriptor: &TenantRecoveryBundleV2,
+    phrase: &RecoveryPhrase,
+    passphrase: &RecoveryPassphrase,
+    context: KeyContext,
+) -> Result<OwnerWrappedWorkloadKey, &'static str> {
+    descriptor.with_owner_encryption_key(phrase, passphrase, |owner| {
+        let key = WorkloadKeyMaterial::generate(context.workload_id)?;
+        let envelope = OwnerWrappedWorkloadKey::seal(
+            &key,
+            &owner.public_key_bytes(),
+            context.profile,
+            context.manifest_hash,
+        )?;
+        let opened = envelope.open(
+            owner,
+            context.workload_id,
+            1,
+            context.profile,
+            context.manifest_hash,
+        )?;
+        if opened.as_bytes() != key.as_bytes() {
+            return Err("workload key envelope self-check failed");
+        }
+        Ok(envelope)
+    })?
+}
+
+fn verify_envelope(
+    descriptor: &TenantRecoveryBundleV2,
+    phrase: &RecoveryPhrase,
+    passphrase: &RecoveryPassphrase,
+    envelope: &OwnerWrappedWorkloadKey,
+    context: KeyContext,
+    epoch: u64,
+) -> Result<(), &'static str> {
+    descriptor.with_owner_encryption_key(phrase, passphrase, |owner| {
+        // Do not return or display decrypted key material.
+        envelope
+            .open(owner, context.workload_id, epoch, context.profile, context.manifest_hash)
+            .map(drop)
+    })?
+}
+
+fn option(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<String, &'static str> {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(name)) {
+        return Err(USAGE);
+    }
+    args.next().and_then(|value| value.into_string().ok()).ok_or(USAGE)
+}
+
+fn hex_field<const N: usize>(value: &str) -> Result<[u8; N], &'static str> {
+    let mut result = [0; N];
+    hex::decode_to_slice(value, &mut result).map_err(|_| "invalid hex field or length")?;
+    Ok(result)
+}
+
+pub(super) fn run(mut args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
+    let descriptor_path = args.next().ok_or(USAGE)?;
+    let envelope_path = args.next().ok_or(USAGE)?;
+    let fingerprint = hex_field::<16>(&option(&mut args, "--expect-fingerprint")?)?;
+    let workload_id = WorkloadId::from_bytes(hex_field::<32>(&option(&mut args, "--workload-id")?)?);
+    let profile = match option(&mut args, "--profile")?.as_str() {
+        "standard" => PrivacyProfile::Standard,
+        "preferred" => PrivacyProfile::Preferred,
+        "confidential" => PrivacyProfile::Confidential,
+        _ => return Err("invalid workload privacy profile"),
+    };
+    let manifest_hash = hex_field::<32>(&option(&mut args, "--manifest-hash")?)?;
+    let epoch = if create {
+        1
+    } else {
+        option(&mut args, "--epoch")?
+            .parse::<u64>()
+            .ok()
+            .filter(|epoch| *epoch > 0)
+            .ok_or("key epoch must be a positive integer")?
+    };
+    if args.next().is_some() {
+        return Err(USAGE);
+    }
+    let context = KeyContext { workload_id, profile, manifest_hash };
+    let descriptor = load_descriptor(Path::new(&descriptor_path), &fingerprint)?;
+    let path = Path::new(&envelope_path);
+    if create {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err("workload key envelope destination already exists"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("cannot inspect envelope destination"),
+        }
+        let (phrase, passphrase) = super::recovery_input()?;
+        let envelope = create_envelope(&descriptor, &phrase, &passphrase, context)?;
+        drop(phrase);
+        drop(passphrase);
+        save_new_envelope(path, &envelope)?;
+        println!("Workload key envelope created (epoch 1). No execution key was released.");
+    } else {
+        let envelope = load_envelope(path)?;
+        let (phrase, passphrase) = super::recovery_input()?;
+        verify_envelope(&descriptor, &phrase, &passphrase, &envelope, context, epoch)?;
+        println!("Workload key envelope verified. No execution key was released.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> KeyContext {
+        KeyContext {
+            workload_id: crate::tenant_identity::WorkloadIdentity::generate().unwrap().workload_id(),
+            profile: PrivacyProfile::Confidential,
+            manifest_hash: [0x93; 32],
+        }
+    }
+
+    fn identity() -> (TenantRecoveryBundleV2, RecoveryPhrase, RecoveryPassphrase) {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let passphrase = RecoveryPassphrase::empty();
+        let descriptor = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
+        (descriptor, phrase, passphrase)
+    }
+
+    #[test]
+    fn persists_and_recovers_envelope_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workload.dhwe");
+        let (descriptor, phrase, passphrase) = identity();
+        let context = context();
+        let envelope = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        save_new_envelope(&path, &envelope).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(saved, envelope.to_bytes());
+        let reopened = load_envelope(&path).unwrap();
+        verify_envelope(&descriptor, &phrase, &passphrase, &reopened, context, 1).unwrap();
+        let other = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        assert!(save_new_envelope(&path, &other).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_wrong_recovery_context_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workload.dhwe");
+        let (descriptor, phrase, passphrase) = identity();
+        let context = context();
+        let envelope = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let wrong = RecoveryPassphrase::new("wrong passphrase".to_owned());
+        assert!(create_envelope(&descriptor, &phrase, &wrong, context).is_err());
+        assert!(verify_envelope(&descriptor, &phrase, &wrong, &envelope, context, 1).is_err());
+        assert!(verify_envelope(&descriptor, &phrase, &passphrase, &envelope, context, 2).is_err());
+        for changed in [
+            KeyContext { workload_id: WorkloadId::from_bytes([0x19; 32]), ..context },
+            KeyContext { profile: PrivacyProfile::Standard, ..context },
+            KeyContext { manifest_hash: [0x94; 32], ..context },
+        ] {
+            assert!(verify_envelope(&descriptor, &phrase, &passphrase, &envelope, changed, 1).is_err());
+        }
+        let mut bytes = envelope.to_bytes();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let corrupted = load_envelope(&path).unwrap();
+        assert!(verify_envelope(&descriptor, &phrase, &passphrase, &corrupted, context, 1).is_err());
+        bytes.push(0);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(load_envelope(&path).is_err());
+        std::fs::write(&path, &bytes[..ENCODED_LEN - 1]).unwrap();
+        assert!(load_envelope(&path).is_err());
+    }
+
+    #[test]
+    fn rejects_untrusted_descriptor_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tenant.dhti");
+        let (descriptor, _, _) = identity();
+        std::fs::write(&path, descriptor.to_bytes()).unwrap();
+        assert!(load_descriptor(&path, descriptor.fingerprint()).is_ok());
+        let mut wrong = *descriptor.fingerprint();
+        wrong[0] ^= 1;
+        assert!(load_descriptor(&path, &wrong).is_err());
+    }
+
+    #[test]
+    fn malformed_cli_arguments_fail_before_recovery_input() {
+        let args = ["missing.dhti", "missing.dhwe", "--expect-fingerprint", "not-hex"]
+            .into_iter().map(OsString::from);
+        assert_eq!(run(args, true), Err("invalid hex field or length"));
+        let args = ["missing.dhti", "missing.dhwe"]
+            .into_iter().map(OsString::from);
+        assert!(run(args, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_input_and_preserves_existing_symlink_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.dhwe");
+        let link = dir.path().join("link.dhwe");
+        let (descriptor, phrase, passphrase) = identity();
+        let envelope = create_envelope(&descriptor, &phrase, &passphrase, context()).unwrap();
+        save_new_envelope(&original, &envelope).unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        assert!(load_envelope(&link).is_err());
+        assert!(save_new_envelope(&link, &envelope).is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&original).unwrap(), envelope.to_bytes());
+    }
+
+    #[test]
+    fn concurrent_publishers_cannot_overwrite_envelopes() {
+        use std::sync::{Arc, Barrier};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workload.dhwe");
+        let (descriptor, phrase, passphrase) = identity();
+        let context = context();
+        let first = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let second = create_envelope(&descriptor, &phrase, &passphrase, context).unwrap();
+        let expected = [first.to_bytes(), second.to_bytes()];
+        let barrier = Arc::new(Barrier::new(3));
+        let jobs = [first, second].map(|envelope| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                save_new_envelope(&path, &envelope)
+            })
+        });
+        barrier.wait();
+        let results = jobs.map(|job| job.join().unwrap());
+        assert_ne!(results[0].is_ok(), results[1].is_ok());
+        let winner = if results[0].is_ok() { 0 } else { 1 };
+        assert_eq!(std::fs::read(&path).unwrap(), expected[winner]);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+}

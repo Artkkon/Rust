@@ -57,6 +57,12 @@ After verifying the descriptor, the CLI prompts on the local terminal for the
 the passphrase prompt if the original passphrase was empty. Success confirms
 both the Ed25519 and X25519 public keys match the backup.
 
+## Owner-side workload key envelope files (experimental)
+
+`dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <hex> --workload-id <hex> --profile <profile> --manifest-hash <hex>` creates a random epoch-1 DEK after checking the pinned DHTI descriptor and interactive recovery material. It saves only the existing HPKE-wrapped DHWE format at a new path; it never replaces a file or prints the DEK. Supply a 32-hex-digit trusted descriptor fingerprint, a 64-hex-digit workload ID, a 64-hex-digit manifest hash, and `standard`, `preferred`, or `confidential`.
+
+`dh-owner verify-workload-key` accepts the same arguments plus `--epoch <positive integer>` and verifies that the owner can open the envelope for that independently supplied context. No key is returned. The manifest hash is supplied by the caller; this command does not parse or authorize a manifest. Use an owner-controlled directory and maintain a trusted backup. The caller must enforce unique workload IDs and keep the expected context independently; a second output path can hold a different epoch-1 envelope. Do not publish owner files or recovery material. HPKE Base mode does not authenticate the sender or prevent replacement with another valid envelope. This feature does not implement a protected OS vault, IPC, signed operations, rollback prevention, atomic key rotation, or key release to a host. Confidential execution remains disabled until verified TEE key release exists.
+
 ## Checking a workload manifest before placement
 
 From the repository root, compare a workload request with a host's limits:

@@ -29,7 +29,7 @@ const DEK_LEN: usize = 32;
 const ENCAPSULATED_KEY_LEN: usize = 32;
 const HPKE_TAG_LEN: usize = 16;
 const CIPHERTEXT_LEN: usize = DEK_LEN + HPKE_TAG_LEN;
-const ENCODED_LEN: usize =
+pub(crate) const ENCODED_LEN: usize =
     4 + 2 + 2 + 2 + 2 + 32 + 8 + 1 + 32 + ENCAPSULATED_KEY_LEN + CIPHERTEXT_LEN;
 
 /// Owner-side X25519 keypair for HPKE recipient operations. The private key

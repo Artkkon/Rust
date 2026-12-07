@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod owner_windows;
+mod owner_vault;
 mod privacy_profile;
 mod tenant_derivation;
 mod tenant_identity;
@@ -127,7 +128,7 @@ fn run() -> Result<(), &'static str> {
     #[cfg(windows)]
     owner_windows::exclude_heap_from_error_reports()?;
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>";
+    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: create-workload-key and verify-workload-key";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("create-identity") => {
             let path = args.next().ok_or(usage)?;
@@ -149,6 +150,8 @@ fn run() -> Result<(), &'static str> {
             }
             return generate_identity(Path::new(&path), slot);
         }
+        Some("create-workload-key") => return owner_vault::run(args, true),
+        Some("verify-workload-key") => return owner_vault::run(args, false),
         Some("verify-descriptor") => false,
         Some("verify-recovery") => true,
         _ => return Err(usage),

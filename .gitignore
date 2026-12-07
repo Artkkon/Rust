@@ -1,5 +1,7 @@
 /target
 *.key
+*.dhti
+*.dhwe
 /vault_slots
 *.jsonl
 /desktop/src-tauri/target
