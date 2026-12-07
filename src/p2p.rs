@@ -16,7 +16,7 @@ use libp2p::{
     multiaddr::Protocol,
     noise, ping, relay,
     request_response::{self, ProtocolSupport},
-    swarm::{NetworkBehaviour, SwarmEvent},
+    swarm::{dial_opts::{DialOpts, PeerCondition}, NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use serde::{Deserialize, Serialize};
@@ -458,6 +458,49 @@ fn spawn_background_worker_if_needed(workload: &SealedWorkload) {
     }
 }
 
+// Retry only a configured identity-pinned bootstrap route, not arbitrary
+// peers learned through Identify. Monotonic time avoids wall-clock jumps.
+struct BootstrapRetry {
+    peer: PeerId,
+    address: Multiaddr,
+    due: Instant,
+    delay: Duration,
+}
+
+impl BootstrapRetry {
+    fn new(address: &Multiaddr, local: PeerId, now: Instant) -> Result<Option<Self>, &'static str> {
+        let Some(Protocol::P2p(peer)) = address.iter().last() else {
+            return Ok(None);
+        };
+        if peer == local {
+            return Err("bootstrap PeerId must not be the local node");
+        }
+        Ok(Some(Self {
+            peer,
+            address: address.clone(),
+            due: now,
+            delay: Duration::from_secs(2),
+        }))
+    }
+
+    fn take_attempt(&mut self, now: Instant, connected: bool) -> Option<DialOpts> {
+        if connected || now < self.due {
+            return None;
+        }
+        self.due = now + self.delay;
+        self.delay = (self.delay * 2).min(Duration::from_secs(60));
+        Some(DialOpts::peer_id(self.peer)
+            .condition(PeerCondition::DisconnectedAndNotDialing)
+            .addresses(vec![self.address.clone()])
+            .build())
+    }
+
+    fn connection_lost(&mut self, now: Instant) {
+        self.due = now + Duration::from_secs(2);
+        self.delay = Duration::from_secs(2);
+    }
+}
+
 pub async fn run_p2p_node(
     signing_key: SigningKey,
     keypair: Keypair,
@@ -547,19 +590,26 @@ pub async fn run_p2p_node(
     let ws_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}/ws", ws_port).parse()?;
     swarm.listen_on(ws_addr)?;
 
-    let parsed_bootstrap: Option<Multiaddr> = match &bootstrap_addr {
-        Some(addr_str) => {
-            let addr: Multiaddr = addr_str.parse()?;
-            println!("Подключаемся к пиру: {}", addr);
-            swarm.dial(addr.clone())?;
-            Some(addr)
-        }
+    let parsed_bootstrap: Option<Multiaddr> = bootstrap_addr
+        .as_ref().map(|addr| addr.parse::<Multiaddr>()).transpose()?;
+    let mut bootstrap_retry = match &parsed_bootstrap {
+        Some(addr) => BootstrapRetry::new(addr, local_peer_id, Instant::now())
+            .map_err(std::io::Error::other)?,
         None => None,
     };
+    if let Some(addr) = &parsed_bootstrap {
+        if bootstrap_retry.is_none() {
+            // Preserve explicit unpinned legacy discovery as a one-shot dial.
+            // Never silently learn a trust anchor from the first responder.
+            eprintln!("[P2P] Bootstrap без закреплённого PeerId: только начальная попытка");
+            swarm.dial(addr.clone())?;
+        }
+    }
 
     let mut connected_peers: HashSet<PeerId> = HashSet::new();
     let tee_policy = tee::TeePolicy::from_env();
     let challenge_store = tee::AttestationChallengeStore::new();
+    let mut pending_admission: HashMap<PeerId, (request_response::OutboundRequestId, tee::AttestationChallenge)> = HashMap::new();
     let mut admitted_peers: HashSet<PeerId> = HashSet::new();
     let mut attested_peers: HashSet<PeerId> = HashSet::new();
     let mut pending_placement: Option<SealedWorkload> = None;
@@ -586,7 +636,17 @@ pub async fn run_p2p_node(
         tokio::select! {
             _ = policy_peer_timeout.tick() => {
                 let now = Instant::now();
+                if let Some(retry) = bootstrap_retry.as_mut() {
+                    let connected = swarm.is_connected(&retry.peer);
+                    if let Some(opts) = retry.take_attempt(now, connected) {
+                        println!("[P2P] Попытка подключения к закреплённому bootstrap {}", retry.peer);
+                        if let Err(error) = swarm.dial(opts) {
+                            eprintln!("[P2P] Попытка bootstrap отложена: {error}");
+                        }
+                    }
+                }
                 let now_unix = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                pending_admission.retain(|_, (_, challenge)| challenge.expires_at_unix_secs >= now_unix);
                 if let Err(error) = host_offer_store.prune_expired_remote(now_unix) {
                     eprintln!("[HOST-OFFER] Не удалось удалить истёкшие предложения: {error}");
                 }
@@ -805,56 +865,59 @@ pub async fn run_p2p_node(
                         println!("Узел слушает адрес: {}/p2p/{}", address, local_peer_id);
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                        connected_peers.insert(peer_id);
-                        let now_unix = SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let local_offer = host_offer_store.local_offer();
-                        let local_offer = if local_offer.expires_at_unix <= now_unix {
-                            match host_offer_store.renew_local_offer(now_unix) {
-                                Ok(renewed) => Some(renewed),
-                                Err(error) => {
-                                    eprintln!("[HOST-OFFER] Не удалось сохранить продление перед публикацией: {error}");
-                                    None
+                        let first_connection = connected_peers.insert(peer_id);
+                        if first_connection {
+                            let now_unix = SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let local_offer = host_offer_store.local_offer();
+                            let local_offer = if local_offer.expires_at_unix <= now_unix {
+                                match host_offer_store.renew_local_offer(now_unix) {
+                                    Ok(renewed) => Some(renewed),
+                                    Err(error) => {
+                                        eprintln!("[HOST-OFFER] Не удалось сохранить продление перед публикацией: {error}");
+                                        None
+                                    }
                                 }
-                            }
-                        } else {
-                            Some(local_offer)
-                        };
-                        let capacity_snapshot = current_capacity_snapshot();
-                        swarm.behaviour_mut().rpc.send_request(
-                            &peer_id,
-                            HostRpcRequest::PublishCapacity(capacity_snapshot),
-                        );
-                        if let Some(local_offer) = local_offer {
+                            } else {
+                                Some(local_offer)
+                            };
+                            let capacity_snapshot = current_capacity_snapshot();
                             swarm.behaviour_mut().rpc.send_request(
                                 &peer_id,
-                                HostRpcRequest::PublishHostOffer(local_offer.clone()),
+                                HostRpcRequest::PublishCapacity(capacity_snapshot),
                             );
-                            println!(
-                                "[HOST-OFFER] Отправлено предложение v{} новому пиру {}",
-                                local_offer.offer_version,
-                                peer_id
-                            );
-                        }
-                        if tee_policy == tee::TeePolicy::Disabled {
-                            admitted_peers.insert(peer_id);
-                        }
-                        match challenge_store.issue(
-                            peer_id.to_string(),
-                            Duration::from_secs(20),
-                            SystemTime::now(),
-                        ) {
-                            Ok(challenge) => {
+                            if let Some(local_offer) = local_offer {
                                 swarm.behaviour_mut().rpc.send_request(
                                     &peer_id,
-                                    HostRpcRequest::AttestationProbe { challenge },
+                                    HostRpcRequest::PublishHostOffer(local_offer.clone()),
                                 );
-                                println!("[TEE] Запрошено подтверждение узла {}", peer_id);
+                                println!(
+                                    "[HOST-OFFER] Отправлено предложение v{} новому пиру {}",
+                                    local_offer.offer_version,
+                                    peer_id
+                                );
                             }
-                            Err(reason) => {
-                                eprintln!("[TEE] Не удалось начать admission handshake с {}: {}", peer_id, reason);
+                            if tee_policy == tee::TeePolicy::Disabled {
+                                admitted_peers.insert(peer_id);
+                            }
+                            match challenge_store.issue(
+                                peer_id.to_string(),
+                                Duration::from_secs(20),
+                                SystemTime::now(),
+                            ) {
+                                Ok(challenge) => {
+                                    let request_id = swarm.behaviour_mut().rpc.send_request(
+                                        &peer_id,
+                                        HostRpcRequest::AttestationProbe { challenge: challenge.clone() },
+                                    );
+                                    pending_admission.insert(peer_id, (request_id, challenge));
+                                    println!("[TEE] Запрошено подтверждение узла {}", peer_id);
+                                }
+                                Err(reason) => {
+                                    eprintln!("[TEE] Не удалось начать admission handshake с {}: {}", peer_id, reason);
+                                }
                             }
                         }
                         let remote = endpoint.get_remote_address().clone();
@@ -959,9 +1022,20 @@ pub async fn run_p2p_node(
                             println!("[PLACEMENT] Workload поставлен в очередь: ожидаем актуальные HostOffer, capacity и admission от кандидатов");
                         }
                     }
-                    SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                    SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
+                        if num_established != 0 {
+                            // A parallel transport is still alive; retain peer admission.
+                            continue;
+                        }
+                        println!("[P2P] Последнее соединение с {} закрыто", peer_id);
+                        if let Some(retry) = bootstrap_retry.as_mut() {
+                            if retry.peer == peer_id {
+                                retry.connection_lost(Instant::now());
+                            }
+                        }
+                        pending_admission.remove(&peer_id);
                         // libp2p request-response reports pending requests as OutboundFailure::ConnectionClosed.
-                        // Keep correlation entries until that event (or the bounded local timeout) arrives.
+                        // Keep host-offer control correlation entries until that event (or the bounded local timeout) arrives.
                         connected_peers.remove(&peer_id);
                         remote_capacity.remove(&peer_id);
                         admitted_peers.remove(&peer_id);
@@ -972,6 +1046,11 @@ pub async fn run_p2p_node(
                         }
                         placement_excluded_peers.remove(&peer_id);
                     }
+                    SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                        if bootstrap_retry.as_ref().is_some_and(|retry| Some(retry.peer) == peer_id) {
+                            eprintln!("[P2P] Bootstrap недоступен: {error}");
+                        }
+                    }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::RelayClient(event)) => {
                         println!("[RELAY-CLIENT] Событие ретрансляции: {:?}", event);
                     }
@@ -981,6 +1060,12 @@ pub async fn run_p2p_node(
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
                         request_response::Event::OutboundFailure { peer, request_id, error, .. },
                     )) => {
+                        if pending_admission.get(&peer).is_some_and(|(id, _)| id == &request_id) {
+                            pending_admission.remove(&peer);
+                            // An admission failure is not a workload failure.
+                            eprintln!("[TEE] Запрос admission к {} не завершён: {}", peer, error);
+                            continue;
+                        }
                         let is_host_offer_request = if let Some(pending) = pending_host_offer_peers.remove(&request_id) {
                             let (peer_status, error_code) = match &error {
                                 request_response::OutboundFailure::Timeout => ("timeout", "peer_response_timeout"),
@@ -1364,11 +1449,21 @@ pub async fn run_p2p_node(
                                 }
                             }
                             HostRpcResponse::AttestationProbeResult { challenge, evidence } => {
-                                let binding = challenge_store.consume(
-                                    &challenge,
-                                    &peer.to_string(),
-                                    SystemTime::now(),
-                                );
+                                // An old response from a previous connection must not
+                                // grant or revoke admission for a new connection.
+                                if !connected_peers.contains(&peer)
+                                    || !pending_admission.get(&peer).is_some_and(|(id, _)| id == &request_id)
+                                {
+                                    continue;
+                                }
+                                let Some((_, expected)) = pending_admission.remove(&peer) else {
+                                    continue;
+                                };
+                                let binding = if expected == challenge {
+                                    challenge_store.consume(&challenge, &peer.to_string(), SystemTime::now())
+                                } else {
+                                    Err("TEE response does not match the outstanding challenge".to_string())
+                                };
                                 let admission = binding.and_then(|binding| {
                                     tee::evaluate_admission_with_binding(
                                         tee_policy,
@@ -1495,6 +1590,11 @@ pub async fn run_p2p_node(
                                 }
                             }
                             HostRpcResponse::Rejected(reason) => {
+                                if pending_admission.get(&peer).is_some_and(|(id, _)| id == &request_id) {
+                                    pending_admission.remove(&peer);
+                                    eprintln!("[TEE] Пир {} отклонил запрос admission: {}", peer, reason);
+                                    continue;
+                                }
                                 if let Some(pending) = pending_host_offer_peers.remove(&request_id) {
                                     emit_host_offer_peer_outcome(
                                         &pending.command_id,
@@ -1626,6 +1726,41 @@ pub async fn run_p2p_node(
 mod privacy_placement_tests {
     use super::*;
     use crate::workload::PrivacyProfile;
+
+    #[test]
+    fn bootstrap_retry_requires_a_configured_remote_peer_id() {
+        let local = PeerId::random();
+        let other = PeerId::random();
+        let now = Instant::now();
+        let unpinned: Multiaddr = "/ip4/127.0.0.1/tcp/19001".parse().unwrap();
+        assert!(BootstrapRetry::new(&unpinned, local, now).unwrap().is_none());
+        let self_addr: Multiaddr = format!("{}/p2p/{}", unpinned, local).parse().unwrap();
+        assert!(BootstrapRetry::new(&self_addr, local, now).is_err());
+        let remote: Multiaddr = format!("{}/p2p/{}", unpinned, other).parse().unwrap();
+        let retry = BootstrapRetry::new(&remote, local, now).unwrap().unwrap();
+        assert_eq!(retry.peer, other);
+        assert_eq!(retry.address, remote);
+    }
+
+    #[test]
+    fn bootstrap_retry_is_bounded_and_resets_after_connection_loss() {
+        let peer = PeerId::random();
+        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/19001/p2p/{peer}").parse().unwrap();
+        let start = Instant::now();
+        let mut retry = BootstrapRetry::new(&addr, PeerId::random(), start).unwrap().unwrap();
+        let mut now = start;
+        for seconds in [2, 4, 8, 16, 32, 60, 60, 60] {
+            assert!(retry.take_attempt(now, false).is_some());
+            assert!(retry.take_attempt(now, false).is_none());
+            assert_eq!(retry.due, now + Duration::from_secs(seconds));
+            now = retry.due;
+        }
+        assert!(retry.take_attempt(now, true).is_none());
+        retry.connection_lost(now);
+        assert!(retry.take_attempt(now, false).is_none());
+        assert!(retry.take_attempt(now + Duration::from_secs(2), false).is_some());
+        assert_eq!(retry.delay, Duration::from_secs(4));
+    }
 
     #[test]
     fn only_explicit_demo_actions_use_the_demo_key_provider() {
