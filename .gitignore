@@ -20,3 +20,6 @@
 
 # Local raw node identity (never commit)
 identity.ed25519
+
+# Windows user-scoped node identity record
+identity.ed25519.dpapi

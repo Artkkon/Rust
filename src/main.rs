@@ -5,6 +5,8 @@ mod demo_keys;
 mod private_file_windows;
 mod economy;
 mod identity;
+#[cfg(windows)]
+mod identity_dpapi;
 mod owner_file_access;
 #[cfg(target_os = "linux")]
 mod owner_file_linux;
@@ -32,6 +34,15 @@ use std::process::ExitCode;
 fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(OsStr::new("migrate-node-identity-dpapi")) {
+        return match identity::run_dpapi_migration(args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
     if command.as_deref() == Some(OsStr::new("protect-node-identity")) {
         return match identity::run_protect(args) {
             Ok(()) => Ok(ExitCode::SUCCESS),
@@ -107,5 +118,6 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");
     println!("{}", manifest_cli::USAGE);
     println!("{}", identity::PROTECT_USAGE);
+    println!("{}", identity::DPAPI_USAGE);
     Ok(())
 }
