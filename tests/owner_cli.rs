@@ -80,3 +80,20 @@ fn verify_workload_key_requires_an_independent_hash_before_opening_files() {
         assert!(stderr.contains("--expect-envelope-hash") || stderr.contains("invalid hex field or length"));
     }
 }
+
+
+#[test]
+fn registration_rejects_noninitial_epoch_before_opening_files() {
+    let output = Command::new(env!("CARGO_BIN_EXE_dh-owner"))
+        .args([
+            "register-workload-key", "missing.dhti", "missing.dhwe",
+            "--expect-fingerprint", "2353934ce7d0bd324c744bf846b369f4",
+            "--workload-id",
+            "0101010101010101010101010101010101010101010101010101010101010101",
+            "--profile", "standard", "--manifest-hash",
+            "0202020202020202020202020202020202020202020202020202020202020202",
+            "--epoch", "2",
+        ]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("only initial key registration"));
+}

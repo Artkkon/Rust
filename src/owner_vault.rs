@@ -8,6 +8,7 @@
 //! anchor, a full OS vault and durable rotation are separate stages.
 
 use crate::privacy_profile::PrivacyProfile;
+use crate::owner_key_registry::KeyCheckpoint;
 use crate::tenant_identity::WorkloadId;
 use crate::tenant_identity_recovery::{TenantRecoveryBundleV2, BUNDLE_LEN};
 use crate::tenant_recovery::{RecoveryPassphrase, RecoveryPhrase};
@@ -18,7 +19,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -141,7 +142,24 @@ fn hex_field<const N: usize>(value: &str) -> Result<[u8; N], &'static str> {
     Ok(result)
 }
 
-pub(super) fn run(mut args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Create,
+    Verify,
+    Register,
+    VerifyRegistered,
+}
+
+pub(super) fn run(args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
+    run_mode(args, if create { Mode::Create } else { Mode::Verify })
+}
+
+pub(super) fn run_registered(args: impl Iterator<Item = OsString>, register: bool) -> Result<(), &'static str> {
+    run_mode(args, if register { Mode::Register } else { Mode::VerifyRegistered })
+}
+
+fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
+    let create = mode == Mode::Create;
     let descriptor_path = args.next().ok_or(USAGE)?;
     let envelope_path = args.next().ok_or(USAGE)?;
     let fingerprint = hex_field::<16>(&option(&mut args, "--expect-fingerprint")?)?;
@@ -163,10 +181,22 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, create: bool) -> Res
             .ok_or("key epoch must be a positive integer")?
     };
     checked_authority_epoch(epoch)?;
+    if mode == Mode::Register && epoch != 1 {
+        return Err("only initial key registration is enabled; rotation is not committed");
+    }
     let expected_hash = if create {
         None
     } else {
-        Some(hex_field::<32>(&option(&mut args, "--expect-envelope-hash")?)?)
+        let flag = if mode == Mode::VerifyRegistered { "--expect-checkpoint-hash" } else { "--expect-envelope-hash" };
+        Some(hex_field::<32>(&option(&mut args, flag)?)?)
+    };
+    let registry_path = if matches!(mode, Mode::Register | Mode::VerifyRegistered) {
+        if args.next().as_deref() != Some(std::ffi::OsStr::new("--registry")) {
+            return Err(USAGE);
+        }
+        Some(args.next().ok_or(USAGE)?)
+    } else {
+        None
     };
     if args.next().is_some() {
         return Err(USAGE);
@@ -191,11 +221,31 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, create: bool) -> Res
         println!("DHWS v1 envelope BLAKE3 hash: {}", hex::encode(hash));
         println!("Keep the workload context, epoch and hash in an independently trusted record.");
     } else {
-        let expected_hash = expected_hash.ok_or("verification requires a trusted envelope hash")?;
-        let envelope = load_pinned_envelope(path, &expected_hash)?;
+        let expected_hash = expected_hash.ok_or("verification requires a trusted hash")?;
+        let envelope_hash = if mode == Mode::VerifyRegistered {
+            let registry = Path::new(registry_path.as_ref().ok_or(USAGE)?);
+            let checkpoint = KeyCheckpoint::load_pinned(
+                registry, &fingerprint, workload_id, checked_authority_epoch(epoch)?, &expected_hash,
+            )?;
+            *checkpoint.envelope_hash()
+        } else {
+            expected_hash
+        };
+        let envelope = load_pinned_envelope(path, &envelope_hash)?;
         let (phrase, passphrase) = super::recovery_input()?;
         verify_envelope(&descriptor, &phrase, &passphrase, &envelope, context, epoch)?;
-        println!("Workload key envelope verified. No execution key was released.");
+        drop(phrase);
+        drop(passphrase);
+        if mode == Mode::Register {
+            let registry = Path::new(registry_path.as_ref().ok_or(USAGE)?);
+            let checkpoint = KeyCheckpoint::initial(fingerprint, workload_id, envelope_hash)?;
+            checkpoint.publish_initial(registry)?;
+            println!("Initial owner key checkpoint registered. No execution key was released.");
+            println!("DHKR v1 checkpoint BLAKE3 hash: {}", hex::encode(checkpoint.hash()));
+            println!("Keep this current checkpoint hash and epoch in an independent trusted record.");
+        } else {
+            println!("Workload key envelope verified. No execution key was released.");
+        }
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod owner_windows;
 mod owner_vault;
+mod owner_key_registry;
 mod signed_owner_envelope;
 mod owner_file_access;
 #[cfg(target_os = "linux")]
@@ -136,7 +137,7 @@ fn run() -> Result<(), &'static str> {
     #[cfg(windows)]
     owner_windows::exclude_heap_from_error_reports()?;
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key and verify-workload-key";
+    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key and verify-registered-key";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("create-identity") => {
             let path = args.next().ok_or(usage)?;
@@ -167,6 +168,8 @@ fn run() -> Result<(), &'static str> {
         }
         Some("create-workload-key") => return owner_vault::run(args, true),
         Some("verify-workload-key") => return owner_vault::run(args, false),
+        Some("register-workload-key") => return owner_vault::run_registered(args, true),
+        Some("verify-registered-key") => return owner_vault::run_registered(args, false),
         Some("verify-descriptor") => false,
         Some("verify-recovery") => true,
         _ => return Err(usage),

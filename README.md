@@ -156,3 +156,8 @@ branches.
 Tenants choose `standard` or `confidential` per workload. See [tenant privacy profiles](docs/tenant-privacy-profiles.md) for policy precedence and current attestation limitations.
 
 Privacy profile metadata is authenticated with the workload ciphertext; changing a `confidential` profile to `standard` invalidates tenant-side decryption.
+
+
+### Owner-local key checkpoint registry (experimental)
+
+Initialize a separate private registry directory with dh-owner init-vault-directory. Use dh-owner register-workload-key with the same arguments as verify-workload-key (epoch 1, independently trusted envelope hash), followed by --registry <private-directory>. The command verifies the envelope before publishing a no-overwrite checkpoint at the canonical fingerprint/workload/epoch name and prints its BLAKE3 hash. Keep the current checkpoint hash and epoch independently trusted. Use dh-owner verify-registered-key with the same arguments, replacing --expect-envelope-hash with --expect-checkpoint-hash, followed by --registry <private-directory>. It verifies the pinned checkpoint, checks its scope, then verifies the pinned envelope and recovery material. No key is released. Do not select the newest file by directory enumeration. Registration cannot overwrite another initial record in the same registry; a second registry, deletion, or rollback of the independent pin is outside this guarantee. No next-epoch activation or automatic migration is enabled. The registry stores owner-local metadata only, not plaintext keys; do not publish it.

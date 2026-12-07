@@ -5,3 +5,6 @@
 /vault_slots
 *.jsonl
 /desktop/src-tauri/target
+
+# Owner-local key checkpoint metadata
+*.dhkr

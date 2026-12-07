@@ -344,3 +344,8 @@ Implementation status and remaining stages:
 сохранённой доверенной копии владельца. Несовпадение завершает команду с ошибкой.
 Модули восстановления и вывода ключей собраны в отдельной цели Cargo
 `dh-owner`. Хранилище секретов и авторизованный IPC остаются отдельными этапами.
+
+
+### Experimental owner-local key checkpoints
+
+DHKR v1 is a fixed 122-byte owner-local record: ASCII DHKR and big-endian u16 version 1 (6 bytes), 16-byte DHTI descriptor fingerprint, 32-byte Workload ID, big-endian u32 key epoch, 32-byte BLAKE3 hash of the complete DHWS envelope, and 32-byte BLAKE3 hash of the preceding DHKR record (zero only at epoch 1). The canonical filename is lowercase hexadecimal fingerprint, hyphen, hexadecimal workload ID, hyphen, eight hexadecimal epoch digits, and .dhkr. A checkpoint is pinned by BLAKE3 of its exact bytes; it is not independently signed and does not establish freshness without a trusted external current epoch and hash. Initial registration requires the previously pinned envelope and successful owner signature and HPKE verification before exclusive publication in a private registry directory. Lookup requires an explicit expected checkpoint epoch/hash, verifies exact bytes and descriptor/workload/epoch scope, then uses the stored envelope hash with the existing envelope verification path. The file format is owner-local, not a P2P protocol. No automatic trust bootstrap, directory scanning for newest records, deletion, or production successor activation is permitted. Tests exercise successor construction (exactly next epoch, new envelope hash, previous checkpoint hash), not an active rotation protocol. Independent freshness storage, actual ciphertext re-encryption, replica commitments, and atomic activation remain open.
