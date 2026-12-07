@@ -11,7 +11,7 @@ const RECEIPT: &[u8;6] = b"DHRA\x00\x01";
 const HEADER: usize = 6+32+4+8+32+32+32+32+4;
 const MAX_ENTRIES: usize = 1024;
 const MAX_REQUEST: usize = HEADER+64*MAX_ENTRIES;
-const RECEIPT_LEN: usize = 6+32+32+64;
+pub(super) const RECEIPT_LEN: usize = 6+32+32+64;
 // DHDR v1: 200-byte header, up to 16 MiB plaintext and 16-byte tag.
 const MAX_RECORD: u64 = 16*1024*1024+216;
 
@@ -26,6 +26,15 @@ impl Request {
         report: &[u8], decision: [u8;32], membership: [u8;32],
         writer_epoch: u64, replica: [u8;32],
     ) -> Result<Self, &'static str> {
+        let mut nonce = [0;32];
+        OsRng.try_fill_bytes(&mut nonce).map_err(|_| "request entropy unavailable")?;
+        Self::from_report_with_nonce(report, decision, membership, writer_epoch, replica, nonce)
+    }
+
+    fn from_report_with_nonce(
+        report: &[u8], decision: [u8;32], membership: [u8;32],
+        writer_epoch: u64, replica: [u8;32], nonce: [u8;32],
+    ) -> Result<Self, &'static str> {
         const REPORT_HEADER: usize = 243;
         const ENTRY: usize = 105;
         if report.len() < REPORT_HEADER || !report.starts_with(b"DHRI\x00\x01") {
@@ -38,8 +47,6 @@ impl Request {
         let old = u64::from_be_bytes(report[38..46].try_into().map_err(|_| "invalid report epoch")?);
         let epoch = u32::try_from(old).map_err(|_| "invalid report epoch")?
             .checked_add(1).ok_or("rotation epoch exhausted")?;
-        let mut nonce = [0;32];
-        OsRng.try_fill_bytes(&mut nonce).map_err(|_| "request entropy unavailable")?;
         let mut bytes = Vec::with_capacity(HEADER+count*64);
         bytes.extend_from_slice(REQUEST);
         bytes.extend_from_slice(&report[6..38]);
@@ -86,6 +93,16 @@ impl Request {
     pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
     pub(super) fn hash(&self) -> [u8;32] { *blake3::hash(&self.bytes).as_bytes() }
     fn key(&self) -> &[u8] { &self.bytes[114..146] }
+
+    pub(super) fn check_report(
+        &self, report: &[u8], decision: [u8;32], membership: [u8;32],
+        writer_epoch: u64, replica: [u8;32],
+    ) -> Result<(), &'static str> {
+        let nonce = self.bytes[146..178].try_into().map_err(|_| "invalid request nonce")?;
+        let expected = Self::from_report_with_nonce(report,decision,membership,writer_epoch,replica,nonce)?;
+        if self.bytes != expected.bytes { return Err("readiness request differs from current verified rotation or membership"); }
+        Ok(())
+    }
 
     pub(super) fn load(path: &Path, pin: &[u8;32]) -> Result<Self, &'static str> {
         let bytes = read(path,MAX_REQUEST)?;
@@ -142,7 +159,7 @@ fn transcript(body: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn read(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
+pub(super) fn read(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
     let mut bytes = Vec::new();
     crate::owner_file_access::open_regular(path,true)?.take((max+1) as u64)
         .read_to_end(&mut bytes).map_err(|_| "cannot read readiness record")?;

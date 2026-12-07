@@ -48,3 +48,6 @@ restore-node-*.dhnr
 # Private offline replica readiness requests and receipts
 *.dhrq
 *.dhra
+
+# Local readiness aggregates
+*.dhrg
