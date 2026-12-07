@@ -162,14 +162,27 @@ pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
     let guard = crate::owner_file_windows::lock_parent(path)?;
     #[cfg(windows)]
     let path = guard.path();
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        crate::private_file_windows::create_private_directory(path)?;
+        // Do not repair a directory after creation. Inspect the new object;
+        // fail closed if the filesystem did not apply the protected DACL.
+        let file = directory_handle(path, false)
+            .map_err(|_| "new directory created but cannot be inspected; inspect it before use")?;
+        check_directory(&file)
+            .map_err(|_| "new directory created but DACL verification failed; inspect it before use")?;
     }
-    builder.create(path).map_err(|_| "cannot create new owner vault directory (must not exist)")?;
-    protect_new_directory(path).map_err(|_| "new directory created but protection failed; inspect it before use")?;
+    #[cfg(not(windows))]
+    {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path).map_err(|_| "cannot create new owner vault directory (must not exist)")?;
+        protect_new_directory(path).map_err(|_| "new directory created but protection failed; inspect it before use")?;
+    }
     #[cfg(unix)]
     File::open(parent_of(path)).and_then(|directory| directory.sync_all())
         .map_err(|_| "directory created but parent sync failed; inspect it before use")?;
@@ -212,23 +225,21 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     rand::rngs::OsRng.try_fill_bytes(&mut random)
         .map_err(|_| "cannot generate temporary envelope name")?;
     let temporary_path = parent.join(format!(".owner-{}.pending.dhwe", hex::encode(random)));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // GENERIC_WRITE, READ_CONTROL, WRITE_DAC; never follow a reparse point.
-        options.access_mode(0x4000_0000 | 0x0002_0000 | 0x0004_0000)
-            .custom_flags(0x0020_0000);
-    }
+    let mut file = crate::private_file_windows::create_private_file(&temporary_path)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        options.open(&temporary_path)
+            .map_err(|_| "cannot create temporary workload key envelope")?
+    };
     // Install the cleanup guard only after exclusive creation succeeds.
-    let mut file = options.open(&temporary_path)
-        .map_err(|_| "cannot create temporary workload key envelope")?;
     let mut pending = PendingFile(temporary_path, true);
     let result = (|| {
         #[cfg(unix)]
@@ -239,8 +250,11 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
         }
         #[cfg(windows)]
         {
-            crate::private_file_windows::restrict_windows_handle_acl(&file, false)
-                .map_err(|_| "cannot set owner and SYSTEM envelope ACL")?;
+            use std::os::windows::fs::MetadataExt;
+            let metadata = file.metadata().map_err(|_| "cannot inspect new private Windows file")?;
+            if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+                return Err("new Windows object is not a regular non-reparse file");
+            }
             crate::private_file_windows::verify_private_handle(&file)?;
         }
         #[cfg(test)]

@@ -1,9 +1,120 @@
-//! Shared Windows ACL helper for an already opened, non-reparse file handle.
+//! Windows private-object creation and handle-based ACL verification.
+//! Owner-vault files and directories receive a protected DACL at creation,
+//! not via a path-based repair after creation.
 use std::fs::File;
+
+// The explicit creation descriptor uses the same policy as the existing
+// handle verifier. No inheritable ACEs, only OWNER RIGHTS and SYSTEM.
+const PRIVATE_DACL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)";
+
+#[repr(C)]
+struct CreationAttributes {
+    length: u32,
+    descriptor: *mut core::ffi::c_void,
+    inherit_handle: i32,
+}
+
+struct CreationDescriptor(*mut core::ffi::c_void);
+
+impl CreationDescriptor {
+    fn new() -> Result<Self, &'static str> {
+        #[link(name = "Advapi32")]
+        unsafe extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                descriptor: *const u16, revision: u32,
+                output: *mut *mut core::ffi::c_void, size: *mut u32,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = PRIVATE_DACL.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = Self(core::ptr::null_mut());
+        // SAFETY: NUL-terminated constant SDDL and writable output pointer.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(), 1, &mut descriptor.0, core::ptr::null_mut(),
+        ) } == 0 || descriptor.0.is_null() {
+            return Err("cannot build private Windows creation descriptor");
+        }
+        Ok(descriptor)
+    }
+
+    fn attributes(&self) -> CreationAttributes {
+        CreationAttributes {
+            length: std::mem::size_of::<CreationAttributes>() as u32,
+            descriptor: self.0,
+            inherit_handle: 0,
+        }
+    }
+}
+
+impl Drop for CreationDescriptor {
+    fn drop(&mut self) {
+        #[link(name = "Kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+        if !self.0.is_null() {
+            // SAFETY: allocation returned by the SDDL conversion function.
+            unsafe { LocalFree(self.0); }
+        }
+    }
+}
+
+fn wide_path(path: &std::path::Path) -> Result<Vec<u16>, &'static str> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err("invalid Windows private object path");
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Create only a new regular file, with the restrictive descriptor supplied
+/// to the kernel at creation. The caller must hold a checked ancestor chain
+/// and verify the returned handle before writing any data.
+pub(crate) fn create_private_file(path: &std::path::Path) -> Result<File, &'static str> {
+    use std::os::windows::io::FromRawHandle;
+    use core::ffi::c_void;
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(name: *const u16, access: u32, sharing: u32,
+            attributes: *mut CreationAttributes, disposition: u32,
+            flags: u32, template: *mut c_void) -> *mut c_void;
+    }
+    let path = wide_path(path)?;
+    let descriptor = CreationDescriptor::new()?;
+    let mut attributes = descriptor.attributes();
+    // GENERIC_WRITE | READ_CONTROL; no sharing; CREATE_NEW;
+    // FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL.
+    // SAFETY: attributes and descriptor remain alive throughout the call.
+    let handle = unsafe { CreateFileW(path.as_ptr(), 0x4000_0000 | 0x0002_0000,
+        0, &mut attributes, 1, 0x0020_0000 | 0x80, core::ptr::null_mut()) };
+    if handle as isize == -1 || handle.is_null() {
+        return Err("cannot exclusively create private Windows file");
+    }
+    // SAFETY: successful CreateFileW returns a uniquely owned file handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Create a directory with its DACL already set. Never repair an existing
+/// directory, and never retry with the default creation descriptor.
+pub(crate) fn create_private_directory(path: &std::path::Path) -> Result<(), &'static str> {
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn CreateDirectoryW(path: *const u16, attributes: *mut CreationAttributes) -> i32;
+    }
+    let path = wide_path(path)?;
+    let descriptor = CreationDescriptor::new()?;
+    let mut attributes = descriptor.attributes();
+    // SAFETY: both NUL-terminated path and descriptor remain valid.
+    if unsafe { CreateDirectoryW(path.as_ptr(), &mut attributes) } == 0 {
+        return Err("cannot exclusively create private Windows directory");
+    }
+    Ok(())
+}
 
 #[cfg(windows)]
 pub(crate) fn restrict_windows_handle_acl(file: &File, directory: bool) -> Result<(), String> {
-    set_handle_acl(file, directory, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
+    set_handle_acl(file, directory, PRIVATE_DACL)
 }
 
 fn set_handle_acl(file: &File, directory: bool, sddl: &str) -> Result<(), String> {
@@ -349,6 +460,38 @@ mod tests {
         assert!(verify_ancestor_handle(&file).is_err());
         restrict_windows_handle_acl(&file, true).unwrap();
         assert!(verify_private_handle(&file).is_ok());
+    }
+
+    #[test]
+    fn new_objects_are_private_without_post_creation_acl_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let parent_handle = OpenOptions::new().read(true)
+            .access_mode(0x8000_0000 | 0x0002_0000 | 0x0004_0000)
+            .custom_flags(0x0020_0000 | 0x0200_0000)
+            .open(&parent).unwrap();
+        // An inheritable Everyone grant would be unsafe on child objects.
+        set_handle_acl(&parent_handle, true,
+            "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)").unwrap();
+        let child = parent.join("private");
+        create_private_directory(&child).unwrap();
+        let child_handle = OpenOptions::new().read(true)
+            .custom_flags(0x0020_0000 | 0x0200_0000)
+            .open(&child).unwrap();
+        verify_private_handle(&child_handle).unwrap();
+        assert!(create_private_directory(&child).is_err());
+        let file_path = parent.join("private-file");
+        let mut file = create_private_file(&file_path).unwrap();
+        verify_private_handle(&file).unwrap();
+        use std::io::Write;
+        file.write_all(b"test bytes").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(create_private_file(&file_path).is_err());
+        let reopened = File::open(&file_path).unwrap();
+        verify_private_handle(&reopened).unwrap();
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"test bytes");
     }
 
     #[test]
