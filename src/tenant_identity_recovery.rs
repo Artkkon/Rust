@@ -367,6 +367,16 @@ impl WorkloadAuthoritySigner {
             .map_err(|_| "rotation preparation signature is invalid")
     }
 
+    pub(crate) fn sign_rotation_decision(&self, encoded: &[u8]) -> Signature {
+        self.key.sign(&rotation_decision_transcript(&self.workload_id, self.key_epoch, encoded))
+    }
+
+    pub(crate) fn verify_rotation_decision(&self, encoded: &[u8], signature: &Signature) -> Result<(), &'static str> {
+        self.key.verifying_key()
+            .verify_strict(&rotation_decision_transcript(&self.workload_id, self.key_epoch, encoded), signature)
+            .map_err(|_| "rotation decision signature is invalid")
+    }
+
     pub fn public_key(&self) -> [u8; 32] {
         self.key.verifying_key().to_bytes()
     }
@@ -406,6 +416,14 @@ impl WorkloadAuthoritySigner {
             .verify_strict(&transcript, signature)
             .map_err(|_| "workload authority signature is invalid")
     }
+}
+
+fn rotation_decision_transcript(workload_id: &WorkloadId, epoch: u32, encoded: &[u8]) -> Vec<u8> {
+    let mut transcript = b"DecentralHost/OwnerRotation/decision/v1\0".to_vec();
+    transcript.extend_from_slice(workload_id.as_bytes());
+    transcript.extend_from_slice(&epoch.to_be_bytes());
+    transcript.extend_from_slice(encoded);
+    transcript
 }
 
 fn rotation_inventory_transcript(workload_id: &WorkloadId, epoch: u32, encoded: &[u8]) -> Vec<u8> {

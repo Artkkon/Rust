@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>\n       dh-owner select-key-rotation or verify-rotation-decision <same verify-rotation-inventory arguments> --expect-report-hash <64 hex>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -154,6 +154,8 @@ enum Mode {
     StageRotationData,
     SignRotationInventory,
     VerifyRotationInventory,
+    SelectRotation,
+    VerifyRotationDecision,
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
@@ -305,6 +307,17 @@ pub(super) fn run_inventory(args: impl Iterator<Item = OsString>, sign: bool) ->
     run_mode(args, if sign { Mode::SignRotationInventory } else { Mode::VerifyRotationInventory })
 }
 
+pub(super) fn run_decision(args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
+    run_mode(args, if create { Mode::SelectRotation } else { Mode::VerifyRotationDecision })
+}
+
+struct DecisionArgs {
+    registry: OsString,
+    freshness: OsString,
+    report_hash: [u8;32],
+    create: bool,
+}
+
 struct InventoryArgs {
     package_hash: [u8;32],
     source_hash: [u8;32],
@@ -317,7 +330,7 @@ struct InventoryArgs {
 fn rotation_inventory(
     descriptor: &TenantRecoveryBundleV2, phrase: &RecoveryPhrase, passphrase: &RecoveryPassphrase,
     checkpoint: &KeyCheckpoint, current: &SignedOwnerEnvelope, package: &PreparedRotation,
-    context: KeyContext, args: InventoryArgs, sign: bool,
+    context: KeyContext, args: InventoryArgs, sign: bool, decision: Option<DecisionArgs>,
 ) -> Result<(), &'static str> {
     use crate::owner_rotation_inventory as inventory;
     if blake3::hash(package.as_bytes()).as_bytes() != &args.package_hash {
@@ -356,14 +369,34 @@ fn rotation_inventory(
     } else {
         let signed = inventory::read_limited(Path::new(&args.report),inventory::MAX_REPORT)?;
         inventory::verify(&signed,&report,&old_authority)?;
-        println!("Rotation inventory verified against pinned source list. No activation occurred.");
+        if let Some(decision) = decision {
+            if blake3::hash(&signed).as_bytes() != &decision.report_hash {
+                return Err("rotation inventory report does not match independently trusted hash");
+            }
+            let successor = checkpoint.successor(next_hash)?;
+            let bytes = crate::owner_rotation_decision::select(
+                checkpoint, &successor, &args.package_hash, &args.source_hash,
+                &decision.report_hash, &old_authority, &next_authority,
+            )?;
+            // Recheck freshness immediately before persisting the selection.
+            KeyCheckpoint::require_current(Path::new(&decision.freshness),
+                descriptor.fingerprint(), context.workload_id, checkpoint.epoch(), &checkpoint.hash())?;
+            crate::owner_rotation_decision::persist(Path::new(&decision.registry),
+                checkpoint, &bytes, &old_authority, &next_authority, decision.create)?;
+            println!("Owner-local rotation decision {}. No activation or replica commitment occurred.",
+                if decision.create { "selected" } else { "verified" });
+            println!("DHRD v1 decision BLAKE3 hash: {}", blake3::hash(&bytes).to_hex());
+        } else {
+            println!("Rotation inventory verified against pinned source list. No activation occurred.");
+        }
     }
     Ok(())
 }
 
 fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
     let create = mode == Mode::Create;
-    let inventory_mode = matches!(mode, Mode::SignRotationInventory | Mode::VerifyRotationInventory);
+    let decision_mode = matches!(mode, Mode::SelectRotation | Mode::VerifyRotationDecision);
+    let inventory_mode = decision_mode || matches!(mode, Mode::SignRotationInventory | Mode::VerifyRotationInventory);
     let rotation = inventory_mode || matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation | Mode::StageRotationData);
     let descriptor_path = args.next().ok_or(USAGE)?;
     let envelope_path = args.next().ok_or(USAGE)?;
@@ -442,6 +475,14 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
             report: path_option(&mut args,"--report")?,
         })
     } else { None };
+    let decision_args = if decision_mode {
+        Some(DecisionArgs {
+            registry: registry_path.clone().ok_or(USAGE)?,
+            freshness: freshness_path.clone().ok_or(USAGE)?,
+            report_hash: hex_field::<32>(&option(&mut args, "--expect-report-hash")?)?,
+            create: mode == Mode::SelectRotation,
+        })
+    } else { None };
     if args.next().is_some() {
         return Err(USAGE);
     }
@@ -484,7 +525,7 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
         } else {
             let package = PreparedRotation::from_bytes(read_bounded(prepared, PACKAGE_LEN, true)?)?;
             if let Some(inventory) = inventory_args {
-                return rotation_inventory(&descriptor,&phrase,&passphrase,&checkpoint,&current,&package,context,inventory,mode == Mode::SignRotationInventory);
+                return rotation_inventory(&descriptor,&phrase,&passphrase,&checkpoint,&current,&package,context,inventory,mode == Mode::SignRotationInventory,decision_args);
             }
             if let Some(stage) = stage_args {
                 return stage_rotation_data(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context, stage);

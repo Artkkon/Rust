@@ -41,3 +41,6 @@ restore-node-*.dhnr
 
 # Linux encrypted owner device custody records
 *.dhds
+
+# Owner-local signed rotation decisions
+*.dhrd

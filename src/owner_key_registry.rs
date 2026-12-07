@@ -86,6 +86,11 @@ impl KeyCheckpoint {
         self.epoch
     }
 
+    pub(super) fn decision_path(&self, root: &Path) -> PathBuf {
+        root.join(format!("{}-{}-{:08x}.dhrd",
+            hex::encode(self.fingerprint), hex::encode(self.workload_id.as_bytes()), self.epoch))
+    }
+
     pub(super) fn envelope_hash(&self) -> &[u8; 32] {
         &self.envelope_hash
     }

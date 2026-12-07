@@ -117,3 +117,29 @@ fn registered_verification_requires_separate_freshness_argument() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--freshness"));
 }
+
+
+#[test]
+fn rotation_selection_requires_independent_signed_report_pin() {
+    let output = Command::new(env!("CARGO_BIN_EXE_dh-owner"))
+        .args([
+            "select-key-rotation", "missing.dhti", "missing.dhwe",
+            "--expect-fingerprint", "2353934ce7d0bd324c744bf846b369f4",
+            "--workload-id",
+            "0101010101010101010101010101010101010101010101010101010101010101",
+            "--profile", "standard", "--manifest-hash",
+            "0202020202020202020202020202020202020202020202020202020202020202",
+            "--epoch", "1", "--expect-checkpoint-hash",
+            "0303030303030303030303030303030303030303030303030303030303030303",
+            "--registry", "missing-registry", "--freshness", "missing-journal",
+            "--prepared", "missing.dhrt", "--expect-prepared-hash",
+            "0404040404040404040404040404040404040404040404040404040404040404",
+            "--expect-inventory-hash",
+            "0505050505050505050505050505050505050505050505050505050505050505",
+            "--inventory", "missing.json", "--source-dir", "missing-source",
+            "--staged-dir", "missing-staged", "--report", "missing.dhri",
+        ]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--expect-report-hash"));
+}
