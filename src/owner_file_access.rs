@@ -15,9 +15,13 @@ pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static 
     if private {
         return crate::owner_file_linux::open_private(path);
     }
-    let _parent = if private { Some(check_private_parent(path)?) } else { None };
     #[cfg(windows)]
-    let path = _parent.as_ref().map(|guard| guard.path()).unwrap_or(path);
+    if private {
+        let guard = check_private_parent(path)?;
+        return crate::owner_file_windows::open_private_at(&guard);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _parent = if private { Some(check_private_parent(path)?) } else { None };
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -161,17 +165,7 @@ pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
     #[cfg(windows)]
     let guard = crate::owner_file_windows::lock_parent(path)?;
     #[cfg(windows)]
-    let path = guard.path();
-    #[cfg(windows)]
-    {
-        crate::private_file_windows::create_private_directory(path)?;
-        // Do not repair a directory after creation. Inspect the new object;
-        // fail closed if the filesystem did not apply the protected DACL.
-        let file = directory_handle(path, false)
-            .map_err(|_| "new directory created but cannot be inspected; inspect it before use")?;
-        check_directory(&file)
-            .map_err(|_| "new directory created but DACL verification failed; inspect it before use")?;
-    }
+    crate::owner_file_windows::create_directory_at(&guard)?;
     #[cfg(not(windows))]
     {
         let mut builder = fs::DirBuilder::new();

@@ -4,10 +4,9 @@
 //! is opened without following its final reparse point, and all directory
 //! handles are kept open without FILE_SHARE_DELETE for the operation.
 //! Each ancestor is also checked with a conservative owner/DACL policy.
-//! Publication creates and renames a file relative to the checked parent
-//! handle. Ancestor walking and other opens remain path-based. Privileged
-//! and same-account changes, drive mappings and already-authorized handles
-//! remain out of scope.
+//! After opening the local drive root, each component is accessed relative
+//! to the previously checked directory handle. Privileged and same-account
+//! changes, drive mappings and already-authorized handles remain out of scope.
 
 use std::fs::{File, OpenOptions};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -28,6 +27,10 @@ pub(super) struct LockedPath {
 impl LockedPath {
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(super) fn leaf(&self) -> &OsStr {
+        self.path.file_name().expect("locked path has a leaf")
     }
 
     pub(super) fn parent(&self) -> &File {
@@ -134,8 +137,11 @@ pub(super) fn lock_parent(path: &Path) -> Result<LockedPath, &'static str> {
     let leaf = names.pop().ok_or("owner vault path needs a final name")?;
     let mut directories = vec![lock_directory(&current)?];
     for component in names {
+        let parent = directories.last().ok_or("missing checked parent")?;
+        let child = relative_file(parent, &component, RelativeMode::DirectoryOpen)?;
+        crate::private_file_windows::verify_ancestor_handle(&child)?;
         current.push(component);
-        directories.push(lock_directory(&current)?);
+        directories.push(child);
     }
     current.push(leaf);
     Ok(LockedPath { path: current, directories })
@@ -180,47 +186,85 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Create one new, private file in the exact directory represented by parent.
-/// No absolute path, separators, streams or parent traversal are accepted.
-pub(super) fn create_private_at(parent: &File, leaf: &OsStr) -> Result<File, &'static str> {
+enum RelativeMode {
+    DirectoryOpen,
+    DirectoryCreate,
+    FileRead,
+    FileCreate,
+}
+
+/// Single-component synchronous open/create, relative to a checked handle.
+fn relative_file(parent: &File, leaf: &OsStr, mode: RelativeMode) -> Result<File, &'static str> {
     check_component(leaf)?;
     let mut name: Vec<u16> = leaf.encode_wide().collect();
     if name.len() > 255 {
-        return Err("Windows private file name too long");
+        return Err("Windows private object name too long");
     }
     let byte_len = (name.len() * 2) as u16;
     name.push(0);
     let mut unicode = UnicodeString {
         length: byte_len, maximum_length: byte_len + 2, buffer: name.as_mut_ptr(),
     };
-    let descriptor = crate::private_file_windows::CreationDescriptor::new()?;
+    let (directory, create, access, sharing) = match mode {
+        // FILE_LIST_DIRECTORY | FILE_TRAVERSE | READ_ATTRIBUTES | READ_CONTROL.
+        RelativeMode::DirectoryOpen => (true, false, 0x1 | 0x20 | 0x80 | 0x0002_0000, 0x1 | 0x2),
+        RelativeMode::DirectoryCreate => (true, true, 0x1 | 0x20 | 0x80 | 0x0002_0000, 0x1 | 0x2),
+        RelativeMode::FileRead => (false, false, 0x8000_0000 | 0x0002_0000, 0x1),
+        RelativeMode::FileCreate => (false, true, 0x4000_0000 | 0x0001_0000 | 0x0002_0000 | 0x80, 0),
+    };
+    let descriptor = if create {
+        Some(crate::private_file_windows::CreationDescriptor::new()?)
+    } else { None };
     let mut attributes = ObjectAttributes {
         length: std::mem::size_of::<ObjectAttributes>() as u32,
         root_directory: parent.as_raw_handle().cast(),
         object_name: &mut unicode,
-        attributes: 0x40, // OBJ_CASE_INSENSITIVE; no inheritable handle.
-        security_descriptor: descriptor.as_ptr(),
+        attributes: 0x40, // OBJ_CASE_INSENSITIVE; not inheritable.
+        security_descriptor: descriptor.as_ref().map_or(core::ptr::null_mut(), |d| d.as_ptr()),
         security_quality_of_service: core::ptr::null_mut(),
     };
     let mut handle = core::ptr::null_mut();
     let mut status = IoStatusBlock { status_or_pointer: 0, information: 0 };
-    // GENERIC_WRITE | DELETE | READ_CONTROL | SYNCHRONIZE | READ_ATTRIBUTES.
-    // FILE_CREATE (not OPEN_IF), no sharing; synchronous non-directory file
-    // with FILE_OPEN_REPARSE_POINT. All buffers outlive the synchronous call.
+    // SYNCHRONIZE; FILE_CREATE or FILE_OPEN; FILE_SYNCHRONOUS_IO_NONALERT;
+    // FILE_DIRECTORY_FILE or FILE_NON_DIRECTORY_FILE; FILE_OPEN_REPARSE_POINT.
+    // SAFETY: all pointers reference live storage for the synchronous call.
     let result = unsafe { NtCreateFile(
-        &mut handle, 0x4000_0000 | 0x0001_0000 | 0x0002_0000 | 0x0010_0000 | 0x80,
-        &mut attributes, &mut status, core::ptr::null_mut(), 0x80,
-        0, 2, 0x20 | 0x40 | 0x0020_0000, core::ptr::null_mut(), 0,
+        &mut handle, access | 0x0010_0000,
+        &mut attributes, &mut status, core::ptr::null_mut(), if create && !directory { 0x80 } else { 0 },
+        sharing, if create { 2 } else { 1 },
+        0x20 | (if directory { 0x1 } else { 0x40 }) | 0x0020_0000,
+        core::ptr::null_mut(), 0,
     ) };
     if result < 0 || handle.is_null() || handle as isize == -1 {
-        return Err("cannot exclusively create directory-relative Windows file");
+        return Err("cannot open or create directory-relative Windows vault object");
     }
     // SAFETY: successful NtCreateFile returned an owned file handle.
     let file = unsafe { File::from_raw_handle(handle) };
-    // FILE_CREATED = 2. Never accept an existing object as new.
-    if result != 0 || status.information != 2 {
-        return Err("unexpected Windows private file creation result");
+    // FILE_CREATED = 2, FILE_OPENED = 1.
+    if result != 0 || status.information != (if create { 2 } else { 1 }) {
+        return Err("unexpected Windows vault open/create result");
     }
+    let metadata = file.metadata().map_err(|_| "cannot inspect Windows vault object")?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (if directory { !metadata.is_dir() } else { !metadata.is_file() }) {
+        return Err("Windows vault object has wrong type or is a reparse point");
+    }
+    Ok(file)
+}
+
+pub(super) fn create_private_at(parent: &File, leaf: &OsStr) -> Result<File, &'static str> {
+    relative_file(parent, leaf, RelativeMode::FileCreate)
+}
+
+pub(super) fn create_directory_at(guard: &LockedPath) -> Result<(), &'static str> {
+    let file = relative_file(guard.parent(), guard.leaf(), RelativeMode::DirectoryCreate)?;
+    crate::private_file_windows::verify_private_handle(&file)
+}
+
+pub(super) fn open_private_at(guard: &LockedPath) -> Result<File, &'static str> {
+    crate::private_file_windows::verify_private_handle(guard.parent())?;
+    let file = relative_file(guard.parent(), guard.leaf(), RelativeMode::FileRead)?;
+    crate::private_file_windows::verify_private_handle(&file)?;
     Ok(file)
 }
 
@@ -346,6 +390,29 @@ mod tests {
     }
 
     #[test]
+    fn relative_directory_creation_and_read_use_checked_parent() {
+        use std::io::Read;
+        let root = crate::owner_file_access::private_test_dir();
+        let other = crate::owner_file_access::private_test_dir();
+        for (base, value) in [(root.path(), &b"first"[..]), (other.path(), &b"second"[..])] {
+            let path = base.join("child");
+            let guard = lock_parent(&path).unwrap();
+            create_directory_at(&guard).unwrap();
+            assert!(create_directory_at(&guard).is_err());
+            let record = path.join("data.dhwe");
+            crate::owner_file_access::publish_new_private(&record, value).unwrap();
+            let read_guard = lock_parent(&record).unwrap();
+            let mut file = open_private_at(&read_guard).unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes.as_slice(), value);
+            assert!(fs::write(&record, b"overwrite").is_err());
+            assert!(fs::rename(&record, path.join("moved")).is_err());
+            assert!(open_private_at(&lock_parent(&path).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn discard_uses_exact_open_temporary_file() {
         let root = crate::owner_file_access::private_test_dir();
         let path = root.path().join("pending");
@@ -403,5 +470,8 @@ mod tests {
         assert!(lock_parent(&target).is_err());
         assert!(crate::owner_file_access::publish_new_private(&target, b"encrypted").is_err());
         assert!(!inner.join("key.dhwe").exists());
+        assert!(crate::owner_file_access::init_private_directory(&alias.join("new")).is_err());
+        assert!(!outer.join("new").exists());
+        assert!(crate::owner_file_access::open_regular(&target, true).is_err());
     }
 }
