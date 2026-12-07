@@ -26,6 +26,7 @@ mod owner_file_linux;
 mod owner_file_windows;
 mod host_offer_store;
 mod process_lock;
+mod node_shutdown;
 mod manifest;
 mod manifest_cli;
 mod p2p;
@@ -186,6 +187,8 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 return Err(std::io::Error::other(format!("unknown P2P action: {action}")).into());
             }
         };
+        // Install handlers before loading state or starting listeners.
+        let shutdown = node_shutdown::Signals::install()?;
         let legacy_key_file = format!("node_{}.key", port);
 
         let identity = NodeIdentity::load_or_generate_for_node(
@@ -203,7 +206,7 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "[TELEMETRY] Node HW: CPU {} cores | RAM {}/{} MB | Disk {} MB | GPU: {}",
             hw.cpu_cores, hw.available_ram_mb, hw.total_ram_mb, hw.available_disk_mb, gpu_label
         );
-        return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action).await;
+        return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action, shutdown).await;
     }
 
     println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");

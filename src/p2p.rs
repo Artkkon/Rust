@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
@@ -507,6 +507,7 @@ pub async fn run_p2p_node(
     listen_port: u16,
     bootstrap_addr: Option<String>,
     action: NodeAction,
+    mut shutdown: crate::node_shutdown::Signals,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local_peer_id = PeerId::from(keypair.public());
     let ws_port = listen_port + 1000;
@@ -620,7 +621,7 @@ pub async fn run_p2p_node(
     let mut pending_fetch_peers: HashSet<PeerId> = HashSet::new();
     let mut failover_replicas: VecDeque<PeerId> = VecDeque::new();
     let mut gateway_bound = false;
-    let mut control_lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut control_lines = crate::node_shutdown::control_reader()?;
     let mut control_stdin_open = true;
     let mut control_cache: HashMap<String, (String, LocalControlResponse, Instant)> = HashMap::new();
     let mut control_cache_order: VecDeque<String> = VecDeque::new();
@@ -634,6 +635,23 @@ pub async fn run_p2p_node(
 
     loop {
         tokio::select! {
+            signal = shutdown.wait() => {
+                let signal = signal?;
+                println!("[SHUTDOWN] Получен {signal}; прекращаем сетевую обработку");
+                for (_, pending) in pending_host_offer_peers.drain() {
+                    emit_host_offer_peer_outcome(
+                        &pending.command_id, &pending.peer_id, "disconnected",
+                        pending.offer_version, Some("node_shutdown".to_string()),
+                    );
+                }
+                // State updates are synchronous and persisted before returning
+                // to this loop. No extra uncommitted state is flushed here.
+                // Drop the transport before releasing the local store lock.
+                drop(swarm);
+                drop(host_offer_store);
+                println!("[SHUTDOWN] Сетевой цикл остановлен; блокировка состояния освобождена");
+                return Ok(());
+            }
             _ = policy_peer_timeout.tick() => {
                 let now = Instant::now();
                 if let Some(retry) = bootstrap_retry.as_mut() {
@@ -732,9 +750,9 @@ pub async fn run_p2p_node(
                     }
                 }
             }
-            control_line = control_lines.next_line(), if control_stdin_open => {
+            control_line = control_lines.recv(), if control_stdin_open => {
                 match control_line {
-                    Ok(Some(line)) => {
+                    Some(Ok(line)) => {
                         match parse_local_control_command(&line) {
                             Ok(request) => {
                                 control_cache.retain(|_, (_, _, created)| created.elapsed() < Duration::from_secs(600));
@@ -852,8 +870,8 @@ pub async fn run_p2p_node(
                             }
                         }
                     }
-                    Ok(None) => control_stdin_open = false,
-                    Err(error) => {
+                    None => control_stdin_open = false,
+                    Some(Err(error)) => {
                         eprintln!("[LOCAL-CONTROL] Ошибка чтения управляющего канала: {}", error);
                         control_stdin_open = false;
                     }
