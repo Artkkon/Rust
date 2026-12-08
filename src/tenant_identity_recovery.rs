@@ -324,6 +324,17 @@ pub struct WorkloadAuthoritySigner {
 }
 
 impl WorkloadAuthoritySigner {
+    /// Experimental demo-transfer signature; separate from vault, rotation
+    /// and production RPC domains. Caller must independently approve scope.
+    pub(crate) fn sign_demo_payload(
+        &self, scope: &crate::demo_payload_auth::Scope,
+    ) -> Result<Signature, &'static str> {
+        if self.workload_id.as_bytes() != &scope.workload_id || self.key_epoch != scope.key_epoch {
+            return Err("demo request does not match scoped workload authority");
+        }
+        Ok(self.key.sign(&scope.transcript()?))
+    }
+
     // Separate signature domain: a vault envelope signature is not a
     // workload RPC authorization, even though the scoped key is shared.
     pub(crate) fn sign_owner_envelope(&self, encoded: &[u8]) -> Signature {
@@ -885,4 +896,34 @@ mod tests {
             .unwrap();
         assert!(wrong_context.is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_workload_authority_signs_only_its_demo_scope() {
+    use crate::demo_payload_auth::{Operation, PendingRequest, Scope};
+    use libp2p::{identity::Keypair, PeerId};
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let passphrase = RecoveryPassphrase::empty();
+    let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
+    let workload_id = WorkloadId::from_bytes([7; 32]);
+    let authority = owner.derive_workload_authority(&phrase, &passphrase, workload_id, 1).unwrap();
+    let scope = Scope {
+        operation: Operation::Fetch,
+        workload_id: [7; 32],
+        key_epoch: 1,
+        record_hash: [8; 32],
+        record_len: 216,
+        client: PeerId::from(Keypair::generate_ed25519().public()),
+        host: PeerId::from(Keypair::generate_ed25519().public()),
+        challenge: [0; 32],
+    };
+    let mut pending = PendingRequest::issue(scope, &authority.public_key()).unwrap();
+    let scope = pending.scope().clone();
+    assert!(authority.sign_demo_payload(&Scope { key_epoch: 2, ..scope.clone() }).is_err());
+    assert!(authority.sign_demo_payload(&Scope { workload_id: [9; 32], ..scope.clone() }).is_err());
+    let wrong_domain = authority.sign_authorization(&scope.transcript().unwrap()).to_bytes();
+    assert!(pending.authorize(&scope.client, &scope.host, &scope, &wrong_domain).is_err());
+    let signature = authority.sign_demo_payload(&scope).unwrap().to_bytes();
+    assert!(pending.authorize(&scope.client, &scope.host, &scope, &signature).is_ok());
 }

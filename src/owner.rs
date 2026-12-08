@@ -11,6 +11,7 @@ mod owner_key_registry;
 mod owner_rotation;
 mod owner_data;
 mod dhdr_format;
+mod demo_payload_auth;
 mod owner_rotation_inventory;
 mod owner_rotation_decision;
 mod replica_readiness;

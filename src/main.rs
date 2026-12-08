@@ -2,6 +2,7 @@ mod privacy_profile;
 mod dashboard;
 mod demo_keys;
 mod dhdr_format;
+mod demo_payload_auth;
 mod demo_payload_store;
 #[cfg(windows)]
 mod private_file_windows;
