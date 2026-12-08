@@ -183,7 +183,28 @@ impl Connection {
     // The session owns the negotiated stream. Keep polling Yamux underneath
     // protocol negotiation, both half-closes and the session's asynchronous I/O.
     pub(super) async fn exchange<T, F>(
+        self,
+        session: impl FnOnce(Stream, PeerId, PeerId) -> F,
+    ) -> io::Result<T>
+    where
+        F: Future<Output = io::Result<T>>,
+    {
+        self.exchange_protocol(PROTOCOL, session).await
+    }
+
+    pub(super) async fn exchange_replica<T, F>(
+        self,
+        session: impl FnOnce(Stream, PeerId, PeerId) -> F,
+    ) -> io::Result<T>
+    where
+        F: Future<Output = io::Result<T>>,
+    {
+        self.exchange_protocol(crate::replica_session::PROTOCOL, session).await
+    }
+
+    async fn exchange_protocol<T, F>(
         mut self,
+        protocol: &'static str,
         session: impl FnOnce(Stream, PeerId, PeerId) -> F,
     ) -> io::Result<T>
     where
@@ -197,9 +218,9 @@ impl Connection {
         let operation = async {
             let (_, stream) = match self.role {
                 Endpoint::Dialer => {
-                    dialer_select_proto(raw, [PROTOCOL], multistream_select::Version::V1).await
+                    dialer_select_proto(raw, [protocol], multistream_select::Version::V1).await
                 }
-                Endpoint::Listener => listener_select_proto(raw, [PROTOCOL]).await,
+                Endpoint::Listener => listener_select_proto(raw, [protocol]).await,
             }
             .map_err(io::Error::other)?;
             session(stream, self.remote, self.local).await
