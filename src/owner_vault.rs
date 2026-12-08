@@ -149,6 +149,8 @@ enum Mode {
     Verify,
     Register,
     VerifyRegistered,
+    SealPayload,
+    OpenPayload,
     PrepareRotation,
     VerifyPreparedRotation,
     StageRotationData,
@@ -167,6 +169,19 @@ pub(super) fn run(args: impl Iterator<Item = OsString>, create: bool) -> Result<
 
 pub(super) fn run_registered(args: impl Iterator<Item = OsString>, register: bool) -> Result<(), &'static str> {
     run_mode(args, if register { Mode::Register } else { Mode::VerifyRegistered })
+}
+
+const PAYLOAD_USAGE: &str = "seal-owner-payload or open-owner-payload <verify-registered-key arguments> --record-id <64 hex> [--expect-record-hash <64 hex> (required for open only)] --source <private-file> --output <new-private-file>";
+
+struct PayloadArgs {
+    record_id: [u8; 32],
+    expected_record_hash: Option<[u8; 32]>,
+    source: OsString,
+    output: OsString,
+}
+
+pub(super) fn run_payload(args: impl Iterator<Item = OsString>, seal: bool) -> Result<(), &'static str> {
+    run_mode(args, if seal { Mode::SealPayload } else { Mode::OpenPayload })
 }
 
 pub(super) fn run_rotation(args: impl Iterator<Item = OsString>, prepare: bool) -> Result<(), &'static str> {
@@ -445,6 +460,7 @@ fn rotation_inventory(
 
 fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
     let create = mode == Mode::Create;
+    let payload_mode = matches!(mode, Mode::SealPayload | Mode::OpenPayload);
     let decision_mode = matches!(mode, Mode::SelectRotation | Mode::VerifyRotationDecision | Mode::RequestReplicaReadiness | Mode::CollectReplicaReadiness | Mode::VerifyReadinessAggregate);
     let inventory_mode = decision_mode || matches!(mode, Mode::SignRotationInventory | Mode::VerifyRotationInventory);
     let rotation = inventory_mode || matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation | Mode::StageRotationData);
@@ -475,10 +491,10 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
     let expected_hash = if create {
         None
     } else {
-        let flag = if mode == Mode::VerifyRegistered || rotation { "--expect-checkpoint-hash" } else { "--expect-envelope-hash" };
+        let flag = if mode == Mode::VerifyRegistered || rotation || payload_mode { "--expect-checkpoint-hash" } else { "--expect-envelope-hash" };
         Some(hex_field::<32>(&option(&mut args, flag)?)?)
     };
-    let registry_path = if matches!(mode, Mode::Register | Mode::VerifyRegistered) || rotation {
+    let registry_path = if matches!(mode, Mode::Register | Mode::VerifyRegistered) || rotation || payload_mode {
         if args.next().as_deref() != Some(std::ffi::OsStr::new("--registry")) {
             return Err(USAGE);
         }
@@ -488,6 +504,21 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
     };
     let freshness_path = if registry_path.is_some() {
         Some(path_option(&mut args, "--freshness")?)
+    } else { None };
+    let payload_args = if payload_mode {
+        let record_id = hex_field::<32>(&option(&mut args, "--record-id").map_err(|_| PAYLOAD_USAGE)?)?;
+        if record_id == [0; 32] {
+            return Err("payload record ID must be nonzero");
+        }
+        let expected_record_hash = if mode == Mode::OpenPayload {
+            Some(hex_field::<32>(&option(&mut args, "--expect-record-hash").map_err(|_| PAYLOAD_USAGE)?)?)
+        } else { None };
+        Some(PayloadArgs {
+            record_id,
+            expected_record_hash,
+            source: path_option(&mut args, "--source").map_err(|_| PAYLOAD_USAGE)?,
+            output: path_option(&mut args, "--output").map_err(|_| PAYLOAD_USAGE)?,
+        })
     } else { None };
     let prepared_path = if rotation {
         checked_authority_epoch(epoch + 1)?;
@@ -623,7 +654,7 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
         println!("Keep the workload context, epoch and hash in an independently trusted record.");
     } else {
         let expected_hash = expected_hash.ok_or("verification requires a trusted hash")?;
-        let envelope_hash = if mode == Mode::VerifyRegistered {
+        let envelope_hash = if mode == Mode::VerifyRegistered || payload_mode {
             let registry = Path::new(registry_path.as_ref().ok_or(USAGE)?);
             let checkpoint = KeyCheckpoint::load_pinned(
                 registry, &fingerprint, workload_id, checked_authority_epoch(epoch)?, &expected_hash,
@@ -638,6 +669,39 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
         };
         let envelope = load_pinned_envelope(path, &envelope_hash)?;
         let (phrase, passphrase) = super::recovery_input()?;
+        if let Some(payload) = payload_args {
+            let authority = descriptor.derive_workload_authority(
+                &phrase, &passphrase, workload_id, checked_authority_epoch(epoch)?,
+            )?;
+            let envelope = envelope.verify(&authority)?;
+            let data_context = crate::owner_data::DataContext {
+                workload_id,
+                epoch,
+                profile,
+                manifest_hash,
+                kind: crate::owner_data::DataKind::Payload,
+                sequence: 0,
+                record_id: payload.record_id,
+                envelope_hash,
+            };
+            let hash = descriptor.with_owner_encryption_key(&phrase, &passphrase, |owner| {
+                let key = envelope.open(owner, workload_id, epoch, profile, manifest_hash)?;
+                crate::owner_data::transform_payload_file(
+                    &key, data_context, Path::new(&payload.source), Path::new(&payload.output),
+                    payload.expected_record_hash.as_ref(),
+                )
+            })??;
+            drop(phrase);
+            drop(passphrase);
+            if mode == Mode::SealPayload {
+                println!("Owner payload encrypted locally. No deployment or key release.");
+                println!("DHDR v1 record BLAKE3 hash: {}", hex::encode(hash));
+                println!("Keep the exact record hash and context in an independently trusted record.");
+            } else {
+                println!("Pinned owner payload decrypted to a new private file. No deployment.");
+            }
+            return Ok(());
+        }
         verify_envelope(&descriptor, &phrase, &passphrase, &envelope, context, epoch)?;
         drop(phrase);
         drop(passphrase);

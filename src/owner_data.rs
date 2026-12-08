@@ -126,6 +126,81 @@ pub(super) fn open(
     Ok(Zeroizing::new(plain))
 }
 
+// Read at most limit + 1 bytes from a checked private regular file. The
+// fixed-size zeroizing buffer avoids growth/reallocation of plaintext.
+fn read_private_bounded(path: &std::path::Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    use std::io::Read;
+    let mut file = crate::owner_file_access::open_regular(path, true)?;
+    let mut bytes = Zeroizing::new(vec![0u8; limit + 1]);
+    let mut used = 0;
+    while used < bytes.len() {
+        match file.read(&mut bytes[used..]) {
+            Ok(0) => break,
+            Ok(count) => used += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("cannot read private owner payload file"),
+        }
+    }
+    if used > limit {
+        return Err("owner payload file exceeds size limit");
+    }
+    bytes.truncate(used);
+    Ok(bytes)
+}
+
+/// Experimental owner-local payload I/O. None means seal; Some requires an
+/// independently trusted exact ciphertext hash before AEAD opening. Both
+/// paths publish only to a new private file. This is not a network protocol,
+/// a workload activation, a key release, or a freshness transaction.
+pub(super) fn transform_payload_file(
+    key: &WorkloadKeyMaterial,
+    context: DataContext,
+    source: &std::path::Path,
+    output: &std::path::Path,
+    expected_record_hash: Option<&[u8; 32]>,
+) -> Result<[u8; 32], &'static str> {
+    if context.kind != DataKind::Payload || context.sequence != 0 {
+        return Err("owner payload command requires payload kind and sequence zero");
+    }
+    // Check context and the destination before reading secret material.
+    context.encode(key)?;
+    let _parent = crate::owner_file_access::check_private_parent(output)?;
+    match std::fs::symlink_metadata(output) {
+        Ok(_) => return Err("owner payload destination already exists"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("cannot inspect owner payload destination"),
+    }
+    // Preflight is not the no-clobber guarantee; publication below is.
+    match expected_record_hash {
+        None => {
+            let plaintext = read_private_bounded(source, MAX_PLAINTEXT)?;
+            let record = seal(key, context, plaintext.as_slice())?;
+            let verified = open(key, context, &record)?;
+            if verified.as_slice() != plaintext.as_slice() {
+                return Err("owner payload self-check failed");
+            }
+            drop(verified);
+            drop(plaintext);
+            let hash = *blake3::hash(&record).as_bytes();
+            crate::owner_file_access::publish_new_private(output, &record)?;
+            Ok(hash)
+        }
+        Some(expected) => {
+            let record = read_private_bounded(source, MAX_RECORD)?;
+            let hash = *blake3::hash(record.as_slice()).as_bytes();
+            if &hash != expected {
+                return Err("owner payload does not match the trusted record hash");
+            }
+            let plaintext = open(key, context, record.as_slice())?;
+            // Authentication is complete before writing any plaintext.
+            // The private publication helper can retain an orphan on failure;
+            // in this branch such a temporary file contains PLAINTEXT.
+            crate::owner_file_access::publish_new_private(output, plaintext.as_slice())?;
+            Ok(hash)
+        }
+    }
+}
+
 /// Re-encrypt a single independently pinned record. The current record and
 /// current key are borrowed, never altered. Logical record identity and
 /// sequence stay unchanged; the new epoch and envelope pin are bound in AAD.
@@ -206,5 +281,64 @@ mod tests {
         assert!(stage(&old, &next, c, [5;32], &pin, &alternative).is_err());
         assert!(stage(&old, &old, c, [5;32], &pin, &bytes).is_err());
         assert!(stage(&old, &next, c, c.envelope_hash, &pin, &bytes).is_err());
+    }
+
+    #[test]
+    fn owner_payload_file_round_trip_and_no_overwrite() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let source = dir.path().join("source.wasm");
+        let sealed = dir.path().join("payload.dhdr");
+        let restored = dir.path().join("restored.wasm");
+        let (key, c) = context();
+        let c = DataContext { kind: DataKind::Payload, sequence: 0, ..c };
+        let wasm = b"\0asm\x01\0\0\0";
+        crate::owner_file_access::publish_new_private(&source, wasm).unwrap();
+        let pin = transform_payload_file(&key, c, &source, &sealed, None).unwrap();
+        let saved = std::fs::read(&sealed).unwrap();
+        assert_eq!(pin, *blake3::hash(&saved).as_bytes());
+        assert_ne!(saved.as_slice(), wasm);
+        assert!(transform_payload_file(&key, c, &source, &sealed, None).is_err());
+        assert!(transform_payload_file(&key, c, &sealed, &source, Some(&pin)).is_err());
+        assert_eq!(std::fs::read(&sealed).unwrap(), saved);
+        assert_eq!(std::fs::read(&source).unwrap(), wasm);
+        assert_eq!(transform_payload_file(&key, c, &sealed, &restored, Some(&pin)).unwrap(), pin);
+        assert_eq!(std::fs::read(&restored).unwrap(), wasm);
+    }
+
+    #[test]
+    fn owner_payload_rejects_bad_pin_tampering_and_wrong_context_without_output() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let source = dir.path().join("source.wasm");
+        let sealed = dir.path().join("payload.dhdr");
+        let changed = dir.path().join("changed.dhdr");
+        let restored = dir.path().join("restored.wasm");
+        let (key, c) = context();
+        let c = DataContext { kind: DataKind::Payload, sequence: 0, ..c };
+        crate::owner_file_access::publish_new_private(&source, b"test payload").unwrap();
+        let pin = transform_payload_file(&key, c, &source, &sealed, None).unwrap();
+        let mut wrong_pin = pin;
+        wrong_pin[0] ^= 1;
+        assert!(transform_payload_file(&key, c, &sealed, &restored, Some(&wrong_pin)).is_err());
+        let wrong_context = DataContext { record_id: [9; 32], ..c };
+        assert!(transform_payload_file(&key, wrong_context, &sealed, &restored, Some(&pin)).is_err());
+        let wrong_key = WorkloadKeyMaterial::generate(c.workload_id).unwrap();
+        assert!(transform_payload_file(&wrong_key, c, &sealed, &restored, Some(&pin)).is_err());
+        let mut bytes = std::fs::read(&sealed).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        crate::owner_file_access::publish_new_private(&changed, &bytes).unwrap();
+        let changed_hash = *blake3::hash(&bytes).as_bytes();
+        assert!(transform_payload_file(&key, c, &changed, &restored, Some(&changed_hash)).is_err());
+        assert!(!restored.exists());
+    }
+
+    #[test]
+    fn private_payload_read_is_bounded_even_at_the_exact_limit() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let exact = dir.path().join("exact.bin");
+        let large = dir.path().join("large.bin");
+        crate::owner_file_access::publish_new_private(&exact, b"12345678").unwrap();
+        crate::owner_file_access::publish_new_private(&large, b"123456789").unwrap();
+        assert_eq!(read_private_bounded(&exact, 8).unwrap().as_slice(), b"12345678");
+        assert!(read_private_bounded(&large, 8).is_err());
     }
 }

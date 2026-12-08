@@ -143,3 +143,25 @@ fn rotation_selection_requires_independent_signed_report_pin() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--expect-report-hash"));
 }
+
+#[test]
+fn owner_payload_open_requires_an_independent_record_hash_before_opening_files() {
+    let output = Command::new(env!("CARGO_BIN_EXE_dh-owner"))
+        .args([
+            "open-owner-payload", "missing.dhti", "missing.dhwe",
+            "--expect-fingerprint", "2353934ce7d0bd324c744bf846b369f4",
+            "--workload-id",
+            "0101010101010101010101010101010101010101010101010101010101010101",
+            "--profile", "standard", "--manifest-hash",
+            "0202020202020202020202020202020202020202020202020202020202020202",
+            "--epoch", "1", "--expect-checkpoint-hash",
+            "0303030303030303030303030303030303030303030303030303030303030303",
+            "--registry", "missing-registry", "--freshness", "missing-journal",
+            "--record-id",
+            "0404040404040404040404040404040404040404040404040404040404040404",
+            "--source", "missing.dhdr", "--output", "new.wasm",
+        ]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--expect-record-hash"));
+}
