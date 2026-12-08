@@ -56,6 +56,11 @@ impl Scope{
             manifest:ticket.policy.manifest,envelope:ticket.policy.envelope,authority,client,host:a.receiver})
     }
 
+    pub(super) fn record_len(&self)->u32{self.record_len}
+    pub(super) fn check_peers(&self,client:&PeerId,host:&PeerId)->Result<(),&'static str>{
+        if client!=&self.client || host!=&self.host{return Err("fetch authenticated peers differ from approval");}
+        Ok(())
+    }
     pub(super) fn workload(&self)->&[u8;32]{&self.workload}
     pub(super) fn replica_epoch(&self)->u32{self.replica_epoch}
 

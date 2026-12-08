@@ -27,6 +27,7 @@ mod replica_session;
 mod replica_receipt;
 mod replica_lab;
 mod replica_fetch_auth;
+mod replica_fetch_session;
 mod owner_readiness_quorum;
 mod signed_owner_envelope;
 mod owner_file_access;
