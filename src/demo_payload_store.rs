@@ -32,7 +32,7 @@ fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn init(root: &Path) -> Result<(), &'static str> {
+pub(super) fn init(root: &Path) -> Result<(), &'static str> {
     // Existing directories are never adopted or repaired.
     init_private_directory(root)?;
     publish_new_private(&root.join(MARKER_NAME), MARKER)?;

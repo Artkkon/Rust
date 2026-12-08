@@ -112,7 +112,7 @@ impl Scope {
     /// The caller must pass the exact ciphertext bytes used for storage or
     /// return. The digest covers the entire header including profile,
     /// manifest, record ID and envelope pin. The owner still verifies AEAD.
-    fn check_payload(&self, bytes: &[u8]) -> Result<(), &'static str> {
+    pub(super) fn check_payload(&self, bytes: &[u8]) -> Result<(), &'static str> {
         if bytes.len() != self.record_len as usize
             || blake3::hash(bytes).as_bytes() != &self.record_hash
         {
