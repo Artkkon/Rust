@@ -9,7 +9,7 @@ use std::{io, path::Path};
 
 pub(super) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>)
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use crate::demo_payload_transport::{bounded, hex_field, Approval, Listener, EXCHANGE};
+    use crate::demo_payload_transport::{bounded, hex_field, parse_lan_ip, Approval, Listener, EXCHANGE};
     use libp2p::identity::Keypair;
     let root = std::path::PathBuf::from(args.next().ok_or("missing private demo store")?);
     let mut next = || args.next().and_then(|v| v.into_string().ok()).ok_or("missing DHPF host argument");
@@ -17,12 +17,26 @@ pub(super) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>)
     let client = next()?.parse()?;
     let authority = hex_field(&next()?)?;
     let approval = Approval::parse(&mut args)?;
-    if args.next().is_some() { return Err("unexpected DHPF host argument".into()); }
+    let (bind_ip, client_ip) = match args.next() {
+        None => (std::net::Ipv4Addr::LOCALHOST, std::net::Ipv4Addr::LOCALHOST),
+        Some(flag) if flag == "--lan-ip" => {
+            let ip = parse_lan_ip(&args.next().and_then(|v| v.into_string().ok()).ok_or("missing DHPF LAN bind IP")?)?;
+            if args.next().as_deref() != Some(std::ffi::OsStr::new("--client-ip")) {
+                return Err("DHPF LAN requires --client-ip".into());
+            }
+            let client_ip = parse_lan_ip(&args.next().and_then(|v| v.into_string().ok()).ok_or("missing DHPF client IP")?)?;
+            if args.next().is_some() || port == 0 {
+                return Err("invalid DHPF LAN host arguments".into());
+            }
+            (ip, client_ip)
+        }
+        _ => return Err("unexpected DHPF host argument".into()),
+    };
     let host_key = Keypair::generate_ed25519();
     let host = host_key.public().to_peer_id();
     let scope = approval.scope(client, host);
-    let listener = Listener::bind(&host_key, port).await?;
-    println!("DHPF listening on 127.0.0.1:{}; host PeerId {host}", listener.port);
+    let listener = Listener::bind_at(&host_key, port, bind_ip, client_ip).await?;
+    println!("DHPF listening on {bind_ip}:{}; host PeerId {host}", listener.port);
     bounded(EXCHANGE, serve_one(listener, &root, scope, authority)).await?;
     Ok(())
 }

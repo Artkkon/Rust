@@ -1,7 +1,7 @@
 //! Owner-only entry point. User interaction and key derivation finish before dialing.
 use crate::{
     demo_payload_auth::Operation,
-    demo_payload_transport::{hex_field, transfer, Approval},
+    demo_payload_transport::{hex_field, parse_lan_ip, transfer_at, Approval},
     owner_key_registry::KeyCheckpoint,
     signed_owner_envelope::SignedOwnerEnvelope,
     tenant_identity::WorkloadId,
@@ -115,6 +115,13 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         epoch: approval.epoch,
         checkpoint_hash,
     };
+    let host_ip = match args.next() {
+        None => std::net::Ipv4Addr::LOCALHOST,
+        Some(flag) if flag == "--lan-ip" => parse_lan_ip(
+            &args.next().and_then(|v| v.into_string().ok()).ok_or("missing DHPF LAN host IP")?
+        )?,
+        _ => return Err("unexpected DHPF owner argument"),
+    };
     if args.next().is_some() || port == 0 {
         return Err("invalid DHPF transfer arguments");
     }
@@ -169,8 +176,9 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         .build()
         .map_err(|_| "cannot start DHPF owner runtime")?;
     let response = runtime
-        .block_on(transfer(
+        .block_on(transfer_at(
             &key,
+            host_ip,
             port,
             scope,
             input.as_ref().map(|b| b.as_slice()),
