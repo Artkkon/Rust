@@ -225,7 +225,7 @@ mod tests {
         let envelope = SignedOwnerEnvelope::sign(wrapped, &signer);
         publish_new_private(&path, &envelope.to_bytes()).unwrap();
         let hash = *blake3::hash(&envelope.to_bytes()).as_bytes();
-        let fingerprint = owner.fingerprint();
+        let fingerprint = *owner.fingerprint();
         let checkpoint = KeyCheckpoint::initial(fingerprint, workload, hash).unwrap();
         checkpoint.publish_initial(&registry).unwrap();
         checkpoint.enroll_freshness(&journal).unwrap();
