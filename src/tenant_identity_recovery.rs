@@ -503,6 +503,25 @@ impl ReplicationAuthorizationSigner {
         crate::replica_transition::issue(old, next, next_bytes, &self.key, &next_signer.key)
     }
 
+    /// Authorize an exact immutable payload transfer using the scoped
+    /// replication key. The owner supplies the independently current head.
+    pub(super) fn issue_replica_operation(
+        &self,
+        head: &crate::replica_operation::Head,
+        membership: &crate::replica_membership::VerifiedMembership,
+        input: &crate::replica_operation::Transfer<'_>,
+        now: u64,
+        expires: u64,
+    ) -> Result<Vec<u8>, &'static str> {
+        let context = membership.context();
+        if self.workload_id.as_bytes() != &context.workload
+            || self.replica_epoch != context.replica_epoch
+        {
+            return Err("replica operation differs from derived signer scope");
+        }
+        crate::replica_operation::issue(head, membership, input, now, expires, &self.key)
+    }
+
     /// Issue grants only for a verified, independently pinned roster and
     /// its approved member/permission. No arbitrary membership hash input.
     pub(super) fn issue_replica_grant(
@@ -1037,4 +1056,38 @@ fn recovered_replication_signers_prepare_exact_successor() {
     assert_eq!(crate::replica_transition::verify(&old,&package).unwrap().hash(),next.hash());
     assert!(a.prepare_replica_transition(&old,&next,&new_bytes,&a).is_err());
     assert!(b.prepare_replica_transition(&old,&next,&new_bytes,&b).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_replication_signer_authorizes_exact_payload_transfer() {
+    use crate::replica_membership::{Context,Member,VerifiedMembership};
+    use crate::replica_grant::Permission;
+    use crate::replica_operation::{self,Head,Policy,Transfer};
+    use libp2p::identity::Keypair;
+    let phrase=RecoveryPhrase::generate().unwrap();
+    let passphrase=RecoveryPassphrase::empty();
+    let owner=TenantRecoveryBundleV2::create(&phrase,&passphrase,0).unwrap();
+    let workload=WorkloadId::from_bytes([7;32]);
+    let signer=owner.derive_replication_authority(&phrase,&passphrase,workload,1).unwrap();
+    let wrong=owner.derive_replication_authority(&phrase,&passphrase,workload,2).unwrap();
+    let receiver=Keypair::generate_ed25519().public().to_peer_id();
+    let sender=Keypair::generate_ed25519().public().to_peer_id();
+    let context=Context {workload:[7;32],key_epoch:1,replica_epoch:1};
+    let bytes=signer.issue_replica_membership(&context,&[Member {peer:receiver,store:true,catch_up:false}]).unwrap();
+    let membership=VerifiedMembership::verify(&bytes,context,blake3::hash(&bytes).as_bytes(),&signer.public_key()).unwrap();
+    let grant=signer.issue_replica_grant(&membership,&receiver,Permission::Store,100,200).unwrap();
+    let head=Head::initial(&membership,receiver,Policy {profile:0,manifest:[2;32],envelope:[3;32]}).unwrap();
+    let mut record=vec![0;crate::dhdr_format::HEADER_LEN+16];
+    record[..6].copy_from_slice(crate::dhdr_format::MAGIC);
+    record[6..38].fill(7);
+    record[38..46].copy_from_slice(&1u64.to_be_bytes());
+    record[47..79].fill(2);
+    record[79]=1;
+    record[88..120].fill(4);
+    record[120..152].fill(3);
+    let input=Transfer {sender:&sender,permission:Permission::Store,grant:&grant,record:&record};
+    let operation=signer.issue_replica_operation(&head,&membership,&input,110,150).unwrap();
+    assert_eq!(replica_operation::verify(&head,&membership,&input,&receiver,120,&operation).unwrap().sequence(),1);
+    assert!(wrong.issue_replica_operation(&head,&membership,&input,110,150).is_err());
 }
