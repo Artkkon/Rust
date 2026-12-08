@@ -3,6 +3,7 @@
 //! supplies an independently trusted exact record hash for each operation.
 use crate::dhdr_format::{validate_payload, HEADER_LEN, MAX_RECORD};
 use crate::process_lock::ProcessLock;
+use crate::demo_payload_auth::{AuthorizedRequest, Operation};
 use crate::owner_file_access::{init_private_directory, open_regular, publish_new_private};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -110,13 +111,47 @@ fn measure(root: &Path) -> Result<Usage, &'static str> {
     Ok(usage)
 }
 
-fn transfer(root: &Path, file: &Path, pin: &[u8; 32], store: bool) -> Result<(), &'static str> {
-    let slot = record_path(root, pin)?;
-    let _lock = ProcessLock::acquire(&root.join(LOCK_NAME))
-        .map_err(|_| "cannot acquire exclusive demo store lock")?;
-    // Recheck the marker after acquiring the lock.
+// Both local CLI copies and the authorization adapter use the same lock
+// and quota. The root must be selected by trusted local configuration.
+fn lock_store(root: &Path, pin: &[u8; 32]) -> Result<(ProcessLock, PathBuf, Usage), &'static str> {
     record_path(root, pin)?;
+    let lock = ProcessLock::acquire(&root.join(LOCK_NAME))
+        .map_err(|_| "cannot acquire exclusive demo store lock")?;
+    let slot = record_path(root, pin)?;
     let usage = measure(root)?;
+    Ok((lock, slot, usage))
+}
+
+/// The future remote adapter can pass only a verified one-shot token and
+/// bounded record bytes, never a remote-selected filesystem path.
+/// This consumes the token even if publication fails.
+pub(super) fn authorized_store(
+    root: &Path, token: AuthorizedRequest, bytes: &[u8],
+) -> Result<(), &'static str> {
+    let pin = token.record_hash(Operation::Store)?;
+    if bytes.len() > MAX_RECORD {
+        return Err("demo file exceeds size limit");
+    }
+    let (_lock, slot, usage) = lock_store(root, &pin)?;
+    usage.check_add(bytes.len() as u64)?;
+    token.check(Operation::Store, bytes)?;
+    publish_new_private(&slot, bytes)
+}
+
+/// Read an exact pinned record only under a valid fetch token. The returned
+/// bytes are the same buffer checked against the signature scope.
+pub(super) fn authorized_fetch(
+    root: &Path, token: AuthorizedRequest,
+) -> Result<Vec<u8>, &'static str> {
+    let pin = token.record_hash(Operation::Fetch)?;
+    let (_lock, slot, _usage) = lock_store(root, &pin)?;
+    let bytes = load_record(&slot, &pin)?;
+    token.check(Operation::Fetch, &bytes)?;
+    Ok(bytes)
+}
+
+fn transfer(root: &Path, file: &Path, pin: &[u8; 32], store: bool) -> Result<(), &'static str> {
+    let (_lock, slot, usage) = lock_store(root, pin)?;
     let (source, output) = if store { (file, slot.as_path()) } else { (slot.as_path(), file) };
     if !store {
         let _parent = crate::owner_file_access::check_private_parent(output)?;
@@ -316,5 +351,96 @@ mod tests {
         assert!(transfer(&root, &output, &pin, false).is_err());
         assert!(!output.exists());
         assert!(orphan.exists());
+    }
+
+    // These fixtures exercise signed authorization plus actual filesystem I/O.
+    // They intentionally do not claim that synthetic DHDR tags authenticate.
+    fn authorized(bytes: &[u8], operation: Operation) -> AuthorizedRequest {
+        use crate::demo_payload_auth::{PendingRequest, Scope};
+        use ed25519_dalek::{Signer, SigningKey};
+        use libp2p::{identity::Keypair, PeerId};
+        use rand::rngs::OsRng;
+        let key = SigningKey::generate(&mut OsRng);
+        let scope = Scope {
+            operation,
+            workload_id: [1; 32],
+            key_epoch: 1,
+            record_hash: *blake3::hash(bytes).as_bytes(),
+            record_len: bytes.len() as u32,
+            client: PeerId::from(Keypair::generate_ed25519().public()),
+            host: PeerId::from(Keypair::generate_ed25519().public()),
+            challenge: [0; 32],
+        };
+        let mut pending = PendingRequest::issue(scope, key.verifying_key().as_bytes()).unwrap();
+        let scope = pending.scope().clone();
+        let signature = key.sign(&scope.transcript().unwrap()).to_bytes();
+        pending.authorize(&scope.client, &scope.host, &scope, &signature).unwrap()
+    }
+
+    fn scoped_record() -> Vec<u8> {
+        let mut bytes = framed();
+        bytes[6..38].fill(1);
+        bytes
+    }
+
+    #[test]
+    fn signed_store_and_fetch_preserve_exact_bytes_and_no_clobber() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let root = dir.path().join("demo");
+        init(&root).unwrap();
+        let bytes = scoped_record();
+        authorized_store(&root, authorized(&bytes, Operation::Store), &bytes).unwrap();
+        assert!(authorized_store(&root, authorized(&bytes, Operation::Store), &bytes).is_err());
+        let returned = authorized_fetch(&root, authorized(&bytes, Operation::Fetch)).unwrap();
+        assert_eq!(returned, bytes);
+    }
+
+    #[test]
+    fn signed_adapter_rejects_wrong_operation_and_tampered_bytes() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let root = dir.path().join("demo");
+        init(&root).unwrap();
+        let bytes = scoped_record();
+        assert!(authorized_store(&root, authorized(&bytes, Operation::Fetch), &bytes).is_err());
+        let mut altered = bytes.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        assert!(authorized_store(&root, authorized(&bytes, Operation::Store), &altered).is_err());
+        let wrong_scope = framed(); // zero workload ID differs from approved scope
+        assert!(authorized_store(&root, authorized(&wrong_scope, Operation::Store), &wrong_scope).is_err());
+        let pin = *blake3::hash(&bytes).as_bytes();
+        let slot = record_path(&root, &pin).unwrap();
+        assert!(!slot.exists());
+        authorized_store(&root, authorized(&bytes, Operation::Store), &bytes).unwrap();
+        assert!(authorized_fetch(&root, authorized(&bytes, Operation::Store)).is_err());
+        std::fs::write(&slot, altered).unwrap();
+        assert!(authorized_fetch(&root, authorized(&bytes, Operation::Fetch)).is_err());
+    }
+
+    #[test]
+    fn signed_adapter_obeys_same_lock_and_quota_as_local_cli() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let root = dir.path().join("demo");
+        init(&root).unwrap();
+        let bytes = scoped_record();
+        let lock = ProcessLock::acquire(&root.join(LOCK_NAME)).unwrap();
+        assert!(authorized_store(&root, authorized(&bytes, Operation::Store), &bytes).is_err());
+        drop(lock);
+        for i in 0..MAX_RECORDS {
+            let mut item = bytes.clone();
+            *item.last_mut().unwrap() = i as u8;
+            let source = dir.path().join(format!("local-{i}.dhdr"));
+            publish_new_private(&source, &item).unwrap();
+            let pin = *blake3::hash(&item).as_bytes();
+            transfer(&root, &source, &pin, true).unwrap();
+        }
+        let mut extra = bytes.clone();
+        *extra.last_mut().unwrap() = 0xff;
+        assert_eq!(
+            authorized_store(&root, authorized(&extra, Operation::Store), &extra),
+            Err("offline demo store quota exceeded")
+        );
+        let mut first = bytes;
+        *first.last_mut().unwrap() = 0;
+        assert_eq!(authorized_fetch(&root, authorized(&first, Operation::Fetch)).unwrap(), first);
     }
 }

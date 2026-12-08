@@ -133,7 +133,7 @@ impl PendingRequest {
             &Signature::from_bytes(signature),
         ).map_err(|_| "invalid demo workload authority signature")?;
         self.consumed = true;
-        Ok(AuthorizedRequest { scope: self.scope.clone() })
+        Ok(AuthorizedRequest { scope: self.scope.clone(), deadline: self.deadline })
     }
 }
 
@@ -141,14 +141,27 @@ impl PendingRequest {
 /// Consuming this token is not a storage transaction or a success receipt.
 pub(super) struct AuthorizedRequest {
     scope: Scope,
+    deadline: Instant,
 }
 
 impl AuthorizedRequest {
-    pub(super) fn check(self, operation: Operation, bytes: &[u8]) -> Result<(), &'static str> {
+    /// A short-lived token is not an unlimited lease. Check before accessing
+    /// storage and again after validating the exact record.
+    pub(super) fn record_hash(&self, operation: Operation) -> Result<[u8; 32], &'static str> {
+        if Instant::now() >= self.deadline {
+            return Err("demo authorization expired");
+        }
         if operation != self.scope.operation {
             return Err("wrong authorized demo operation");
         }
-        self.scope.check_payload(bytes)
+        Ok(self.scope.record_hash)
+    }
+
+    pub(super) fn check(self, operation: Operation, bytes: &[u8]) -> Result<(), &'static str> {
+        self.record_hash(operation)?;
+        self.scope.check_payload(bytes)?;
+        self.record_hash(operation)?;
+        Ok(())
     }
 }
 
@@ -260,5 +273,17 @@ mod tests {
         let mut weak = [0; 32];
         weak[0] = 1;
         assert!(PendingRequest::issue(scope, &weak).is_err());
+    }
+
+    #[test]
+    fn issued_authorization_token_expires_before_use() {
+        let (bytes, scope, key) = fixture();
+        let mut pending = PendingRequest::issue(scope, key.verifying_key().as_bytes()).unwrap();
+        let scope = pending.scope().clone();
+        let signature = key.sign(&scope.transcript().unwrap()).to_bytes();
+        let mut token = pending.authorize(&scope.client, &scope.host, &scope, &signature).unwrap();
+        token.deadline = Instant::now();
+        assert!(token.record_hash(Operation::Store).is_err());
+        assert!(token.check(Operation::Store, &bytes).is_err());
     }
 }
