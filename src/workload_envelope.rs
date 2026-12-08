@@ -84,6 +84,12 @@ pub struct OwnerWrappedWorkloadKey {
 }
 
 impl OwnerWrappedWorkloadKey {
+    /// Public context only; callers must authenticate the signed envelope
+    /// before treating these fields as an owner-approved context.
+    pub(crate) fn context(&self) -> (WorkloadId, u64, PrivacyProfile, [u8; 32]) {
+        (self.workload_id, self.key_epoch, self.privacy_profile, self.manifest_hash)
+    }
+
     pub fn seal(
         key: &WorkloadKeyMaterial,
         owner_public_key: &[u8; 32],

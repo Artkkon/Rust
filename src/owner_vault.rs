@@ -56,7 +56,7 @@ fn save_new_envelope(path: &Path, envelope: &SignedOwnerEnvelope) -> Result<(), 
     crate::owner_file_access::publish_new_private(path, &envelope.to_bytes())
 }
 
-fn load_pinned_envelope(
+pub(super) fn load_pinned_envelope(
     path: &Path,
     expected_hash: &[u8; 32],
 ) -> Result<SignedOwnerEnvelope, &'static str> {

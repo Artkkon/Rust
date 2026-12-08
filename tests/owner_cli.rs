@@ -165,3 +165,19 @@ fn owner_payload_open_requires_an_independent_record_hash_before_opening_files()
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--expect-record-hash"));
 }
+
+#[test]
+fn demo_transfer_requires_checkpoint_before_opening_files_or_prompting() {
+    let output = Command::new(env!("CARGO_BIN_EXE_dh-owner"))
+        .args([
+            "demo-dhpf-transfer", "missing.dhti", "2353934ce7d0bd324c744bf846b369f4",
+            "19001", "fetch",
+            "0101010101010101010101010101010101010101010101010101010101010101",
+            "1", "0202020202020202020202020202020202020202020202020202020202020202",
+            "216", "missing.dhdr",
+        ])
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--expect-checkpoint-hash"));
+}
