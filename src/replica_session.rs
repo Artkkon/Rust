@@ -8,10 +8,10 @@ use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::PeerId;
 use std::io;
 
-pub(super) const PROTOCOL: &str = "/decentralhost/demo/dhrp/1.0.0";
-const MAGIC: &[u8;6] = b"DHRP\x00\x01";
-pub(super) const READY: &[u8;6] = b"DHRE\x00\x01";
-const ACK: &[u8;6] = b"DHAK\x00\x01";
+pub(super) const PROTOCOL: &str = "/decentralhost/demo/dhrp/2.0.0";
+const MAGIC: &[u8;6] = b"DHRP\x00\x02";
+pub(super) const READY: &[u8;6] = b"DHRE\x00\x02";
+use crate::replica_receipt::{self,Scope as ReceiptScope,LEN as RECEIPT_LEN};
 
 #[derive(Clone, Copy)]
 pub(super) struct Approval {
@@ -50,12 +50,23 @@ impl Approval {
         }
         Ok(())
     }
-    pub(super) fn ack(&self)->[u8;46] {
-        let mut bytes=[0;46];
-        bytes[..6].copy_from_slice(ACK);
-        bytes[6..14].copy_from_slice(&self.sequence.to_be_bytes());
-        bytes[14..].copy_from_slice(&self.operation_hash);
-        bytes
+    /// Derive receipt expectations from the exact locally pinned DHOP,
+    /// not from any received receipt field. Full authorization remains in
+    /// the journal append (or the owner's independent operation checks).
+    pub(super) fn receipt_scope(&self,op:&[u8],grant:&[u8])->io::Result<ReceiptScope>{
+        self.validate()?;
+        self.check_control(op,grant)?;
+        if !op.starts_with(b"DHOP\x00\x01") || op[135..167]!=self.grant_hash {
+            return Err(invalid("invalid receipt operation context"));
+        }
+        Ok(ReceiptScope{
+            workload:op[6..38].try_into().unwrap(),
+            key_epoch:u32::from_be_bytes(op[38..42].try_into().unwrap()),
+            replica_epoch:u32::from_be_bytes(op[42..46].try_into().unwrap()),
+            membership:op[46..78].try_into().unwrap(),
+            sequence:self.sequence,permission:self.permission,operation:self.operation_hash,
+            grant:self.grant_hash,record:self.record_hash,record_len:self.record_len,replica:self.receiver,
+        })
     }
 }
 
@@ -86,33 +97,34 @@ pub(super) async fn read_control<S:AsyncRead+Unpin>(s:&mut S,a:&Approval)->io::R
 }
 
 /// Sender uses independently approved operation, grant and exact bytes.
-/// The acknowledgement is channel-authenticated, NOT a signed durable receipt.
+/// The receipt is independently verifiable against the approved node and operation.
 pub(super) async fn client<S:AsyncRead+AsyncWrite+Unpin>(
     s:&mut S,a:Approval,remote:PeerId,local:PeerId,op:&[u8],grant:&[u8],record:&[u8],
-)->io::Result<()> {
+)->io::Result<[u8;RECEIPT_LEN]> {
     tokio::time::timeout(SESSION_LIMIT,async {
         a.validate()?;
         if remote!=a.receiver || local!=a.sender {return Err(invalid("replica upload client peer mismatch"));}
-        a.check_control(op,grant)?;a.check_record(record)?;
+        let scope=a.receipt_scope(op,grant)?;a.check_record(record)?;
         write_control(s,op,grant,a.record_len).await?;
         let mut ready=[0;6];s.read_exact(&mut ready).await?;
         if &ready!=READY {return Err(invalid("invalid replica upload ready frame"));}
         s.write_all(record).await?;s.close().await?;
-        let mut ack=[0;46];s.read_exact(&mut ack).await?;
-        if ack!=a.ack() {return Err(invalid("replica upload acknowledgement mismatch"));}
-        expect_eof(s).await
+        let mut receipt=[0;RECEIPT_LEN];s.read_exact(&mut receipt).await?;
+        replica_receipt::verify(&scope,&receipt).map_err(invalid)?;
+        expect_eof(s).await?;
+        Ok(receipt)
     }).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"replica upload client timed out"))?
 }
 
 #[cfg(test)]
 pub(super) async fn raw_upload<S:AsyncRead+AsyncWrite+Unpin>(
     s:&mut S,a:Approval,op:&[u8],grant:&[u8],record:&[u8],extra:bool,
-)->io::Result<()> {
+)->io::Result<[u8;RECEIPT_LEN]> {
     write_control(s,op,grant,a.record_len).await?;
     let mut ready=[0;6];s.read_exact(&mut ready).await?;
     s.write_all(record).await?;
     if extra {s.write_all(&[1]).await?;}
     s.close().await?;
-    let mut ack=[0;46];s.read_exact(&mut ack).await?;
-    Ok(())
+    let mut receipt=[0;RECEIPT_LEN];s.read_exact(&mut receipt).await?;
+    Ok(receipt)
 }

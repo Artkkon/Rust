@@ -5,7 +5,8 @@ use crate::replica_operation::{Head,Transfer};
 use crate::replica_journal;
 use crate::demo_payload_session::{expect_eof,invalid,SESSION_LIMIT};
 use futures::io::{AsyncRead,AsyncReadExt,AsyncWrite,AsyncWriteExt};
-use libp2p::PeerId;
+use libp2p::{identity::Keypair,PeerId};
+use crate::replica_receipt;
 use std::{io,path::PathBuf};
 
 static SESSIONS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(1);
@@ -23,7 +24,7 @@ pub(super) struct Policy {
 /// return current trusted Unix seconds. A cancelled blocking commit may
 /// still finish; no retry or automatic pin recovery is attempted.
 pub(super) async fn serve<S:AsyncRead+AsyncWrite+Unpin>(
-    s:&mut S,p:Policy,remote:PeerId,local:PeerId,clock:fn()->Result<u64,&'static str>,
+    s:&mut S,p:Policy,remote:PeerId,local:PeerId,node_key:&Keypair,clock:fn()->Result<u64,&'static str>,
 )->io::Result<()> {
     tokio::time::timeout(SESSION_LIMIT,async {
         let a=p.approval;
@@ -31,6 +32,8 @@ pub(super) async fn serve<S:AsyncRead+AsyncWrite+Unpin>(
         if remote!=a.sender || local!=a.receiver {return Err(invalid("replica upload server peer mismatch"));}
         let permit=SESSIONS.try_acquire().map_err(|_|invalid("replica upload server busy"))?;
         let (op,grant)=crate::replica_session::read_control(s,&a).await?;
+        let receipt_scope=a.receipt_scope(&op,&grant)?;
+        replica_receipt::check_signer(&receipt_scope,node_key).map_err(invalid)?;
         p.membership.verify_grant(&grant,&local,a.permission,clock().map_err(invalid)?).map_err(invalid)?;
         // The small exact operation/grant pins and the live grant are
         // checked before allocating the bounded payload. Full operation
@@ -49,7 +52,8 @@ pub(super) async fn serve<S:AsyncRead+AsyncWrite+Unpin>(
         if next.sequence()!=a.sequence || next.hash()!=&a.operation_hash {
             return Err(invalid("replica committed head mismatch"));
         }
-        s.write_all(&a.ack()).await?;s.close().await
+        let receipt=replica_receipt::issue(&receipt_scope,node_key).map_err(invalid)?;
+        s.write_all(&receipt).await?;s.close().await
     }).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"replica upload server timed out"))?
 }
 
@@ -61,7 +65,6 @@ mod tests {
     use crate::replica_membership::{self,Context,Member};
     use crate::replica_operation::{self,Policy as PayloadPolicy};
     use ed25519_dalek::SigningKey;
-    use libp2p::identity::Keypair;
     use std::time::Duration;
 
     // Serialize tests using the global experimental session permit.
@@ -96,20 +99,21 @@ mod tests {
             let policy=Policy{root,current:*genesis.hash(),genesis,membership,approval};
             Self{host,sender,policy,op,grant,record}
         }
-        async fn run(&self,key:&Keypair,mode:u8)->(io::Result<()>,io::Result<()>) {
+        async fn run(&self,key:&Keypair,mode:u8)->(io::Result<()>,io::Result<[u8;replica_receipt::LEN]>) {
             let listener=Listener::bind(&self.host,0).await.unwrap();
             let port=listener.port;
             let a=self.policy.approval;
             let p=self.policy.clone();
+            let host=&self.host;
             let server=async move{
                 listener.accept(a.sender).await?.exchange_replica(|mut s,remote,local|async move{
-                    serve(&mut s,p,remote,local,now).await
+                    serve(&mut s,p,remote,local,host,now).await
                 }).await
             };
             let client=async{
                 let conn=dial(key,port,a.receiver).await?;
                 if mode==3 {
-                    return conn.exchange(|_,_,_|async{Ok(())}).await;
+                    return conn.exchange(|_,_,_|async{Ok([0;replica_receipt::LEN])}).await;
                 }
                 conn.exchange_replica(|mut s,remote,local|async move{
                     if mode==0 {
@@ -133,7 +137,10 @@ mod tests {
         let _guard=TESTS.lock().await;
         let dir=crate::owner_file_access::private_test_dir();
         let f=Fixture::new(dir.path().join("journal"));
-        let (s,c)=f.run(&f.sender,0).await;s.unwrap();c.unwrap();
+        let (s,c)=f.run(&f.sender,0).await;s.unwrap();
+        let receipt=c.unwrap();
+        let scope=f.policy.approval.receipt_scope(&f.op,&f.grant).unwrap();
+        replica_receipt::verify(&scope,&receipt).unwrap();
         let head=replica_journal::load(&f.policy.root,&f.policy.genesis,&f.policy.membership,&f.policy.approval.operation_hash).unwrap();
         assert_eq!(head.sequence(),1);
         let saved=std::fs::read(f.policy.root.join("0000000000000001.dhcj")).unwrap();
@@ -148,6 +155,35 @@ mod tests {
         let dir=crate::owner_file_access::private_test_dir();let f=Fixture::new(dir.path().join("journal"));
         let (s,c)=f.run(&Keypair::generate_ed25519(),0).await;assert!(s.is_err());assert!(c.is_err());f.empty();
         let (s,c)=f.run(&f.sender,3).await;assert!(s.is_err());assert!(c.is_err());f.empty();
+    }
+
+    #[tokio::test]
+    async fn client_rejects_bad_receipt_even_from_pinned_noise_peer(){
+        let _guard=TESTS.lock().await;
+        let dir=crate::owner_file_access::private_test_dir();let f=Fixture::new(dir.path().join("journal"));
+        let listener=Listener::bind(&f.host,0).await.unwrap();
+        let port=listener.port;
+        let a=f.policy.approval;
+        let server=async{
+            listener.accept(a.sender).await?.exchange_replica(|mut s,_,_|async move{
+                let (_op,_grant)=crate::replica_session::read_control(&mut s,&a).await?;
+                s.write_all(READY).await?;s.flush().await?;
+                let mut record=vec![0;a.record_len as usize];
+                s.read_exact(&mut record).await?;
+                expect_eof(&mut s).await?;
+                s.write_all(&[0;replica_receipt::LEN]).await?;
+                s.close().await
+            }).await
+        };
+        let fixture=&f;
+        let client=async{
+            dial(&fixture.sender,port,a.receiver).await?.exchange_replica(|mut s,remote,local|async move{
+                crate::replica_session::client(&mut s,a,remote,local,&fixture.op,&fixture.grant,&fixture.record).await
+            }).await
+        };
+        let (_,c)=tokio::join!(bounded(Duration::from_secs(10),server),bounded(Duration::from_secs(10),client));
+        assert!(c.is_err());
+        f.empty();
     }
 
     #[tokio::test]

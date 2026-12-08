@@ -77,3 +77,6 @@ demo-payload-store.lock
 *.dhcj
 replica-journal.marker
 replica-journal.lock
+
+# Experimental signed replica storage receipts
+*.dhrc

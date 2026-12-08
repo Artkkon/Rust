@@ -22,6 +22,7 @@ mod replica_transition;
 mod replica_operation;
 mod replica_journal;
 mod replica_session;
+mod replica_receipt;
 mod replica_server;
 #[cfg(any(windows, target_os = "linux"))]
 mod identity_restore_intent;
