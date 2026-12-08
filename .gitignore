@@ -80,3 +80,6 @@ replica-journal.lock
 
 # Experimental signed replica storage receipts
 *.dhrc
+
+# Dedicated laboratory identity lock
+dhrp-lab.lock

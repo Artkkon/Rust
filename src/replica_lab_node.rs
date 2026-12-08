@@ -28,9 +28,17 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
         println!("Verified DHDR exported: {} bytes, BLAKE3 {}",a.record_len,hex::encode(a.record_hash));
         return Ok(());
     }
-    if command!="demo-dhrp-receive"{return Err("unknown laboratory command".into());}
+    let pinned=command=="demo-dhrp-receive-pinned";
+    if command!="demo-dhrp-receive" && !pinned{return Err("unknown laboratory command".into());}
     let port:u16=args.next().and_then(|v|v.into_string().ok()).ok_or("missing laboratory port")?.parse()?;
     if port==0{return Err("laboratory requires explicit nonzero port".into());}
+    #[cfg(any(windows, target_os="linux"))]
+    let identity_pin=if pinned{
+        if args.next().as_deref()!=Some(OsStr::new("--instance")){return Err("persistent receiver requires --instance <dhrp-lab-name> --expect-peer-id <peer>".into());}
+        Some(crate::replica_lab_identity::take_pin(&mut args)?)
+    }else{None};
+    #[cfg(not(any(windows, target_os="linux")))]
+    if pinned{return Err("protected laboratory receiver is supported on Windows/Linux only".into());}
     let (bind_ip,client_ip)=match args.next(){
         None=>(std::net::Ipv4Addr::LOCALHOST,std::net::Ipv4Addr::LOCALHOST),
         Some(flag) if flag=="--lan-ip"=>{
@@ -42,6 +50,15 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
         _=>return Err("unexpected laboratory argument".into()),
     };
     if args.next().is_some(){return Err("unexpected laboratory arguments".into());}
+    #[cfg(any(windows, target_os="linux"))]
+    let (key,_identity_lock)=match identity_pin{
+        Some((instance,expected))=>{
+            let (key,lock)=crate::replica_lab_identity::load(&instance,&expected)?;
+            (key,Some(lock))
+        }
+        None=>(Keypair::generate_ed25519(),None),
+    };
+    #[cfg(not(any(windows, target_os="linux")))]
     let key=Keypair::generate_ed25519();
     let local=key.public().to_peer_id();
     println!("Laboratory receiver PeerId: {local}");

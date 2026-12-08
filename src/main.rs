@@ -27,6 +27,8 @@ mod replica_server;
 mod replica_lab;
 mod replica_lab_node;
 #[cfg(any(windows, target_os = "linux"))]
+mod replica_lab_identity;
+#[cfg(any(windows, target_os = "linux"))]
 mod identity_restore_intent;
 #[cfg(target_os = "linux")]
 mod identity_systemd;
@@ -66,7 +68,19 @@ use std::process::ExitCode;
 fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
-    if let Some(name @ ("demo-dhrp-receive" | "demo-dhrp-check" | "demo-dhrp-export" | "demo-dhrp-verify-receipt")) =
+    if let Some(name @ ("demo-dhrp-identity-init" | "demo-dhrp-identity-check")) =
+        command.as_deref().and_then(OsStr::to_str)
+    {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            if name=="demo-dhrp-identity-init"{replica_lab_identity::init(args)?;}
+            else{replica_lab_identity::check(args)?;}
+            return Ok(ExitCode::SUCCESS);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        return Err("protected laboratory identity is supported on Windows/Linux only".into());
+    }
+    if let Some(name @ ("demo-dhrp-receive" | "demo-dhrp-receive-pinned" | "demo-dhrp-check" | "demo-dhrp-export" | "demo-dhrp-verify-receipt")) =
         command.as_deref().and_then(OsStr::to_str)
     {
         replica_lab_node::run(name,args)?;
