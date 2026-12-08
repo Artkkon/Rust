@@ -69,3 +69,6 @@ demo-payload-store.lock
 
 # Experimental signed replica membership (private topology metadata)
 *.dhrm
+
+# Experimental local signed membership transitions
+*.dhmt

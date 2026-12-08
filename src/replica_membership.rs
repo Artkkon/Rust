@@ -11,7 +11,7 @@ const HEADER: usize = 48;
 const MAX_MEMBERS: usize = 1024;
 const MAX_PEER: usize = 255;
 const SIG_LEN: usize = 64;
-const MAX_BYTES: usize = HEADER + MAX_MEMBERS * (MAX_PEER + 2) + SIG_LEN;
+pub(super) const MAX_BYTES: usize = HEADER + MAX_MEMBERS * (MAX_PEER + 2) + SIG_LEN;
 
 #[derive(Clone, Copy)]
 pub(super) struct Context {
@@ -91,6 +91,7 @@ pub(super) fn issue(
     Ok(bytes)
 }
 
+#[derive(Clone)]
 pub(super) struct VerifiedMembership {
     context: Context,
     authority: [u8; 32],
@@ -159,6 +160,7 @@ impl VerifiedMembership {
 
     pub(super) fn context(&self) -> Context { self.context }
     pub(super) fn authority(&self) -> &[u8; 32] { &self.authority }
+    pub(super) fn hash(&self) -> &[u8; 32] { &self.hash }
 
     pub(super) fn grant_scope(&self, peer: &PeerId, permission: Permission)
         -> Result<Scope, &'static str>

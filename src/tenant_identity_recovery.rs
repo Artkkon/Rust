@@ -483,6 +483,26 @@ impl ReplicationAuthorizationSigner {
         crate::replica_membership::issue(context, members, &self.key)
     }
 
+    /// Prepare a membership-only transition with both owner-derived keys.
+    /// The caller must establish the current pinned roster and approve the next.
+    pub(super) fn prepare_replica_transition(
+        &self,
+        old: &crate::replica_membership::VerifiedMembership,
+        next: &crate::replica_membership::VerifiedMembership,
+        next_bytes: &[u8],
+        next_signer: &Self,
+    ) -> Result<Vec<u8>, &'static str> {
+        let a = old.context();
+        let b = next.context();
+        if self.workload_id.as_bytes() != &a.workload || self.replica_epoch != a.replica_epoch
+            || next_signer.workload_id.as_bytes() != &b.workload
+            || next_signer.replica_epoch != b.replica_epoch
+        {
+            return Err("membership transition differs from derived signer scope");
+        }
+        crate::replica_transition::issue(old, next, next_bytes, &self.key, &next_signer.key)
+    }
+
     /// Issue grants only for a verified, independently pinned roster and
     /// its approved member/permission. No arbitrary membership hash input.
     pub(super) fn issue_replica_grant(
@@ -993,4 +1013,28 @@ fn recovered_replication_signer_issues_only_its_grant_scope() {
     let other_owner = TenantRecoveryBundleV2::create(&phrase,&passphrase,1).unwrap();
     let other = other_owner.derive_replication_authority(&phrase,&passphrase,workload,3).unwrap();
     assert!(other.issue_replica_grant(&roster,&peer,Permission::Store,100,200).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_replication_signers_prepare_exact_successor() {
+    use crate::replica_membership::{Context, Member, VerifiedMembership};
+    use libp2p::identity::Keypair;
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let passphrase = RecoveryPassphrase::empty();
+    let owner = TenantRecoveryBundleV2::create(&phrase,&passphrase,0).unwrap();
+    let workload = WorkloadId::from_bytes([7;32]);
+    let a = owner.derive_replication_authority(&phrase,&passphrase,workload,1).unwrap();
+    let b = owner.derive_replication_authority(&phrase,&passphrase,workload,2).unwrap();
+    let members = [Member { peer: Keypair::generate_ed25519().public().to_peer_id(),store:true,catch_up:true }];
+    let context = Context { workload:[7;32],key_epoch:1,replica_epoch:1 };
+    let successor = Context { replica_epoch:2,..context };
+    let old_bytes = a.issue_replica_membership(&context,&members).unwrap();
+    let new_bytes = b.issue_replica_membership(&successor,&members).unwrap();
+    let old = VerifiedMembership::verify(&old_bytes,context,blake3::hash(&old_bytes).as_bytes(),&a.public_key()).unwrap();
+    let next = VerifiedMembership::verify(&new_bytes,successor,blake3::hash(&new_bytes).as_bytes(),&b.public_key()).unwrap();
+    let package = a.prepare_replica_transition(&old,&next,&new_bytes,&b).unwrap();
+    assert_eq!(crate::replica_transition::verify(&old,&package).unwrap().hash(),next.hash());
+    assert!(a.prepare_replica_transition(&old,&next,&new_bytes,&a).is_err());
+    assert!(b.prepare_replica_transition(&old,&next,&new_bytes,&b).is_err());
 }

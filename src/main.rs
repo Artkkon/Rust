@@ -18,6 +18,7 @@ mod identity_backup;
 mod replica_readiness;
 mod replica_grant;
 mod replica_membership;
+mod replica_transition;
 #[cfg(any(windows, target_os = "linux"))]
 mod identity_restore_intent;
 #[cfg(target_os = "linux")]

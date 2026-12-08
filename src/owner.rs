@@ -21,6 +21,7 @@ mod owner_rotation_decision;
 mod replica_readiness;
 mod replica_grant;
 mod replica_membership;
+mod replica_transition;
 mod owner_readiness_quorum;
 mod signed_owner_envelope;
 mod owner_file_access;
