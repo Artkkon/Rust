@@ -5,7 +5,8 @@ use crate::{demo_payload_session::{expect_eof,invalid},replica_fetch_auth::{Pend
     replica_journal,replica_membership::VerifiedMembership,replica_operation::Head};
 use futures::io::{AsyncRead,AsyncReadExt,AsyncWrite,AsyncWriteExt};
 use libp2p::PeerId;
-use std::{io,path::PathBuf};
+use std::{io,path::PathBuf,time::Instant};
+use tokio::sync::SemaphorePermit;
 
 static SESSIONS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(1);
 
@@ -22,8 +23,12 @@ pub(super) struct Policy{
 /// is no later than its authorization deadline. The worker retains the
 /// permit on cancellation; successful reads retain it through response I/O.
 pub(super) async fn serve<S:AsyncRead+AsyncWrite+Unpin>(s:&mut S,p:Policy,remote:PeerId,local:PeerId)->io::Result<()>{
-    let end=wire::deadline()?;
+    serve_until(s,p,remote,local,wire::deadline()?).await
+}
+
+async fn serve_until<S:AsyncRead+AsyncWrite+Unpin>(s:&mut S,p:Policy,remote:PeerId,local:PeerId,end:Instant)->io::Result<()>{
     tokio::time::timeout_at(tokio::time::Instant::from_std(end),async{
+        wire::live(end)?;
         p.scope.check_peers(&remote,&local).map_err(invalid)?;
         let permit=SESSIONS.try_acquire().map_err(|_|invalid("DHRF server busy"))?;
         wire::read_magic(s,BEGIN).await?;
@@ -40,12 +45,9 @@ pub(super) async fn serve<S:AsyncRead+AsyncWrite+Unpin>(s:&mut S,p:Policy,remote
         // response half writable; probe without adding transcript bytes.
         s.write(&[]).await.map_err(|_|invalid("DHRF request reset before completion"))?;
         wire::live(end)?;
-        let (bytes,_permit)=tokio::task::spawn_blocking(move||{
-            wire::live(end)?;
-            let bytes=replica_journal::fetch_authorized(&p.root,&p.genesis,&p.membership,&p.current,token).map_err(invalid)?;
-            wire::live(end)?;
-            Ok::<_,io::Error>((bytes,permit))
-        }).await.map_err(|_|io::Error::other("DHRF read worker stopped"))??;
+        let (bytes,_permit)=read_job(permit,end,move||{
+            replica_journal::fetch_authorized(&p.root,&p.genesis,&p.membership,&p.current,token).map_err(invalid)
+        }).await?;
         wire::live(end)?;
         wire::write_bounded(s,RESPONSE,end).await?;
         wire::write_bounded(s,&(bytes.len() as u32).to_be_bytes(),end).await?;
@@ -54,6 +56,21 @@ pub(super) async fn serve<S:AsyncRead+AsyncWrite+Unpin>(s:&mut S,p:Policy,remote
         s.close().await?;
         wire::live(end)
     }).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"DHRF server timed out"))?
+}
+
+// Private worker boundary: only serve_until supplies production work, after
+// proof and EOF verification. Move the permit into the blocking job rather
+// than retaining it in the cancellable async caller.
+async fn read_job(
+    permit:SemaphorePermit<'static>,end:Instant,
+    work:impl FnOnce()->io::Result<Vec<u8>>+Send+'static,
+)->io::Result<(Vec<u8>,SemaphorePermit<'static>)>{
+    tokio::task::spawn_blocking(move||{
+        wire::live(end)?;
+        let bytes=work()?;
+        wire::live(end)?;
+        Ok((bytes,permit))
+    }).await.map_err(|_|io::Error::other("DHRF read worker stopped"))?
 }
 
 #[cfg(test)]
@@ -175,5 +192,160 @@ mod tests{
         std::fs::write(f.policy.root.join("0000000000000001.dhcj"),&damaged).unwrap();
         let (s,c)=f.run(&f.client,f.host.public().to_peer_id(),0).await;
         assert!(s.is_err());assert!(c.is_err());assert_eq!(f.saved(),damaged);
+    }
+
+    // These clients deliberately violate the DHRF request grammar over
+    // real pinned Noise/Yamux. Observe the first response byte rather than
+    // merely accepting an error from a high-level client parser.
+    #[derive(Clone,Copy)]
+    enum Raw {
+        Valid,
+        Replay([u8;64]),
+        Extra,
+        Truncated,
+        NoProof,
+    }
+
+    async fn raw_roundtrip(f:&Fixture,mode:Raw)->(io::Result<()>,io::Result<[u8;64]>){
+        let listener=Listener::bind(&f.host,0).await.unwrap();
+        let port=listener.port;
+        let client_id=f.client.public().to_peer_id();
+        let host_id=f.host.public().to_peer_id();
+        let p=f.policy.clone();
+        let server=async move{
+            listener.accept(client_id).await?.exchange_replica_fetch(|mut stream,remote,local|async move{
+                serve(&mut stream,p,remote,local).await
+            }).await
+        };
+        let client=async{
+            dial(&f.client,port,host_id).await?.exchange_replica_fetch(|mut stream,_,_|async move{
+                stream.write_all(BEGIN).await.unwrap();
+                stream.flush().await.unwrap();
+                wire::read_magic(&mut stream,CHALLENGE).await.unwrap();
+                let mut challenge=[0;32];
+                stream.read_exact(&mut challenge).await.unwrap();
+                let proof=match mode{
+                    Raw::Replay(old)=>old,
+                    _=>f.policy.scope.sign(&challenge,&f.key).unwrap(),
+                };
+                if !matches!(mode,Raw::NoProof){
+                    stream.write_all(PROOF).await.unwrap();
+                    let n=if matches!(mode,Raw::Truncated){63}else{64};
+                    stream.write_all(&proof[..n]).await.unwrap();
+                    if matches!(mode,Raw::Extra){stream.write_all(&[1]).await.unwrap();}
+                }
+                // A rejecting server may close before the client's FIN is
+                // flushed. Still attempt to observe whether it sent data.
+                let closed=stream.close().await;
+                if matches!(mode,Raw::Valid){
+                    closed?;
+                    assert_eq!(wire::read_response(&mut stream,&f.policy.scope).await?,f.record);
+                }else{
+                    let mut first=[0;1];
+                    match stream.read(&mut first).await{
+                        Ok(0)|Err(_)=>(),
+                        Ok(_)=>panic!("rejected request received response bytes"),
+                    }
+                }
+                Ok(proof)
+            }).await
+        };
+        tokio::join!(bounded(Duration::from_secs(10),server),bounded(Duration::from_secs(10),client))
+    }
+
+    #[tokio::test]
+    async fn proof_from_completed_noise_session_cannot_authorize_another(){
+        let _guard=TESTS.lock().await;
+        let dir=crate::owner_file_access::private_test_dir();
+        let f=Fixture::new(dir.path().join("journal"));
+        let before=f.saved();
+        let (s,c)=raw_roundtrip(&f,Raw::Valid).await;
+        s.unwrap();let old=c.unwrap();
+        let (s,_)=raw_roundtrip(&f,Raw::Replay(old)).await;
+        assert_eq!(s.unwrap_err().to_string(),"invalid fetch authority proof");
+        assert_eq!(f.saved(),before);
+        // A fresh legitimate session is still possible.
+        let (s,c)=f.run(&f.client,f.host.public().to_peer_id(),0).await;
+        s.unwrap();assert_eq!(c.unwrap(),f.record);
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_never_emit_a_response_header(){
+        let _guard=TESTS.lock().await;
+        let dir=crate::owner_file_access::private_test_dir();
+        let f=Fixture::new(dir.path().join("journal"));
+        let before=f.saved();
+        for mode in [Raw::Extra,Raw::Truncated,Raw::NoProof]{
+            let (s,_)=raw_roundtrip(&f,mode).await;
+            let error=s.unwrap_err();
+            if matches!(mode,Raw::Extra){
+                assert_eq!(error.to_string(),"unexpected trailing demo session data");
+            }
+            assert_ne!(error.kind(),io::ErrorKind::TimedOut);
+            assert_eq!(f.saved(),before);
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_session_rejected_and_idle_session_releases_permit_at_deadline(){
+        use crate::demo_payload_session::test_io::Duplex;
+        let _guard=TESTS.lock().await;
+        let dir=crate::owner_file_access::private_test_dir();
+        let f=Fixture::new(dir.path().join("journal"));
+        let before=f.saved();
+        let remote=f.client.public().to_peer_id();
+        let local=f.host.public().to_peer_id();
+        let (a,b)=tokio::io::duplex(128);
+        let mut a=Duplex(a);
+        let mut b=Duplex(b);
+        let end=Instant::now()+Duration::from_secs(2);
+        let first=async{
+            serve_until(&mut b,f.policy.clone(),remote,local,end).await
+        };
+        let second=async{
+            a.write_all(BEGIN).await.unwrap();
+            a.flush().await.unwrap();
+            wire::read_magic(&mut a,CHALLENGE).await.unwrap();
+            let mut challenge=[0;32];a.read_exact(&mut challenge).await.unwrap();
+            let (c,_other)=tokio::io::duplex(128);
+            let mut c=Duplex(c);
+            let error=serve(&mut c,f.policy.clone(),remote,local).await.unwrap_err();
+            assert_eq!(error.to_string(),"DHRF server busy");
+            // Keep the first stream open without sending a proof. It must
+            // terminate at its own deadline, not because of client EOF.
+            assert_eq!(SESSIONS.available_permits(),0);
+            a
+        };
+        let (result,_open_stream)=tokio::join!(first,second);
+        assert_eq!(result.unwrap_err().kind(),io::ErrorKind::TimedOut);
+        assert_eq!(SESSIONS.available_permits(),1);
+        assert_eq!(f.saved(),before);
+        let (s,c)=f.run(&f.client,local,0).await;
+        s.unwrap();assert_eq!(c.unwrap(),f.record);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_cannot_release_running_worker_permit(){
+        let _guard=TESTS.lock().await;
+        let permit=SESSIONS.try_acquire().unwrap();
+        let (started_tx,started_rx)=tokio::sync::oneshot::channel();
+        let (release_tx,release_rx)=std::sync::mpsc::channel();
+        let end=wire::deadline().unwrap();
+        let task=tokio::spawn(read_job(permit,end,move||{
+            started_tx.send(()).map_err(|_|invalid("test waiter lost"))?;
+            release_rx.recv_timeout(Duration::from_secs(10)).map_err(io::Error::other)?;
+            Ok(vec![1])
+        }));
+        tokio::time::timeout(Duration::from_secs(5),started_rx).await.unwrap().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(SESSIONS.try_acquire().is_err());
+        release_tx.send(()).unwrap();
+        let permit=tokio::time::timeout(Duration::from_secs(5),SESSIONS.acquire()).await.unwrap().unwrap();
+        let (bytes,retained)=read_job(permit,wire::deadline().unwrap(),||Ok(vec![2])).await.unwrap();
+        assert_eq!(bytes,vec![2]);
+        assert!(SESSIONS.try_acquire().is_err());
+        drop(retained);
+        assert_eq!(SESSIONS.available_permits(),1);
     }
 }
