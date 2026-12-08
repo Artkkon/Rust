@@ -9,6 +9,8 @@ use rand::{rngs::OsRng, RngCore};
 use std::time::{Duration, Instant};
 
 const DOMAIN: &[u8] = b"DecentralHost/DemoPayload/authorization/v1\0";
+// Maximum canonical transcript size, including two u8-length PeerIds.
+pub(super) const MAX_TRANSCRIPT: usize = DOMAIN.len() + 1 + 32 + 4 + 32 + 4 + 2 * (1 + 255) + 32;
 const CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +59,54 @@ impl Scope {
         }
         bytes.extend_from_slice(&self.challenge);
         Ok(bytes)
+    }
+
+    /// Parse only the exact canonical signature transcript. A parsed scope
+    /// is untrusted until matched against local policy and a fresh challenge.
+    pub(super) fn parse_transcript(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() > MAX_TRANSCRIPT {
+            return Err("demo scope exceeds transcript limit");
+        }
+        let mut rest = bytes.strip_prefix(DOMAIN).ok_or("invalid demo scope domain")?;
+        fn take<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], &'static str> {
+            if rest.len() < len {
+                return Err("truncated demo scope");
+            }
+            let (field, tail) = rest.split_at(len);
+            *rest = tail;
+            Ok(field)
+        }
+        fn array<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], &'static str> {
+            take(rest, N)?.try_into().map_err(|_| "invalid demo scope field")
+        }
+        fn peer(rest: &mut &[u8]) -> Result<PeerId, &'static str> {
+            let len = usize::from(array::<1>(rest)?[0]);
+            let encoded = take(rest, len)?;
+            let peer = PeerId::from_bytes(encoded).map_err(|_| "invalid demo scope peer")?;
+            if peer.to_bytes().as_slice() != encoded {
+                return Err("noncanonical demo scope peer");
+            }
+            Ok(peer)
+        }
+        let operation = match array::<1>(&mut rest)?[0] {
+            1 => Operation::Store,
+            2 => Operation::Fetch,
+            _ => return Err("invalid demo scope operation"),
+        };
+        let scope = Self {
+            operation,
+            workload_id: array(&mut rest)?,
+            key_epoch: u32::from_be_bytes(array(&mut rest)?),
+            record_hash: array(&mut rest)?,
+            record_len: u32::from_be_bytes(array(&mut rest)?),
+            client: peer(&mut rest)?,
+            host: peer(&mut rest)?,
+            challenge: array(&mut rest)?,
+        };
+        if !rest.is_empty() || scope.transcript()?.as_slice() != bytes {
+            return Err("noncanonical demo scope");
+        }
+        Ok(scope)
     }
 
     /// The caller must pass the exact ciphertext bytes used for storage or
