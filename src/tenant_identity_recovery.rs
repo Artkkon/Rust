@@ -470,6 +470,18 @@ pub struct ReplicationAuthorizationSigner {
 }
 
 impl ReplicationAuthorizationSigner {
+    /// Sign a read-only DHRF challenge for the independently pinned storage
+    /// ticket. Callers must verify the owner-local current checkpoint before
+    /// signing; this primitive alone does not establish freshness.
+    pub(super) fn sign_replica_fetch(
+        &self, scope:&crate::replica_fetch_auth::Scope, challenge:&[u8;32],
+    )->Result<[u8;64],&'static str>{
+        if self.workload_id.as_bytes()!=scope.workload() || self.replica_epoch!=scope.replica_epoch(){
+            return Err("fetch request differs from derived replication signer scope");
+        }
+        scope.sign(challenge,&self.key)
+    }
+
     /// Issue a storage roster only for this derived workload and replica epoch.
     /// The owner must independently approve the roster and its current context.
     pub(super) fn issue_replica_membership(
@@ -1090,4 +1102,43 @@ fn recovered_replication_signer_authorizes_exact_payload_transfer() {
     let operation=signer.issue_replica_operation(&head,&membership,&input,110,150).unwrap();
     assert_eq!(replica_operation::verify(&head,&membership,&input,&receiver,120,&operation).unwrap().sequence(),1);
     assert!(wrong.issue_replica_operation(&head,&membership,&input,110,150).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_replication_signer_proves_read_scope_without_upload_key_or_dek_release(){
+    use crate::{replica_membership::{Context,Member},replica_operation::Policy,
+        replica_grant::Permission,replica_session::Approval,replica_lab::Ticket,
+        replica_fetch_auth::{Scope,Pending}};
+    use libp2p::identity::Keypair;
+    let phrase=RecoveryPhrase::generate().unwrap();
+    let passphrase=RecoveryPassphrase::empty();
+    let owner=TenantRecoveryBundleV2::create(&phrase,&passphrase,0).unwrap();
+    let workload=WorkloadId::from_bytes([7;32]);
+    let signer=owner.derive_replication_authority(&phrase,&passphrase,workload,1).unwrap();
+    let wrong=owner.derive_replication_authority(&phrase,&passphrase,workload,2).unwrap();
+    let wrong_workload=owner.derive_replication_authority(&phrase,&passphrase,WorkloadId::from_bytes([8;32]),1).unwrap();
+    let host=Keypair::generate_ed25519().public().to_peer_id();
+    let client=Keypair::generate_ed25519().public().to_peer_id();
+    let context=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
+    let roster=signer.issue_replica_membership(&context,&[Member{peer:host,store:true,catch_up:false}]).unwrap();
+    let mut record=vec![0;crate::dhdr_format::HEADER_LEN+16];
+    record[..6].copy_from_slice(crate::dhdr_format::MAGIC);
+    record[6..38].fill(7);
+    record[38..46].copy_from_slice(&1u64.to_be_bytes());
+    record[47..79].fill(2);
+    record[79]=1;
+    record[88..120].fill(4);
+    record[120..152].fill(3);
+    let ticket=Ticket{context,policy:Policy{profile:0,manifest:[2;32],envelope:[3;32]},
+        authority:signer.public_key(),membership_hash:*blake3::hash(&roster).as_bytes(),roster,
+        approval:Approval{sender:Keypair::generate_ed25519().public().to_peer_id(),receiver:host,
+            permission:Permission::Store,operation_hash:[8;32],grant_hash:[9;32],
+            record_hash:*blake3::hash(&record).as_bytes(),record_len:record.len() as u32,sequence:1}};
+    let scope=Scope::from_ticket(&ticket,blake3::hash(ticket.text().as_bytes()).as_bytes(),client).unwrap();
+    let pending=Pending::issue(scope.clone(),&client,&host).unwrap();
+    assert!(wrong.sign_replica_fetch(&scope,pending.challenge()).is_err());
+    assert!(wrong_workload.sign_replica_fetch(&scope,pending.challenge()).is_err());
+    let proof=signer.sign_replica_fetch(&scope,pending.challenge()).unwrap();
+    pending.authorize(&client,&host,&proof).unwrap().check(&record).unwrap();
 }

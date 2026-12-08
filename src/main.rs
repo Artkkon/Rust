@@ -25,6 +25,7 @@ mod replica_session;
 mod replica_receipt;
 mod replica_server;
 mod replica_lab;
+mod replica_fetch_auth;
 mod replica_lab_node;
 #[cfg(any(windows, target_os = "linux"))]
 mod replica_lab_identity;
