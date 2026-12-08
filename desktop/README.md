@@ -1,6 +1,8 @@
 # DecentralHost Desktop
 
-Tauri 2 desktop shell for Windows and Linux.
+Tauri 2 desktop shell for Windows and Linux. The accepted direction is a unified Desktop application with independently enabled tenant and host roles. The web panel accessed through the shared browser extension remains the primary tenant interface; Desktop is optional for tenants and the primary local host console.
+
+See [PROJECT_VISION.md](../PROJECT_VISION.md) and [desktop architecture](../docs/cross-platform-desktop.md). The current implementation is a host-oriented prototype, not yet a unified role client.
 
 ## Development
 
@@ -29,5 +31,6 @@ The installer contains both the desktop shell and the node executable. The build
 
 - Connected: host telemetry, OS detection, local node process start / stop.
 - Pending: GPU metrics, workload lifecycle, earnings, peer/network data, TEE verification, centralized logs, settings persistence, service installation, updater.
+- Planned: first-run and later role selection, tenant-only mode without a host service, tenant UI and owner-controlled backend, separate role permissions and secret custody, safe mobile device pairing and remote monitoring.
 
 The UI deliberately labels pending modules and does not invent metrics or workload records. The node currently runs as a child process of the desktop app and is stopped when the app exits; persistent background-service lifecycle is a separate planned integration.

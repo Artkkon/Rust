@@ -2,7 +2,9 @@
 
 ## Product requirement
 
-DecentralHost is a desktop host product for Windows and Linux. A host operator must be able to install, configure, start, stop, monitor, and troubleshoot a node without using a terminal. The desktop console is the primary local control plane; CLI commands remain available for automation and headless servers.
+DecentralHost Desktop is one Windows/Linux application for both tenant and host roles. A host operator must be able to install, configure, start, stop, monitor, and troubleshoot a node without using a terminal. The desktop console is the primary local host control plane. For tenants it is a full optional alternative to the primary browser-extension-backed web panel. CLI commands remain available for automation and headless servers. The accepted product direction is defined in [PROJECT_VISION.md, section 10](../PROJECT_VISION.md#10-интерфейсы-и-локализация).
+
+Users may enable either or both roles at onboarding and change them later. Tenant-only mode must not launch the host service, register a host offer or open host listeners. Host enablement requires explicit consent and resource configuration; disabling it must respect active workload and replica obligations. Shared presentation does not imply shared credentials or authority: node identity and tenant identity, secret stores, signing boundaries and IPC authorization remain separate. The host daemon must not receive tenant recovery secrets or owner signing keys merely because the same user enables both roles. These are acceptance requirements, not implemented isolation guarantees; privileged OS compromise requires its own threat model.
 
 ## Platform support contract
 
@@ -32,7 +34,7 @@ Windows confidential-guest support is not complete until the Azure CVM token ada
 
 ## Desktop application
 
-Use Tauri 2 with the existing Rust codebase as the node engine and a local web frontend for the desktop shell. The UI must have these operator areas:
+Use Tauri 2 with the existing Rust codebase and a local web frontend for the unified desktop shell. Role-specific backend services and commands must enforce their own authorization rather than rely on hidden UI controls. The host role must have these operator areas:
 
 - Overview: node state, uptime, network connectivity, CPU/RAM/disk/GPU, active workloads, earnings.
 - Resources: resource limits, reservations, GPU availability and utilization.
@@ -43,6 +45,8 @@ Use Tauri 2 with the existing Rust codebase as the node engine and a local web f
 - Logs & diagnostics: searchable logs, exportable support bundle, health checks.
 - Settings: startup behavior, service permissions, storage path, update channel, language, telemetry controls.
 
+The tenant role must expose project deployment and lifecycle, resource selection, replica status, privacy settings, owner-controlled identity and keys, payments, expenses and activity history. Its security policy and operation formats must be compatible with the web client. Do not expose recovery material to a host process or a general-purpose frontend command. Plan narrow typed commands, explicit confirmations and least-privilege device authorization.
+
 All displayed metrics must be backed by real backend commands. Unavailable data must be explicitly labelled; do not populate operational dashboards with demo values. Dangerous actions require confirmation and must be auditable.
 
 ## Delivery sequence
@@ -51,4 +55,7 @@ All displayed metrics must be backed by real backend commands. Unavailable data 
 2. Define stable control-plane commands and typed status models.
 3. Build the Tauri desktop shell and a real host overview dashboard.
 4. Connect lifecycle, workload, network, security, and earnings views to backend services one by one.
-5. Produce signed Windows installer and Linux packages; add OS-specific integration tests.
+5. Add explicit role selection and separation, then connect tenant views to owner-controlled services. Test that tenant-only startup never launches a host, and that host-role commands cannot access tenant secrets or exercise tenant authority.
+6. Produce signed Windows installer and Linux packages; add OS-specific integration tests.
+
+The existing host desktop prototype is the starting point. The unified role shell, tenant backend integration, mobile pairing, and role isolation are not complete. Mobile is a separate optional remote-monitoring client for both roles; its transport and authorization will be designed separately.
