@@ -3,6 +3,9 @@
 //! Local policy supplies the independently pinned storage ticket and the
 //! approved new client PeerId; a remote message cannot establish trust.
 use crate::replica_lab::Ticket;
+use crate::replica_grant::Permission;
+use crate::replica_membership::VerifiedMembership;
+use crate::replica_operation::{Head, Policy};
 use ed25519_dalek::{Signature,Signer,SigningKey,VerifyingKey};
 use libp2p::PeerId;
 use rand::{rngs::OsRng,RngCore};
@@ -14,6 +17,9 @@ const TTL:Duration=Duration::from_secs(30);
 #[derive(Clone)]
 pub(super) struct Scope{
     ticket_hash:[u8;32],
+    // Both are already committed by ticket_hash in the v1 signature transcript.
+    store_sender: PeerId,
+    store_grant: [u8;32],
     workload:[u8;32],
     key_epoch:u32,
     replica_epoch:u32,
@@ -43,7 +49,8 @@ impl Scope{
         if client==a.receiver{return Err("fetch client and replica must differ");}
         let authority=VerifyingKey::from_bytes(membership.authority()).map_err(|_|"invalid fetch authority")?;
         if authority.is_weak(){return Err("weak fetch authority");}
-        Ok(Self{ticket_hash:*pin,workload:ticket.context.workload,key_epoch:ticket.context.key_epoch,
+        Ok(Self{ticket_hash:*pin,store_sender:a.sender,store_grant:a.grant_hash,
+            workload:ticket.context.workload,key_epoch:ticket.context.key_epoch,
             replica_epoch:ticket.context.replica_epoch,membership:*membership.hash(),sequence:a.sequence,
             operation:a.operation_hash,record:a.record_hash,record_len:a.record_len,profile:ticket.policy.profile,
             manifest:ticket.policy.manifest,envelope:ticket.policy.envelope,authority,client,host:a.receiver})
@@ -131,24 +138,64 @@ impl Pending{
         self.scope.authority.verify_strict(&self.scope.transcript(&self.challenge)?,&Signature::from_bytes(signature))
             .map_err(|_|"invalid fetch authority proof")?;
         if Instant::now()>=self.deadline{return Err("fetch challenge expired");}
-        Ok(Authorized{scope:self.scope,deadline:self.deadline})
+        Ok(Authorized{scope:self.scope,deadline:self.deadline,
+            #[cfg(test)] test_clock:None})
     }
 }
 
-/// Not Clone: an authorization permits one exact record check. The future
-/// server must independently replay the journal at the pinned head, keep
-/// the overall session bounded, and send only bytes that pass this check.
+/// A successful proof permits one exact record check or one journal fetch.
 pub(super) struct Authorized{
     scope:Scope,
     deadline:Instant,
+    #[cfg(test)]
+    test_clock: Option<Box<dyn Fn() -> Instant + Send + Sync>>,
 }
 
 impl Authorized{
-    pub(super) fn check(self,bytes:&[u8])->Result<(),&'static str>{
-        if Instant::now()>=self.deadline{return Err("fetch authorization expired");}
-        self.scope.check_record(bytes)?;
-        if Instant::now()>=self.deadline{return Err("fetch authorization expired");}
+    fn ensure_live(&self) -> Result<(), &'static str> {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = self.test_clock.as_ref().map_or(now, |clock| now.max(clock()));
+        if now >= self.deadline { return Err("fetch authorization expired"); }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn use_test_clock(&mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) {
+        self.test_clock = Some(Box::new(clock));
+    }
+
+    pub(super) fn check_journal(&self, genesis: &Head, membership: &VerifiedMembership,
+        current: &[u8;32]) -> Result<(), &'static str> {
+        let scope = &self.scope;
+        let context = membership.context();
+        if membership.hash() != &scope.membership || membership.authority() != scope.authority.as_bytes()
+            || context.workload != scope.workload || context.key_epoch != scope.key_epoch
+            || context.replica_epoch != scope.replica_epoch || current != &scope.operation {
+            return Err("journal context differs from fetch authorization");
+        }
+        let policy = Policy { profile: scope.profile, manifest: scope.manifest, envelope: scope.envelope };
+        let approved_genesis = Head::initial(membership, scope.host, policy)?;
+        if genesis.sequence() != 0 || genesis.hash() != approved_genesis.hash() {
+            return Err("journal genesis differs from fetch authorization");
+        }
+        // Last check before the caller opens the marker or acquires its lock.
+        self.ensure_live()
+    }
+
+    pub(super) fn check_commit(self, sequence: u64, sender: PeerId, permission: Permission,
+        grant_hash: &[u8;32], record: &[u8]) -> Result<(), &'static str> {
+        if sequence != self.scope.sequence || sender != self.scope.store_sender
+            || permission != Permission::Store || grant_hash != &self.scope.store_grant {
+            return Err("journal commit differs from approved storage ticket");
+        }
+        self.check(record)
+    }
+
+    pub(super) fn check(self,bytes:&[u8])->Result<(),&'static str>{
+        self.ensure_live()?;
+        self.scope.check_record(bytes)?;
+        self.ensure_live()
     }
 }
 

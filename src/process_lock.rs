@@ -34,6 +34,12 @@ impl ProcessLock {
             }
             Err(e) => return Err(format!("cannot inspect state lock {path:?}: {e}")),
         }
+        Self::acquire_existing(path)
+    }
+
+    /// Reopen a provisioned lock without creating a marker, even if its
+    /// directory entry disappears between an existence check and this open.
+    pub(super) fn acquire_existing(path: &Path) -> Result<Self, String> {
         #[cfg(windows)]
         let parent = crate::owner_file_access::check_private_parent(path)?;
         #[cfg(windows)]

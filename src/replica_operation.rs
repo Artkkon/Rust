@@ -197,10 +197,11 @@ pub(super) fn verify(
 /// verify at the signed start time, never authorize live network operations.
 /// Exact stored bytes must chain to an independently trusted current pin.
 /// This does not prove the actual past arrival time or Noise connection.
+/// The returned sender and permission come from the verified signed operation.
 pub(super) fn verify_history(
     head: &Head, membership: &VerifiedMembership, operation: &[u8],
     grant: &[u8], record: &[u8],
-) -> Result<Head, &'static str> {
+) -> Result<(Head, PeerId, Permission), &'static str> {
     if operation.len() <= FIXED + 64 || operation.len() > MAX_BYTES
         || !operation.starts_with(MAGIC)
     {
@@ -217,7 +218,8 @@ pub(super) fn verify_history(
     let sender = PeerId::from_bytes(sender_bytes).map_err(|_| "invalid historical sender")?;
     let start = u64::from_be_bytes(operation[119..127].try_into().unwrap());
     let input = Transfer { sender: &sender, permission, grant, record };
-    verify(head,membership,&input,&head.receiver,start,operation)
+    let next = verify(head,membership,&input,&head.receiver,start,operation)?;
+    Ok((next, sender, permission))
 }
 
 #[cfg(test)]

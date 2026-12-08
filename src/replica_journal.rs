@@ -4,6 +4,7 @@
 use crate::dhdr_format::MAX_RECORD;
 use crate::owner_file_access::{init_private_directory, open_regular, publish_new_private};
 use crate::process_lock::ProcessLock;
+use crate::replica_fetch_auth::Authorized;
 use crate::replica_grant::MAX_GRANT;
 use crate::replica_membership::VerifiedMembership;
 use crate::replica_operation::{self, Head, Transfer, MAX_BYTES};
@@ -50,7 +51,7 @@ fn lock(root: &Path, genesis: &Head) -> Result<ProcessLock, &'static str> {
     }
     // Never recreate a lost lock marker as part of reopening a journal.
     std::fs::symlink_metadata(root.join(LOCK)).map_err(|_| "missing replica journal lock")?;
-    let lock=ProcessLock::acquire(&root.join(LOCK)).map_err(|_| "replica journal locked or unsafe")?;
+    let lock=ProcessLock::acquire_existing(&root.join(LOCK)).map_err(|_| "replica journal locked or unsafe")?;
     if read(&root.join(MARKER),expected.len())? != expected {
         return Err("replica journal genesis mismatch");
     }
@@ -90,7 +91,14 @@ fn decode(bytes: &[u8]) -> Result<(&[u8], &[u8], &[u8]), &'static str> {
 
 fn path(root:&Path, sequence:u64)->PathBuf { root.join(format!("{sequence:016x}.dhcj")) }
 
-struct Loaded { head: Head, total: u64, payload: Option<Vec<u8>> }
+struct CommittedPayload {
+    bytes: Vec<u8>,
+    sender: PeerId,
+    permission: crate::replica_grant::Permission,
+    grant_hash: [u8;32],
+}
+
+struct Loaded { head: Head, total: u64, payload: Option<CommittedPayload> }
 
 /// The lock is held for enumeration, replay, and any subsequent publication.
 fn load_locked(root:&Path, genesis:&Head, membership:&VerifiedMembership,
@@ -120,8 +128,12 @@ fn load_locked(root:&Path, genesis:&Head, membership:&VerifiedMembership,
         total=total.checked_add(bytes.len() as u64).filter(|n| *n<=MAX_TOTAL)
             .ok_or("replica journal quota exceeded")?;
         let (op,grant,record)=decode(&bytes)?;
-        head=replica_operation::verify_history(&head,membership,op,grant,record)?;
-        if capture_payload && head.hash()==expected { payload=Some(record.to_vec()); }
+        let (next, sender, permission) = replica_operation::verify_history(&head,membership,op,grant,record)?;
+        head = next;
+        if capture_payload && head.hash()==expected {
+            payload = Some(CommittedPayload { bytes: record.to_vec(), sender, permission,
+                grant_hash: *blake3::hash(grant).as_bytes() });
+        }
     }
     if head.hash()!=expected { return Err("replica journal differs from trusted current pin"); }
     Ok(Loaded {head,total,payload})
@@ -160,7 +172,7 @@ pub(super) fn export_latest(root:&Path, genesis:&Head, membership:&VerifiedMembe
     }
     let _lock=lock(root,genesis)?;
     let loaded=load_locked(root,genesis,membership,expected,true)?;
-    let record=loaded.payload.ok_or("no verified payload at approved head")?;
+    let record=loaded.payload.ok_or("no verified payload at approved head")?.bytes;
     if loaded.head.sequence()!=sequence || record.len()!=record_len as usize
         || blake3::hash(&record).as_bytes()!=record_hash {
         return Err("replica export differs from independent approval");
@@ -170,6 +182,19 @@ pub(super) fn export_latest(root:&Path, genesis:&Head, membership:&VerifiedMembe
         return Err("published replica export mismatch");
     }
     Ok(())
+}
+
+/// Return an owned snapshot at the independently pinned current head. Keep
+/// the same lock through replay, scope validation and the final expiry check.
+pub(super) fn fetch_authorized(root: &Path, genesis: &Head, membership: &VerifiedMembership,
+    current: &[u8;32], authorization: Authorized) -> Result<Vec<u8>, &'static str> {
+    authorization.check_journal(genesis, membership, current)?;
+    let _lock = lock(root, genesis)?;
+    let loaded = load_locked(root, genesis, membership, current, true)?;
+    let payload = loaded.payload.ok_or("no verified payload at approved head")?;
+    authorization.check_commit(loaded.head.sequence(), payload.sender, payload.permission,
+        &payload.grant_hash, &payload.bytes)?;
+    Ok(payload.bytes)
 }
 
 /// Caller must supply fresh independent membership, current pin, actual
@@ -238,7 +263,36 @@ mod tests {
             append(root,&self.genesis,&self.roster,self.genesis.hash(),&self.input(),&self.receiver,&self.operation,||Ok(now))
         }
         fn committed_hash(&self)->[u8;32] { *blake3::hash(&self.operation).as_bytes() }
+        fn ticket(&self) -> crate::replica_lab::Ticket {
+            let context = self.roster.context();
+            let roster = replica_membership::issue(&context,
+                &[Member { peer: self.receiver, store: true, catch_up: false }], &self.key).unwrap();
+            crate::replica_lab::Ticket {
+                context, policy: Policy { profile: 0, manifest: [2;32], envelope: [3;32] },
+                authority: self.key.verifying_key().to_bytes(), roster, membership_hash: *self.roster.hash(),
+                approval: crate::replica_session::Approval {
+                    sender: self.sender, receiver: self.receiver, permission: Permission::Store,
+                    operation_hash: self.committed_hash(), grant_hash: *blake3::hash(&self.grant).as_bytes(),
+                    record_hash: *blake3::hash(&self.record).as_bytes(), record_len: self.record.len() as u32,
+                    sequence: 1,
+                },
+            }
+        }
+        fn authorize(&self, ticket: &crate::replica_lab::Ticket) -> Authorized {
+            use crate::replica_fetch_auth::{Pending, Scope};
+            let client = Keypair::generate_ed25519().public().to_peer_id();
+            let host = ticket.approval.receiver;
+            let scope = Scope::from_ticket(ticket, blake3::hash(ticket.text().as_bytes()).as_bytes(), client).unwrap();
+            let pending = Pending::issue(scope.clone(), &client, &host).unwrap();
+            let proof = scope.sign(pending.challenge(), &self.key).unwrap();
+            pending.authorize(&client, &host, &proof).unwrap()
+        }
+        fn fetch(&self, root: &Path) -> Result<Vec<u8>, &'static str> {
+            fetch_authorized(root, &self.genesis, &self.roster, &self.committed_hash(), self.authorize(&self.ticket()))
+        }
     }
+
+    mod fetch;
 
     #[test]
     fn reopen_replay_and_exact_ciphertext_are_bound() {
