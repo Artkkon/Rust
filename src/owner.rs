@@ -19,6 +19,7 @@ mod demo_payload_owner;
 mod owner_rotation_inventory;
 mod owner_rotation_decision;
 mod replica_readiness;
+mod replica_grant;
 mod owner_readiness_quorum;
 mod signed_owner_envelope;
 mod owner_file_access;

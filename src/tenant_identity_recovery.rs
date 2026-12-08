@@ -470,6 +470,21 @@ pub struct ReplicationAuthorizationSigner {
 }
 
 impl ReplicationAuthorizationSigner {
+    /// Issue only a storage/catch-up grant for this derived workload and
+    /// replica epoch. The owner must independently establish current
+    /// membership and key epoch before calling this experimental primitive.
+    pub(super) fn issue_replica_grant(
+        &self,
+        scope: &crate::replica_grant::Scope,
+        not_before: u64,
+        expires: u64,
+    ) -> Result<Vec<u8>, &'static str> {
+        if self.workload_id.as_bytes() != &scope.workload || self.replica_epoch != scope.replica_epoch {
+            return Err("replica grant differs from signer scope");
+        }
+        crate::replica_grant::issue(scope, not_before, expires, &self.key)
+    }
+
     pub fn public_key(&self) -> [u8; 32] {
         self.key.verifying_key().to_bytes()
     }
@@ -926,4 +941,27 @@ fn recovered_workload_authority_signs_only_its_demo_scope() {
     assert!(pending.authorize(&scope.client, &scope.host, &scope, &wrong_domain).is_err());
     let signature = authority.sign_demo_payload(&scope).unwrap().to_bytes();
     assert!(pending.authorize(&scope.client, &scope.host, &scope, &signature).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_replication_signer_issues_only_its_grant_scope() {
+    use crate::replica_grant::{self, Permission, Scope};
+    use libp2p::identity::Keypair;
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let passphrase = RecoveryPassphrase::empty();
+    let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
+    let workload = WorkloadId::from_bytes([7; 32]);
+    let signer = owner.derive_replication_authority(&phrase, &passphrase, workload, 3).unwrap();
+    let scope = Scope {
+        workload: [7; 32], key_epoch: 1, replica_epoch: 3, membership: [8; 32],
+        replica: Keypair::generate_ed25519().public().to_peer_id(),
+        permission: Permission::Store,
+    };
+    assert!(signer.issue_replica_grant(&Scope { workload: [9; 32], ..scope.clone() }, 100, 200).is_err());
+    assert!(signer.issue_replica_grant(&Scope { replica_epoch: 4, ..scope.clone() }, 100, 200).is_err());
+    let grant = signer.issue_replica_grant(&scope, 100, 200).unwrap();
+    replica_grant::verify(&grant, &scope, &scope.replica, &signer.public_key(), 150).unwrap();
+    let authority = owner.derive_workload_authority(&phrase, &passphrase, workload, 1).unwrap();
+    assert!(replica_grant::verify(&grant, &scope, &scope.replica, &authority.public_key(), 150).is_err());
 }

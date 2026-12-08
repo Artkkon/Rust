@@ -63,3 +63,6 @@ replica-sets.lock
 demo-payload-store.marker
 
 demo-payload-store.lock
+
+# Experimental signed replica grants (private metadata)
+*.dhgt
