@@ -470,19 +470,38 @@ pub struct ReplicationAuthorizationSigner {
 }
 
 impl ReplicationAuthorizationSigner {
-    /// Issue only a storage/catch-up grant for this derived workload and
-    /// replica epoch. The owner must independently establish current
-    /// membership and key epoch before calling this experimental primitive.
+    /// Issue a storage roster only for this derived workload and replica epoch.
+    /// The owner must independently approve the roster and its current context.
+    pub(super) fn issue_replica_membership(
+        &self,
+        context: &crate::replica_membership::Context,
+        members: &[crate::replica_membership::Member],
+    ) -> Result<Vec<u8>, &'static str> {
+        if self.workload_id.as_bytes() != &context.workload || self.replica_epoch != context.replica_epoch {
+            return Err("replica membership differs from signer scope");
+        }
+        crate::replica_membership::issue(context, members, &self.key)
+    }
+
+    /// Issue grants only for a verified, independently pinned roster and
+    /// its approved member/permission. No arbitrary membership hash input.
     pub(super) fn issue_replica_grant(
         &self,
-        scope: &crate::replica_grant::Scope,
+        membership: &crate::replica_membership::VerifiedMembership,
+        peer: &libp2p::PeerId,
+        permission: crate::replica_grant::Permission,
         not_before: u64,
         expires: u64,
     ) -> Result<Vec<u8>, &'static str> {
-        if self.workload_id.as_bytes() != &scope.workload || self.replica_epoch != scope.replica_epoch {
-            return Err("replica grant differs from signer scope");
+        let context = membership.context();
+        if self.workload_id.as_bytes() != &context.workload
+            || self.replica_epoch != context.replica_epoch
+            || &self.public_key() != membership.authority()
+        {
+            return Err("replica membership differs from signer scope or key");
         }
-        crate::replica_grant::issue(scope, not_before, expires, &self.key)
+        let scope = membership.grant_scope(peer, permission)?;
+        crate::replica_grant::issue(&scope, not_before, expires, &self.key)
     }
 
     pub fn public_key(&self) -> [u8; 32] {
@@ -946,22 +965,32 @@ fn recovered_workload_authority_signs_only_its_demo_scope() {
 #[cfg(test)]
 #[test]
 fn recovered_replication_signer_issues_only_its_grant_scope() {
-    use crate::replica_grant::{self, Permission, Scope};
+    use crate::replica_grant::Permission;
+    use crate::replica_membership::{Context, Member, VerifiedMembership};
     use libp2p::identity::Keypair;
     let phrase = RecoveryPhrase::generate().unwrap();
     let passphrase = RecoveryPassphrase::empty();
     let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
     let workload = WorkloadId::from_bytes([7; 32]);
     let signer = owner.derive_replication_authority(&phrase, &passphrase, workload, 3).unwrap();
-    let scope = Scope {
-        workload: [7; 32], key_epoch: 1, replica_epoch: 3, membership: [8; 32],
-        replica: Keypair::generate_ed25519().public().to_peer_id(),
-        permission: Permission::Store,
-    };
-    assert!(signer.issue_replica_grant(&Scope { workload: [9; 32], ..scope.clone() }, 100, 200).is_err());
-    assert!(signer.issue_replica_grant(&Scope { replica_epoch: 4, ..scope.clone() }, 100, 200).is_err());
-    let grant = signer.issue_replica_grant(&scope, 100, 200).unwrap();
-    replica_grant::verify(&grant, &scope, &scope.replica, &signer.public_key(), 150).unwrap();
-    let authority = owner.derive_workload_authority(&phrase, &passphrase, workload, 1).unwrap();
-    assert!(replica_grant::verify(&grant, &scope, &scope.replica, &authority.public_key(), 150).is_err());
+    let context = Context { workload: [7;32], key_epoch: 1, replica_epoch: 3 };
+    let peer = Keypair::generate_ed25519().public().to_peer_id();
+    let members = [Member { peer, store: true, catch_up: false }];
+    assert!(signer.issue_replica_membership(&Context { workload: [9;32], ..context }, &members).is_err());
+    assert!(signer.issue_replica_membership(&Context { replica_epoch: 4, ..context }, &members).is_err());
+    let bytes = signer.issue_replica_membership(&context,&members).unwrap();
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let roster = VerifiedMembership::verify(&bytes,context,&hash,&signer.public_key()).unwrap();
+    let grant = signer.issue_replica_grant(&roster,&peer,Permission::Store,100,200).unwrap();
+    roster.verify_grant(&grant,&peer,Permission::Store,150).unwrap();
+    assert!(signer.issue_replica_grant(&roster,&peer,Permission::CatchUp,100,200).is_err());
+    let outsider = Keypair::generate_ed25519().public().to_peer_id();
+    assert!(signer.issue_replica_grant(&roster,&outsider,Permission::Store,100,200).is_err());
+    let next = owner.derive_replication_authority(&phrase,&passphrase,workload,4).unwrap();
+    assert!(next.issue_replica_grant(&roster,&peer,Permission::Store,100,200).is_err());
+    let authority = owner.derive_workload_authority(&phrase,&passphrase,workload,1).unwrap();
+    assert!(VerifiedMembership::verify(&bytes,context,&hash,&authority.public_key()).is_err());
+    let other_owner = TenantRecoveryBundleV2::create(&phrase,&passphrase,1).unwrap();
+    let other = other_owner.derive_replication_authority(&phrase,&passphrase,workload,3).unwrap();
+    assert!(other.issue_replica_grant(&roster,&peer,Permission::Store,100,200).is_err());
 }

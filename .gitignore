@@ -66,3 +66,6 @@ demo-payload-store.lock
 
 # Experimental signed replica grants (private metadata)
 *.dhgt
+
+# Experimental signed replica membership (private topology metadata)
+*.dhrm
