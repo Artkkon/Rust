@@ -1,13 +1,19 @@
 //! Explicit offline demo storage. No network listener, tenant keys, runtime,
 //! DHT, production namespace, or automatic admission. The local operator
 //! supplies an independently trusted exact record hash for each operation.
-use crate::dhdr_format::{validate_payload, MAX_RECORD};
+use crate::dhdr_format::{validate_payload, HEADER_LEN, MAX_RECORD};
+use crate::process_lock::ProcessLock;
 use crate::owner_file_access::{init_private_directory, open_regular, publish_new_private};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MARKER_NAME: &str = "demo-payload-store.marker";
+const LOCK_NAME: &str = "demo-payload-store.lock";
+// Experimental, per-directory limits on committed logical file bytes.
+// Not disk block accounting or a production storage tariff.
+const MAX_RECORDS: usize = 16;
+const MAX_STORE_BYTES: u64 = 4 * MAX_RECORD as u64;
 const MARKER: &[u8] = b"DecentralHost/offline-demo-payload-store/v1\n";
 pub(super) const USAGE: &str = "init-demo-payload-store <new-private-directory>\n\
     demo-store-payload <private-demo-directory> <private-source> --expect-record-hash <64 hex>\n\
@@ -49,10 +55,82 @@ fn load_record(path: &Path, pin: &[u8; 32]) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
+#[derive(Default)]
+struct Usage {
+    records: usize,
+    bytes: u64,
+}
+
+impl Usage {
+    fn check_add(&self, len: u64) -> Result<(), &'static str> {
+        if self.records >= MAX_RECORDS
+            || self.bytes.checked_add(len).filter(|n| *n <= MAX_STORE_BYTES).is_none()
+        {
+            return Err("offline demo store quota exceeded");
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, len: u64) -> Result<(), &'static str> {
+        self.check_add(len)?;
+        self.records += 1;
+        self.bytes += len;
+        Ok(())
+    }
+}
+
+// Call only under the store's exclusive process lock. Fail closed on
+// unrecognized entries, including abandoned publication temporaries.
+// Never delete, repair or silently omit unknown files.
+fn measure(root: &Path) -> Result<Usage, &'static str> {
+    let mut usage = Usage::default();
+    let mut entries = 0usize;
+    for entry in std::fs::read_dir(root).map_err(|_| "cannot enumerate demo store")? {
+        entries += 1;
+        if entries > MAX_RECORDS + 2 {
+            return Err("offline demo store contains too many entries");
+        }
+        let entry = entry.map_err(|_| "cannot inspect demo store entry")?;
+        let name = entry.file_name();
+        if name == OsStr::new(MARKER_NAME) || name == OsStr::new(LOCK_NAME) {
+            continue;
+        }
+        let name = name.to_str().ok_or("invalid demo store filename")?;
+        let digest = name.strip_suffix(".dhdr").ok_or("unexpected demo store entry")?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("invalid demo store record filename");
+        }
+        let file = open_regular(&entry.path(), true)?;
+        let len = file.metadata().map_err(|_| "cannot inspect demo record size")?.len();
+        if !(HEADER_LEN as u64 + 16..=MAX_RECORD as u64).contains(&len) {
+            return Err("invalid stored demo record size");
+        }
+        usage.add(len)?;
+    }
+    Ok(usage)
+}
+
 fn transfer(root: &Path, file: &Path, pin: &[u8; 32], store: bool) -> Result<(), &'static str> {
     let slot = record_path(root, pin)?;
+    let _lock = ProcessLock::acquire(&root.join(LOCK_NAME))
+        .map_err(|_| "cannot acquire exclusive demo store lock")?;
+    // Recheck the marker after acquiring the lock.
+    record_path(root, pin)?;
+    let usage = measure(root)?;
     let (source, output) = if store { (file, slot.as_path()) } else { (slot.as_path(), file) };
+    if !store {
+        let _parent = crate::owner_file_access::check_private_parent(output)?;
+        let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent = std::fs::canonicalize(parent).map_err(|_| "cannot resolve demo output directory")?;
+        let root = std::fs::canonicalize(root).map_err(|_| "cannot resolve demo store directory")?;
+        if parent.starts_with(&root) {
+            return Err("demo fetch output must be outside the store");
+        }
+    }
     let bytes = load_record(source, pin)?;
+    if store {
+        usage.check_add(bytes.len() as u64)?;
+    }
     // The existing private publication primitive never replaces a name.
     // No implicit adoption, overwrite, deletion, or key material.
     publish_new_private(output, &bytes)?;
@@ -90,7 +168,7 @@ pub(super) fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dhdr_format::{HEADER_LEN, MAGIC};
+    use crate::dhdr_format::MAGIC;
 
     // Synthetic framing only: a storage host cannot authenticate the tag.
     fn framed() -> Vec<u8> {
@@ -164,7 +242,7 @@ mod tests {
         trailing.push(0);
         assert!(validate_payload(&trailing).is_err());
         assert!(validate_payload(&trailing[..HEADER_LEN-1]).is_err());
-        assert_eq!(root.read_dir().unwrap().count(), 1);
+        assert_eq!(root.read_dir().unwrap().count(), 2);
     }
 
     #[test]
@@ -175,5 +253,68 @@ mod tests {
         assert_eq!(read_bounded(&path, 3).unwrap(), b"123");
         assert!(read_bounded(&path, 2).is_err());
         assert_eq!(run("demo-store-payload", ["missing", "missing"].into_iter().map(OsString::from)), Err(USAGE));
+    }
+
+    #[test]
+    fn quota_arithmetic_rejects_excess_and_overflow() {
+        let mut usage = Usage::default();
+        for _ in 0..4 {
+            usage.add(MAX_RECORD as u64).unwrap();
+        }
+        assert_eq!(usage.bytes, MAX_STORE_BYTES);
+        assert!(usage.check_add(1).is_err());
+        assert!(Usage::default().check_add(u64::MAX).is_err());
+        let usage = Usage { records: MAX_RECORDS, bytes: 0 };
+        assert!(usage.check_add(1).is_err());
+    }
+
+    #[test]
+    fn record_count_quota_survives_reopen_and_fetch_stays_available() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let root = dir.path().join("demo");
+        init(&root).unwrap();
+        let mut first = None;
+        for i in 0..=MAX_RECORDS {
+            let mut bytes = framed();
+            *bytes.last_mut().unwrap() = i as u8;
+            let source = dir.path().join(format!("source-{i}.dhdr"));
+            publish_new_private(&source, &bytes).unwrap();
+            let pin = *blake3::hash(&bytes).as_bytes();
+            if i == 0 { first = Some(pin); }
+            let result = transfer(&root, &source, &pin, true);
+            if i < MAX_RECORDS {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err("offline demo store quota exceeded"));
+                assert!(!record_path(&root, &pin).unwrap().exists());
+            }
+        }
+        let output = dir.path().join("returned.dhdr");
+        transfer(&root, &output, &first.unwrap(), false).unwrap();
+        assert_eq!(measure(&root).unwrap().records, MAX_RECORDS);
+    }
+
+    #[test]
+    fn store_lock_and_unexpected_entries_fail_closed() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let root = dir.path().join("demo");
+        init(&root).unwrap();
+        let source = dir.path().join("source.dhdr");
+        let bytes = framed();
+        let pin = *blake3::hash(&bytes).as_bytes();
+        publish_new_private(&source, &bytes).unwrap();
+        let lock = ProcessLock::acquire(&root.join(LOCK_NAME)).unwrap();
+        assert!(transfer(&root, &source, &pin, true).is_err());
+        drop(lock);
+        transfer(&root, &source, &pin, true).unwrap();
+        let inside = root.join("copy.dhdr");
+        assert!(transfer(&root, &inside, &pin, false).is_err());
+        assert!(!inside.exists());
+        let orphan = root.join(".owner-test.pending.dhwe");
+        publish_new_private(&orphan, b"partial").unwrap();
+        let output = dir.path().join("output.dhdr");
+        assert!(transfer(&root, &output, &pin, false).is_err());
+        assert!(!output.exists());
+        assert!(orphan.exists());
     }
 }

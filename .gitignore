@@ -61,3 +61,5 @@ replica-sets.lock
 
 # Local offline demo payload store marker
 demo-payload-store.marker
+
+demo-payload-store.lock
