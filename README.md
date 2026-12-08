@@ -177,6 +177,20 @@ Both input and output must use the existing private filesystem policy; the desti
 Plaintext exists in owner process memory and, for opening, in a private output file. If private publication is interrupted or cleanup fails, a `.owner-*.pending.dhwe` orphan may contain plaintext. Inspect and protect such files; never transfer them to a host. A publication error may occur after the final file was created; inspect before retrying. This is not proof of secure erasure or power-loss durability. No network transfer, activation, replication, or execution key release is enabled by these commands.
 
 
+### Offline demo payload storage (no P2P yet)
+
+The node binary can copy an independently pinned DHDR v1 payload into an explicitly initialized private demo store and copy it back out. Use only disposable test workloads. Example commands (replace paths and the 64-hex digest with the independently trusted digest printed by the owner):
+
+```sh
+cargo run --locked -- init-demo-payload-store /private/new-demo
+cargo run --locked -- demo-store-payload /private/new-demo /private/incoming.dhdr --expect-record-hash <digest>
+cargo run --locked -- demo-fetch-payload /private/new-demo /private/returned.dhdr --expect-record-hash <digest>
+```
+
+All input/output files and the store must satisfy the existing private filesystem policy. Use directories outside the repository. The store directory must be new at initialization; a failed initialization may leave a directory requiring offline inspection. The marker is checked on each operation; the immutable slot name is the lowercase BLAKE3 digest. Both directions check exact bytes, DHDR version, payload kind, sequence zero, key epoch, profile, context fields and length (at most 16 MiB plaintext plus 216 bytes framing). Existing destinations are rejected. Only a structurally valid record with the independently provided hash is accepted: the storage node cannot authenticate the AEAD tag, prove encryption, or infer tenant authority from a hash. The trusted local operator authorizes each copy, and the owner must still authenticate the returned file with open-owner-payload. No tenant keys are loaded by these commands. Keep source and output under local trusted account control and do not modify concurrently. Publication errors may leave private temporary files or a complete final file; inspect rather than overwrite.
+
+This is an offline, operator-controlled staging tool, not a network admission or storage service. Transfer the ciphertext manually using a trusted transport. No network RPC, production storage, DHT advertisement, execution, quota accounting, lease, or distributed authorization has been enabled. Total storage quota and authenticated remote operations must be implemented before accepting untrusted network uploads.
+
 ### Experimental owner data staging
 
 `stage-rotation-data` uses the arguments of `verify-prepared-rotation`, followed in order by `--data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>`. The exact source and prepared package hashes must be independently trusted. Only DHDR v1 records are accepted; the legacy SealedWorkload format is not supported or converted. The local payload commands above can create DHDR payload records; there is still no deployment/import CLI. This stage re-encrypts one bounded record (maximum 16 MiB plaintext) in the owner process, validates the result, exclusively publishes a new ciphertext file and prints its hash. The current key, registry, source ciphertext and replica state are never modified. No activation, deployment, full dataset migration, or automatic freshness is implemented. Plaintext exists in owner process memory during staging; no claim of complete memory isolation is made.

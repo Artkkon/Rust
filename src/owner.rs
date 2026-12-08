@@ -10,6 +10,7 @@ mod owner_vault;
 mod owner_key_registry;
 mod owner_rotation;
 mod owner_data;
+mod dhdr_format;
 mod owner_rotation_inventory;
 mod owner_rotation_decision;
 mod replica_readiness;

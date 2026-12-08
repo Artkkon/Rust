@@ -58,3 +58,6 @@ restore-node-*.dhnr
 # Permanent local node state lock markers
 host-offers.lock
 replica-sets.lock
+
+# Local offline demo payload store marker
+demo-payload-store.marker

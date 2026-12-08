@@ -1,6 +1,8 @@
 mod privacy_profile;
 mod dashboard;
 mod demo_keys;
+mod dhdr_format;
+mod demo_payload_store;
 #[cfg(windows)]
 mod private_file_windows;
 mod economy;
@@ -111,6 +113,17 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
             }
         };
     }
+    if let Some(name @ ("init-demo-payload-store" | "demo-store-payload" | "demo-fetch-payload")) =
+        command.as_deref().and_then(OsStr::to_str)
+    {
+        return match demo_payload_store::run(name, args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
     if command.as_deref() == Some(OsStr::new("check-manifest")) {
         return match manifest_cli::run(args) {
             Ok(()) => Ok(ExitCode::SUCCESS),
@@ -211,6 +224,7 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");
     println!("{}", manifest_cli::USAGE);
+    println!("{}", demo_payload_store::USAGE);
     println!("{}", identity::PROTECT_USAGE);
     println!("{}", identity::DPAPI_USAGE);
     #[cfg(any(windows, target_os = "linux"))]

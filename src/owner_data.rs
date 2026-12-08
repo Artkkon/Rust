@@ -9,11 +9,8 @@ use sha2::Sha256;
 use rand::{rngs::OsRng, RngCore};
 use zeroize::{Zeroize, Zeroizing};
 
-const MAGIC: &[u8; 6] = b"DHDR\x00\x01";
-const CONTEXT_LEN: usize = 6 + 32 + 8 + 1 + 32 + 1 + 8 + 32 + 32;
-const HEADER_LEN: usize = CONTEXT_LEN + 32 + 12 + 4;
-pub(super) const MAX_PLAINTEXT: usize = 16 * 1024 * 1024;
-pub(super) const MAX_RECORD: usize = HEADER_LEN + MAX_PLAINTEXT + 16;
+use crate::dhdr_format::{MAGIC, CONTEXT_LEN, HEADER_LEN};
+pub(super) use crate::dhdr_format::{MAX_PLAINTEXT, MAX_RECORD};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DataKind { Payload, State }
@@ -175,6 +172,7 @@ pub(super) fn transform_payload_file(
         None => {
             let plaintext = read_private_bounded(source, MAX_PLAINTEXT)?;
             let record = seal(key, context, plaintext.as_slice())?;
+            crate::dhdr_format::validate_payload(&record)?;
             let verified = open(key, context, &record)?;
             if verified.as_slice() != plaintext.as_slice() {
                 return Err("owner payload self-check failed");
@@ -191,6 +189,7 @@ pub(super) fn transform_payload_file(
             if &hash != expected {
                 return Err("owner payload does not match the trusted record hash");
             }
+            crate::dhdr_format::validate_payload(record.as_slice())?;
             let plaintext = open(key, context, record.as_slice())?;
             // Authentication is complete before writing any plaintext.
             // The private publication helper can retain an orphan on failure;
