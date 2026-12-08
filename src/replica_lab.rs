@@ -97,12 +97,9 @@ pub(super) fn prompt_ticket()->Result<Ticket,&'static str>{
     Ticket::parse(&text,&pin)
 }
 
-pub(super) fn verify_saved(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<(),&'static str>{
-    let usage="demo-dhrp-verify-receipt <private-ticket> <independent-ticket-hash> <private-receipt>";
-    let ticket=args.next().ok_or(usage)?;
-    let pin=hex_field(&args.next().and_then(|v|v.into_string().ok()).ok_or(usage)?)?;
-    let receipt=args.next().ok_or(usage)?;
-    if args.next().is_some(){return Err(usage);}
+/// Load a previously retained exact ticket and verify its original receipt.
+/// The caller provides an independently retained ticket pin.
+pub(super) fn load_saved(ticket:&Path,pin:&[u8;32],receipt:&Path)->Result<Ticket,&'static str>{
     let read=|path:&Path,limit:usize|->Result<Vec<u8>,&'static str>{
         let mut bytes=Vec::new();
         crate::owner_file_access::open_regular(path,true)?.take((limit+1) as u64)
@@ -110,9 +107,19 @@ pub(super) fn verify_saved(mut args:impl Iterator<Item=std::ffi::OsString>)->Res
         if bytes.len()>limit{return Err("laboratory file exceeds limit");}
         Ok(bytes)
     };
-    let bytes=read(Path::new(&ticket),MAX_TICKET)?;
-    let ticket=Ticket::parse(std::str::from_utf8(&bytes).map_err(|_|"invalid ticket encoding")?,&pin)?;
-    replica_receipt::verify(&ticket.receipt_scope(),&read(Path::new(&receipt),replica_receipt::LEN)?)?;
+    let bytes=read(ticket,MAX_TICKET)?;
+    let ticket=Ticket::parse(std::str::from_utf8(&bytes).map_err(|_|"invalid ticket encoding")?,pin)?;
+    replica_receipt::verify(&ticket.receipt_scope(),&read(receipt,replica_receipt::LEN)?)?;
+    Ok(ticket)
+}
+
+pub(super) fn verify_saved(mut args:impl Iterator<Item=std::ffi::OsString>)->Result<(),&'static str>{
+    let usage="demo-dhrp-verify-receipt <private-ticket> <independent-ticket-hash> <private-receipt>";
+    let ticket=args.next().ok_or(usage)?;
+    let pin=hex_field(&args.next().and_then(|v|v.into_string().ok()).ok_or(usage)?)?;
+    let receipt=args.next().ok_or(usage)?;
+    if args.next().is_some(){return Err(usage);}
+    load_saved(Path::new(&ticket),&pin,Path::new(&receipt))?;
     println!("DHRC signature and exact approved replica operation verified. No proof of continued retention.");
     Ok(())
 }

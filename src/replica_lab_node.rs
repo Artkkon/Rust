@@ -28,7 +28,8 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
         println!("Verified DHDR exported: {} bytes, BLAKE3 {}",a.record_len,hex::encode(a.record_hash));
         return Ok(());
     }
-    let pinned=command=="demo-dhrp-receive-pinned";
+    let fetch=command=="demo-dhrf-serve-pinned";
+    let pinned=command=="demo-dhrp-receive-pinned" || fetch;
     if command!="demo-dhrp-receive" && !pinned{return Err("unknown laboratory command".into());}
     let port:u16=args.next().and_then(|v|v.into_string().ok()).ok_or("missing laboratory port")?.parse()?;
     if port==0{return Err("laboratory requires explicit nonzero port".into());}
@@ -66,6 +67,29 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
     let ticket=replica_lab::prompt_ticket()?;
     if ticket.approval.receiver!=local{return Err("ticket differs from this receiver PeerId".into());}
     let (membership,genesis)=ticket.verified()?;
+    if fetch{
+        // No journal creation, repair, export, or pin advancement here.
+        let current=ticket.approval.operation_hash;
+        let pin=*blake3::hash(ticket.text().as_bytes()).as_bytes();
+        let client_text=replica_lab::line("Enter the independently compared NEW DHRF client PeerId:",127)?;
+        let client:libp2p::PeerId=client_text.parse()?;
+        if client.to_string()!=client_text{return Err("noncanonical DHRF client PeerId".into());}
+        let scope=crate::replica_fetch_auth::Scope::from_ticket(&ticket,&pin,client)?;
+        // Do not touch the journal until fresh proof and EOF are verified.
+        // fetch_authorized replays the exact pinned existing head.
+        let policy=crate::replica_fetch_server::Policy{root,genesis,membership,current,scope};
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async{
+            let listener=bounded(Duration::from_secs(8),Listener::bind_at(&key,port,bind_ip,client_ip)).await?;
+            println!("DHRF READY on {bind_ip}:{}; now confirm retrieval on owner.",listener.port);
+            let connection=bounded(Duration::from_secs(300),listener.accept(client)).await?;
+            bounded(crate::demo_payload_transport::EXCHANGE,connection.exchange_replica_fetch(|mut stream,remote,local|async move{
+                crate::replica_fetch_server::serve(&mut stream,policy,remote,local).await
+            })).await
+        })?;
+        println!("DHRF laboratory response sent; no proof of owner receipt or decryption.");
+        return Ok(());
+    }
     replica_journal::init(&root,&genesis)?;
     let current=*genesis.hash();
     let policy=replica_server::Policy{root,genesis,membership,current,approval:ticket.approval};

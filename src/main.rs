@@ -83,7 +83,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
         #[cfg(not(any(windows, target_os = "linux")))]
         return Err("protected laboratory identity is supported on Windows/Linux only".into());
     }
-    if let Some(name @ ("demo-dhrp-receive" | "demo-dhrp-receive-pinned" | "demo-dhrp-check" | "demo-dhrp-export" | "demo-dhrp-verify-receipt")) =
+    if let Some(name @ ("demo-dhrp-receive" | "demo-dhrp-receive-pinned" | "demo-dhrp-check" | "demo-dhrp-export" | "demo-dhrp-verify-receipt" | "demo-dhrf-serve-pinned")) =
         command.as_deref().and_then(OsStr::to_str)
     {
         replica_lab_node::run(name,args)?;
