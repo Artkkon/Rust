@@ -6,6 +6,7 @@ mod demo_payload_auth;
 mod demo_payload_wire;
 mod demo_payload_session;
 mod demo_payload_server;
+mod demo_payload_transport;
 mod demo_payload_store;
 #[cfg(windows)]
 mod private_file_windows;
@@ -55,6 +56,11 @@ use std::process::ExitCode;
 fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(OsStr::new("demo-dhpf-serve")) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(demo_payload_server::run(args))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     #[cfg(any(windows, target_os = "linux"))]
     {
         let backup_command = match command.as_deref().and_then(OsStr::to_str) {

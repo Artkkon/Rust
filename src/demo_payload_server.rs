@@ -1,4 +1,4 @@
-//! Node-only demo session adapter; no registration with libp2p yet.
+//! Node-side DHPF adapter. The operator supplies policy independently of the connection.
 use crate::demo_payload_auth::{Operation, PendingRequest, Scope};
 use crate::demo_payload_session::{begin, expect_eof, invalid, SESSION_LIMIT};
 use crate::demo_payload_store::{authorized_fetch, authorized_store};
@@ -7,13 +7,39 @@ use futures::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use libp2p::PeerId;
 use std::{io, path::Path};
 
+pub(super) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::demo_payload_transport::{bounded, hex_field, Approval, Listener, EXCHANGE};
+    use libp2p::identity::Keypair;
+    let root = std::path::PathBuf::from(args.next().ok_or("missing private demo store")?);
+    let mut next = || args.next().and_then(|v| v.into_string().ok()).ok_or("missing DHPF host argument");
+    let port = next()?.parse()?;
+    let client = next()?.parse()?;
+    let authority = hex_field(&next()?)?;
+    let approval = Approval::parse(&mut args)?;
+    if args.next().is_some() { return Err("unexpected DHPF host argument".into()); }
+    let host_key = Keypair::generate_ed25519();
+    let host = host_key.public().to_peer_id();
+    let scope = approval.scope(client, host);
+    let listener = Listener::bind(&host_key, port).await?;
+    println!("DHPF listening on 127.0.0.1:{}; host PeerId {host}", listener.port);
+    bounded(EXCHANGE, serve_one(listener, &root, scope, authority)).await?;
+    Ok(())
+}
+
+async fn serve_one(listener: crate::demo_payload_transport::Listener, root: &Path,
+    scope: Scope, authority: [u8; 32]) -> io::Result<()> {
+    listener.accept(scope.client).await?.exchange(|mut stream, remote, local| async move {
+        serve(&mut stream, root, scope, &authority, &remote, &local).await
+    }).await
+}
+
 /// The root, approved scope and public key come exclusively from trusted
 /// local policy. Peer arguments must come from actual authenticated
 /// transport and local identity. One call accepts at most one operation.
 /// The caller must drop the stream on error and bound concurrent sessions.
-/// This prototype performs bounded synchronous filesystem I/O: a timeout
-/// cannot interrupt publication. A missing acknowledgement may mean that
-/// storage completed. Future live integration must isolate blocking I/O.
+/// A timeout cannot interrupt a publication already running on the blocking
+/// pool. Its permit stays with the worker even if the session is cancelled.
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     root: &Path,
@@ -40,18 +66,41 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Operation::Store => {
                 write_frame(stream, Kind::Ready, &[]).await?;
                 let (_, bytes) = read_frame(stream, Expected::Payload(scope.record_len)).await?;
-                expect_eof(stream).await?;
-                authorized_store(root, token, &bytes).map_err(invalid)?;
+                expect_request_end(stream).await?;
+                let root = root.to_owned();
+                file_job(move || authorized_store(&root, token, &bytes)).await?;
                 write_frame(stream, Kind::Stored, &[]).await?;
             }
             Operation::Fetch => {
-                expect_eof(stream).await?;
-                let bytes = authorized_fetch(root, token).map_err(invalid)?;
+                expect_request_end(stream).await?;
+                let root = root.to_owned();
+                let bytes = file_job(move || authorized_fetch(&root, token)).await?;
                 write_frame(stream, Kind::Payload, &bytes).await?;
             }
         }
         stream.close().await
     }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "demo server session timed out"))?
+}
+
+async fn expect_request_end<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<()> {
+    expect_eof(stream).await?;
+    // In the locked Yamux implementation a remote RST can also read as EOF.
+    // A real remote FIN leaves our write half usable. poll_write checks that
+    // state even for an empty slice; this adds no bytes to the DHPF transcript.
+    stream.write(&[]).await.map_err(|_| invalid("demo request stream reset before completion"))?;
+    Ok(())
+}
+
+static FILE_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn file_job<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> io::Result<T> {
+    let permit = FILE_JOBS.acquire().await.map_err(|_| invalid("demo store closed"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work().map_err(invalid)
+    }).await.map_err(|_| io::Error::other("demo storage worker stopped"))?
 }
 
 #[cfg(test)]
@@ -64,7 +113,7 @@ mod tests {
     use rand::rngs::OsRng;
     use std::path::PathBuf;
 
-    fn fixture() -> (crate::owner_file_access::PrivateTestDir, PathBuf, Vec<u8>, Scope, SigningKey) {
+    pub(super) fn fixture() -> (crate::owner_file_access::PrivateTestDir, PathBuf, Vec<u8>, Scope, SigningKey) {
         let dir = crate::owner_file_access::private_test_dir();
         let root = dir.path().join("demo");
         crate::demo_payload_store::init(&root).unwrap();
@@ -96,7 +145,7 @@ mod tests {
         (Duplex(a), Duplex(b))
     }
 
-    fn slot(root: &Path, scope: &Scope) -> PathBuf {
+    pub(super) fn slot(root: &Path, scope: &Scope) -> PathBuf {
         root.join(format!("{}.dhdr", hex::encode(scope.record_hash)))
     }
 
@@ -182,3 +231,7 @@ mod tests {
         assert!(!slot(&root, &scope).exists());
     }
 }
+
+#[cfg(test)]
+#[path = "demo_payload_network_tests.rs"]
+mod network_tests;

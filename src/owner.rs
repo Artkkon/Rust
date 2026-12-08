@@ -14,6 +14,8 @@ mod dhdr_format;
 mod demo_payload_auth;
 mod demo_payload_wire;
 mod demo_payload_session;
+mod demo_payload_transport;
+mod demo_payload_owner;
 mod owner_rotation_inventory;
 mod owner_rotation_decision;
 mod replica_readiness;
@@ -220,6 +222,7 @@ fn run() -> Result<(), &'static str> {
             println!("Replica ciphertext-readiness signature verified. No distributed commitment or activation.");
             return Ok(());
         }
+        Some("demo-dhpf-transfer") => return demo_payload_owner::run(args),
         Some("verify-descriptor") => false,
         Some("verify-recovery") => true,
         _ => return Err(usage),

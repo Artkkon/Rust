@@ -41,7 +41,7 @@ fn read_bounded(path: &Path, exact_len: usize, private: bool) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn load_descriptor(
+pub(super) fn load_descriptor(
     path: &Path,
     expected: &[u8; 16],
 ) -> Result<TenantRecoveryBundleV2, &'static str> {

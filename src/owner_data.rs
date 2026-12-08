@@ -125,7 +125,7 @@ pub(super) fn open(
 
 // Read at most limit + 1 bytes from a checked private regular file. The
 // fixed-size zeroizing buffer avoids growth/reallocation of plaintext.
-fn read_private_bounded(path: &std::path::Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+pub(super) fn read_private_bounded(path: &std::path::Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     use std::io::Read;
     let mut file = crate::owner_file_access::open_regular(path, true)?;
     let mut bytes = Zeroizing::new(vec![0u8; limit + 1]);

@@ -31,15 +31,21 @@ pub(super) struct Scope {
     pub challenge: [u8; 32],
 }
 
+pub(super) fn validate_record_scope(
+    workload: &[u8; 32], epoch: u32, hash: &[u8; 32], len: u32,
+) -> Result<(), &'static str> {
+    if *workload == [0; 32] || !(1..(1u32 << 31)).contains(&epoch) || *hash == [0; 32]
+        || !(HEADER_LEN + 16..=MAX_RECORD).contains(&(len as usize))
+    {
+        return Err("invalid demo payload authorization scope");
+    }
+    Ok(())
+}
+
 impl Scope {
     pub(super) fn transcript(&self) -> Result<Vec<u8>, &'static str> {
-        if self.workload_id == [0; 32]
-            || !(1..(1u32 << 31)).contains(&self.key_epoch)
-            || self.record_hash == [0; 32]
-            || !(HEADER_LEN + 16..=MAX_RECORD).contains(&(self.record_len as usize))
-            || self.client == self.host
-            || self.challenge == [0; 32]
-        {
+        validate_record_scope(&self.workload_id, self.key_epoch, &self.record_hash, self.record_len)?;
+        if self.client == self.host || self.challenge == [0; 32] {
             return Err("invalid demo payload authorization scope");
         }
         let mut bytes = DOMAIN.to_vec();
