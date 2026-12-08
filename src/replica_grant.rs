@@ -9,7 +9,7 @@ const DOMAIN: &[u8] = b"DecentralHost/ReplicaGrant/signature/v1\0";
 const HEADER: usize = 96;
 const SIGNATURE_LEN: usize = 64;
 const MAX_PEER_LEN: usize = 255;
-const MAX_GRANT: usize = HEADER + MAX_PEER_LEN + SIGNATURE_LEN;
+pub(super) const MAX_GRANT: usize = HEADER + MAX_PEER_LEN + SIGNATURE_LEN;
 // Experimental policy: at most one day, with no implicit clock tolerance.
 const MAX_VALIDITY: u64 = 86_400;
 

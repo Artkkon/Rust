@@ -20,6 +20,7 @@ mod replica_grant;
 mod replica_membership;
 mod replica_transition;
 mod replica_operation;
+mod replica_journal;
 #[cfg(any(windows, target_os = "linux"))]
 mod identity_restore_intent;
 #[cfg(target_os = "linux")]

@@ -72,3 +72,8 @@ demo-payload-store.lock
 
 # Experimental local signed membership transitions
 *.dhmt
+
+# Experimental local replica payload commit journal
+*.dhcj
+replica-journal.marker
+replica-journal.lock

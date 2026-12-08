@@ -10,7 +10,7 @@ const MAGIC: &[u8; 6] = b"DHOP\x00\x01";
 const DOMAIN: &[u8] = b"DecentralHost/ReplicaOperation/payload/v1\0";
 const MAX_VALIDITY: u64 = 300;
 const FIXED: usize = 235;
-const MAX_BYTES: usize = FIXED + 2 * 256 + 64;
+pub(super) const MAX_BYTES: usize = FIXED + 2 * 256 + 64;
 
 #[derive(Clone, Copy)]
 pub(super) struct Policy {
@@ -74,6 +74,14 @@ impl Head {
 
     pub(super) fn hash(&self) -> &[u8; 32] { &self.hash }
     pub(super) fn sequence(&self) -> u64 { self.sequence }
+
+    pub(super) fn check_genesis(&self, membership: &VerifiedMembership) -> Result<(), &'static str> {
+        let expected = Self::initial(membership, self.receiver, self.policy)?;
+        if self.sequence != 0 || self.hash != expected.hash {
+            return Err("journal genesis differs from approved membership");
+        }
+        Ok(())
+    }
 
     fn body(
         &self, membership: &VerifiedMembership, input: &Transfer<'_>,
@@ -183,6 +191,33 @@ pub(super) fn verify(
     next.sequence = head.sequence.checked_add(1).ok_or("replica operation sequence exhausted")?;
     next.hash = *blake3::hash(bytes).as_bytes();
     Ok(next)
+}
+
+/// Historical integrity only: recover the signed sender and permission,
+/// verify at the signed start time, never authorize live network operations.
+/// Exact stored bytes must chain to an independently trusted current pin.
+/// This does not prove the actual past arrival time or Noise connection.
+pub(super) fn verify_history(
+    head: &Head, membership: &VerifiedMembership, operation: &[u8],
+    grant: &[u8], record: &[u8],
+) -> Result<Head, &'static str> {
+    if operation.len() <= FIXED + 64 || operation.len() > MAX_BYTES
+        || !operation.starts_with(MAGIC)
+    {
+        return Err("invalid historical replica operation");
+    }
+    let permission = match operation[118] {
+        1 => Permission::Store,
+        2 => Permission::CatchUp,
+        _ => return Err("invalid historical permission"),
+    };
+    let len = operation[FIXED] as usize;
+    let sender_bytes = operation.get(FIXED+1..FIXED+1+len)
+        .ok_or("truncated historical sender")?;
+    let sender = PeerId::from_bytes(sender_bytes).map_err(|_| "invalid historical sender")?;
+    let start = u64::from_be_bytes(operation[119..127].try_into().unwrap());
+    let input = Transfer { sender: &sender, permission, grant, record };
+    verify(head,membership,&input,&head.receiver,start,operation)
 }
 
 #[cfg(test)]
