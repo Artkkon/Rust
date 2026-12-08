@@ -17,6 +17,17 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
         println!("Approved ciphertext hash: {}",hex::encode(ticket.approval.record_hash));
         return Ok(());
     }
+    if command=="demo-dhrp-export"{
+        let output=PathBuf::from(args.next().ok_or("missing new private sibling DHDR path")?);
+        if args.next().is_some(){return Err("unexpected laboratory export argument".into());}
+        let ticket=replica_lab::prompt_ticket()?;
+        let (membership,genesis)=ticket.verified()?;
+        let a=ticket.approval;
+        replica_journal::export_latest(&root,&genesis,&membership,&a.operation_hash,a.sequence,
+            &a.record_hash,a.record_len,&output)?;
+        println!("Verified DHDR exported: {} bytes, BLAKE3 {}",a.record_len,hex::encode(a.record_hash));
+        return Ok(());
+    }
     if command!="demo-dhrp-receive"{return Err("unknown laboratory command".into());}
     let port:u16=args.next().and_then(|v|v.into_string().ok()).ok_or("missing laboratory port")?.parse()?;
     if port==0{return Err("laboratory requires explicit nonzero port".into());}

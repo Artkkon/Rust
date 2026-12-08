@@ -90,11 +90,11 @@ fn decode(bytes: &[u8]) -> Result<(&[u8], &[u8], &[u8]), &'static str> {
 
 fn path(root:&Path, sequence:u64)->PathBuf { root.join(format!("{sequence:016x}.dhcj")) }
 
-struct Loaded { head: Head, total: u64 }
+struct Loaded { head: Head, total: u64, payload: Option<Vec<u8>> }
 
 /// The lock is held for enumeration, replay, and any subsequent publication.
 fn load_locked(root:&Path, genesis:&Head, membership:&VerifiedMembership,
-    expected:&[u8;32]) -> Result<Loaded,&'static str>
+    expected:&[u8;32], capture_payload:bool) -> Result<Loaded,&'static str>
 {
     genesis.check_genesis(membership)?;
     let mut positions=Vec::new();
@@ -113,6 +113,7 @@ fn load_locked(root:&Path, genesis:&Head, membership:&VerifiedMembership,
     positions.sort_unstable();
     let mut head=genesis.clone();
     let mut total=0u64;
+    let mut payload=None;
     for pos in positions {
         if head.sequence().checked_add(1)!=Some(pos) { return Err("replica journal gap"); }
         let bytes=read(&path(root,pos),MAX_ENTRY)?;
@@ -120,16 +121,55 @@ fn load_locked(root:&Path, genesis:&Head, membership:&VerifiedMembership,
             .ok_or("replica journal quota exceeded")?;
         let (op,grant,record)=decode(&bytes)?;
         head=replica_operation::verify_history(&head,membership,op,grant,record)?;
+        if capture_payload && head.hash()==expected { payload=Some(record.to_vec()); }
     }
     if head.hash()!=expected { return Err("replica journal differs from trusted current pin"); }
-    Ok(Loaded {head,total})
+    Ok(Loaded {head,total,payload})
 }
 
 pub(super) fn load(root:&Path, genesis:&Head, membership:&VerifiedMembership,
     expected:&[u8;32]) -> Result<Head,&'static str>
 {
     let _lock=lock(root,genesis)?;
-    Ok(load_locked(root,genesis,membership,expected)?.head)
+    Ok(load_locked(root,genesis,membership,expected,false)?.head)
+}
+
+/// Export only the exact current immutable DHDR verified during locked replay.
+/// Output must be a new private sibling of the journal, never a journal entry.
+/// Historical verification is not authorization for a remote fetch.
+pub(super) fn export_latest(root:&Path, genesis:&Head, membership:&VerifiedMembership,
+    expected:&[u8;32], sequence:u64, record_hash:&[u8;32], record_len:u32,
+    output:&Path) -> Result<(),&'static str>
+{
+    if sequence==0 || sequence>MAX_ENTRIES
+        || !(crate::dhdr_format::HEADER_LEN+16..=MAX_RECORD).contains(&(record_len as usize))
+        || *record_hash==[0;32] {
+        return Err("invalid replica export approval");
+    }
+    // A strict sibling-only destination also excludes accidental writes
+    // into the journal. Both private paths are checked by the existing
+    // no-follow/no-clobber file layer. Privileged and same-account
+    // concurrent filesystem mutation are outside the laboratory model.
+    let _parent=crate::owner_file_access::check_private_parent(output)?;
+    let canonical_root=std::fs::canonicalize(root).map_err(|_|"cannot resolve replica journal")?;
+    let output_parent=output.parent().filter(|p|!p.as_os_str().is_empty())
+        .ok_or("replica export requires explicit private parent")?;
+    let canonical_parent=std::fs::canonicalize(output_parent).map_err(|_|"cannot resolve export parent")?;
+    if canonical_root.parent()!=Some(canonical_parent.as_path()) {
+        return Err("replica export must be a sibling of the journal");
+    }
+    let _lock=lock(root,genesis)?;
+    let loaded=load_locked(root,genesis,membership,expected,true)?;
+    let record=loaded.payload.ok_or("no verified payload at approved head")?;
+    if loaded.head.sequence()!=sequence || record.len()!=record_len as usize
+        || blake3::hash(&record).as_bytes()!=record_hash {
+        return Err("replica export differs from independent approval");
+    }
+    publish_new_private(output,&record)?;
+    if read(output,record.len())?!=record {
+        return Err("published replica export mismatch");
+    }
+    Ok(())
 }
 
 /// Caller must supply fresh independent membership, current pin, actual
@@ -141,7 +181,7 @@ pub(super) fn append(root:&Path, genesis:&Head, membership:&VerifiedMembership,
     clock:impl FnOnce()->Result<u64,&'static str>) -> Result<Head,&'static str>
 {
     let _lock=lock(root,genesis)?;
-    let loaded=load_locked(root,genesis,membership,expected)?;
+    let loaded=load_locked(root,genesis,membership,expected,false)?;
     let bytes=encode(operation,input.grant,input.record)?;
     if loaded.head.sequence()>=MAX_ENTRIES
         || loaded.total.checked_add(bytes.len() as u64).filter(|n| *n<=MAX_TOTAL).is_none()
@@ -152,7 +192,7 @@ pub(super) fn append(root:&Path, genesis:&Head, membership:&VerifiedMembership,
     let destination=path(root,next.sequence());
     publish_new_private(&destination,&bytes)?;
     if read(&destination,MAX_ENTRY)?!=bytes { return Err("published replica journal entry mismatch"); }
-    Ok(load_locked(root,genesis,membership,next.hash())?.head)
+    Ok(load_locked(root,genesis,membership,next.hash(),false)?.head)
 }
 
 #[cfg(test)]
@@ -225,6 +265,52 @@ mod tests {
         let last=append(&root,&f.genesis,&f.roster,next.hash(),&input,&f.receiver,&op,||Ok(160)).unwrap();
         assert_eq!(last.sequence(),2);
         assert_eq!(load(&root,&f.genesis,&f.roster,last.hash()).unwrap().sequence(),2);
+    }
+
+    #[test]
+    fn export_exact_latest_payload_without_changing_journal(){
+        let dir=crate::owner_file_access::private_test_dir();
+        let root=dir.path().join("journal");
+        let out=dir.path().join("returned.dhdr");
+        let f=Fixture::new();init(&root,&f.genesis).unwrap();
+        let head=f.append(&root,150).unwrap();
+        let saved=read(&path(&root,1),MAX_ENTRY).unwrap();
+        let hash=blake3::hash(&f.record);
+        export_latest(&root,&f.genesis,&f.roster,head.hash(),1,hash.as_bytes(),f.record.len() as u32,&out).unwrap();
+        assert_eq!(read(&out,MAX_RECORD).unwrap(),f.record);
+        assert!(export_latest(&root,&f.genesis,&f.roster,head.hash(),1,hash.as_bytes(),f.record.len() as u32,&out).is_err());
+        assert_eq!(read(&out,MAX_RECORD).unwrap(),f.record);
+        assert_eq!(read(&path(&root,1),MAX_ENTRY).unwrap(),saved);
+        assert_eq!(load(&root,&f.genesis,&f.roster,head.hash()).unwrap().sequence(),1);
+    }
+
+    #[test]
+    fn export_rejects_bad_pins_corruption_and_journal_destination(){
+        let dir=crate::owner_file_access::private_test_dir();
+        let root=dir.path().join("journal");
+        let out=dir.path().join("returned.dhdr");
+        let f=Fixture::new();init(&root,&f.genesis).unwrap();
+        let head=f.append(&root,150).unwrap();
+        let hash=blake3::hash(&f.record);
+        let len=f.record.len() as u32;
+        for (pin,seq,digest,size) in [
+            (*f.genesis.hash(),1,*hash.as_bytes(),len),
+            (*head.hash(),2,*hash.as_bytes(),len),
+            (*head.hash(),1,[9;32],len),
+            (*head.hash(),1,*hash.as_bytes(),len+1),
+        ]{
+            assert!(export_latest(&root,&f.genesis,&f.roster,&pin,seq,&digest,size,&out).is_err());
+            assert!(!out.exists());
+        }
+        let inside=root.join("unexpected.dhdr");
+        assert!(export_latest(&root,&f.genesis,&f.roster,head.hash(),1,hash.as_bytes(),len,&inside).is_err());
+        assert!(!inside.exists());
+        let file=path(&root,1);
+        let mut bytes=read(&file,MAX_ENTRY).unwrap();
+        *bytes.last_mut().unwrap()^=1;
+        std::fs::write(&file,&bytes).unwrap();
+        assert!(export_latest(&root,&f.genesis,&f.roster,head.hash(),1,hash.as_bytes(),len,&out).is_err());
+        assert!(!out.exists());
     }
 
     #[test]
