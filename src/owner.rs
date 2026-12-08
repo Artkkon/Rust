@@ -25,6 +25,7 @@ mod replica_transition;
 mod replica_operation;
 mod replica_session;
 mod replica_receipt;
+mod replica_lab;
 mod owner_readiness_quorum;
 mod signed_owner_envelope;
 mod owner_file_access;
@@ -229,6 +230,8 @@ fn run() -> Result<(), &'static str> {
             return Ok(());
         }
         Some("demo-dhpf-transfer") => return demo_payload_owner::run(args),
+        Some("demo-dhrp-send") => return demo_payload_owner::run_replica(args),
+        Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),
         Some("verify-descriptor") => false,
         Some("verify-recovery") => true,
         _ => return Err(usage),

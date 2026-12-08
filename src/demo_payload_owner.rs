@@ -90,7 +90,13 @@ fn required_path(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Resul
     args.next().map(PathBuf::from).ok_or("missing DHPF owner path")
 }
 
-pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+    run_mode(args,false)
+}
+pub(super) fn run_replica(args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+    run_mode(args,true)
+}
+fn run_mode(mut args: impl Iterator<Item = OsString>, replica:bool) -> Result<(), &'static str> {
     let descriptor = PathBuf::from(args.next().ok_or("missing descriptor")?);
     let mut next = || {
         args.next()
@@ -115,6 +121,10 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         epoch: approval.epoch,
         checkpoint_hash,
     };
+    let receipt_dir=if replica {
+        if approval.operation!=Operation::Store {return Err("DHRP laboratory supports store only");}
+        Some(required_path(&mut args,"--receipt-dir")?)
+    }else{None};
     let host_ip = match args.next() {
         None => std::net::Ipv4Addr::LOCALHOST,
         Some(flag) if flag == "--lan-ip" => parse_lan_ip(
@@ -136,14 +146,18 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         Operation::Fetch => None,
     };
     let descriptor = crate::owner_vault::load_descriptor(&descriptor, &fingerprint)?;
-    let signer = {
+    let (signer,replication_signer) = {
         let (phrase, passphrase) = crate::recovery_input()?;
-        descriptor.derive_workload_authority(
+        let signer=descriptor.derive_workload_authority(
             &phrase,
             &passphrase,
             WorkloadId::from_bytes(approval.workload),
             approval.epoch,
-        )?
+        )?;
+        let replication=if replica {
+            Some(descriptor.derive_replication_authority(&phrase,&passphrase,WorkloadId::from_bytes(approval.workload),1)?)
+        }else{None};
+        (signer,replication)
     };
     let envelope = freshness.verify(&signer)?;
     if let Some(record) = input.as_ref() {
@@ -151,6 +165,11 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
     }
     let key = Keypair::generate_ed25519();
     let local = key.public().to_peer_id();
+    if replica {
+        let record=input.as_ref().ok_or("missing laboratory payload")?;
+        return transfer_replica(&freshness,&signer,&replication_signer.ok_or("missing replication signer")?,
+            approval,&key,host_ip,port,record.as_slice(),&receipt_dir.ok_or("missing receipt directory")?);
+    }
     println!("DHPF client PeerId {local}");
     println!(
         "DHPF workload authority {}",
@@ -199,6 +218,66 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         crate::owner_file_access::publish_new_private(&file, &record)?;
     }
     println!("DHPF transfer complete");
+    Ok(())
+}
+
+// The only enabled path is an explicit new single-replica Standard lab.
+// Never use this command to reset or transition a production membership.
+fn transfer_replica(
+    fresh:&Freshness,signer:&WorkloadAuthoritySigner,
+    replication:&crate::tenant_identity_recovery::ReplicationAuthorizationSigner,
+    approved:Approval,key:&Keypair,ip:std::net::Ipv4Addr,port:u16,record:&[u8],output:&std::path::Path,
+)->Result<(),&'static str>{
+    use crate::{replica_lab::{self,Ticket},replica_membership::{Context,Member,VerifiedMembership},
+        replica_grant::Permission,replica_operation::{self,Head,Policy,Transfer},replica_session};
+    if approved.operation!=Operation::Store || approved.epoch==0 {return Err("invalid laboratory transfer");}
+    let local=key.public().to_peer_id();
+    let host:PeerId=replica_lab::line("Enter the independently verified laboratory receiver PeerId:",127)?
+        .parse().map_err(|_|"invalid laboratory receiver PeerId")?;
+    let envelope=fresh.verify(signer)?;
+    check_record(record,&envelope,signer)?;
+    if record[46]!=0 {return Err("DHRP laboratory supports Standard payloads only");}
+    let scope=approved.scope(local,host);
+    scope.check_payload(record)?;
+    crate::owner_file_access::init_private_directory(output)?;
+    let context=Context{workload:scope.workload_id,key_epoch:scope.key_epoch,replica_epoch:1};
+    let roster=replication.issue_replica_membership(&context,&[Member{peer:host,store:true,catch_up:false}])?;
+    let membership_hash=*blake3::hash(&roster).as_bytes();
+    let authority=replication.public_key();
+    let membership=VerifiedMembership::verify(&roster,context,&membership_hash,&authority)?;
+    let policy=Policy{profile:0,manifest:record[47..79].try_into().unwrap(),envelope:record[120..152].try_into().unwrap()};
+    let genesis=Head::initial(&membership,host,policy)?;
+    let now=replica_lab::clock()?;
+    let expires=now.checked_add(300).ok_or("laboratory clock overflow")?;
+    let grant=replication.issue_replica_grant(&membership,&host,Permission::Store,now,expires)?;
+    let input=Transfer{sender:&local,permission:Permission::Store,grant:&grant,record};
+    let op=replication.issue_replica_operation(&genesis,&membership,&input,now,expires)?;
+    let approval=replica_session::Approval{sender:local,receiver:host,permission:Permission::Store,
+        operation_hash:*blake3::hash(&op).as_bytes(),grant_hash:*blake3::hash(&grant).as_bytes(),
+        record_hash:scope.record_hash,record_len:scope.record_len,sequence:1};
+    let ticket=Ticket{context,policy,authority,roster,membership_hash,approval};
+    ticket.verified()?;
+    let text=ticket.text();
+    let pin=blake3::hash(text.as_bytes());
+    crate::owner_file_access::publish_new_private(&output.join("approval.txt"),text.as_bytes())?;
+    println!("PUBLIC DHRP LAB TICKET (not a recovery secret):\n{text}");
+    println!("Ticket BLAKE3: {}",pin.to_hex());
+    println!("Operation expiry Unix seconds: {expires}");
+    if !replica_lab::line("Paste the ticket and compare its hash on the receiver. After DHRP READY, press Enter here:",0)?.is_empty(){
+        return Err("expected empty confirmation");
+    }
+    fresh.verify(signer)?;
+    replica_operation::verify(&genesis,&membership,&input,&host,replica_lab::clock()?,&op)?;
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"cannot start laboratory runtime")?;
+    let receipt=runtime.block_on(crate::demo_payload_transport::bounded(crate::demo_payload_transport::EXCHANGE,async{
+        crate::demo_payload_transport::dial_at(key,ip,port,host).await?.exchange_replica(|mut stream,remote,local|async move{
+            replica_session::client(&mut stream,approval,remote,local,&op,&grant,record).await
+        }).await
+    })).map_err(|error|{eprintln!("DHRP laboratory: {error}");"DHRP transfer failed; reconcile journal before retry"})?;
+    crate::replica_receipt::verify(&ticket.receipt_scope(),&receipt)?;
+    crate::owner_file_access::publish_new_private(&output.join("receipt.dhrc"),&receipt)?;
+    println!("DHRP transfer complete; independently verified receipt saved.");
+    println!("Receipt BLAKE3: {}",blake3::hash(&receipt).to_hex());
     Ok(())
 }
 

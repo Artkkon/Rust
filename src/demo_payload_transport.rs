@@ -131,7 +131,7 @@ pub(super) async fn dial(key: &Keypair, port: u16, expected: PeerId) -> io::Resu
     dial_at(key, Ipv4Addr::LOCALHOST, port, expected).await
 }
 
-async fn dial_at(key: &Keypair, ip: Ipv4Addr, port: u16, expected: PeerId) -> io::Result<Connection> {
+pub(super) async fn dial_at(key: &Keypair, ip: Ipv4Addr, port: u16, expected: PeerId) -> io::Result<Connection> {
     if (ip != Ipv4Addr::LOCALHOST && !ip.is_private()) || port == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid DHPF destination"));
     }

@@ -24,6 +24,8 @@ mod replica_journal;
 mod replica_session;
 mod replica_receipt;
 mod replica_server;
+mod replica_lab;
+mod replica_lab_node;
 #[cfg(any(windows, target_os = "linux"))]
 mod identity_restore_intent;
 #[cfg(target_os = "linux")]
@@ -64,6 +66,12 @@ use std::process::ExitCode;
 fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if let Some(name @ ("demo-dhrp-receive" | "demo-dhrp-check" | "demo-dhrp-verify-receipt")) =
+        command.as_deref().and_then(OsStr::to_str)
+    {
+        replica_lab_node::run(name,args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if command.as_deref() == Some(OsStr::new("demo-dhpf-serve")) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(demo_payload_server::run(args))?;
