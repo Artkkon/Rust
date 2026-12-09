@@ -4,6 +4,7 @@
 //! owner's independently trusted state, not from received receipts.
 use crate::{
     replica_grant::Permission,
+    replica_lab::MultiTicket,
     replica_membership::VerifiedMembership,
     replica_operation::{self, Head, Policy},
     replica_receipt::{self, Scope},
@@ -19,6 +20,15 @@ const MAX_TARGETS: usize = 5;
 /// operation and grant may be loaded from untrusted storage.
 pub(super) struct Evidence<'a> {
     pub(super) approval: Approval,
+    pub(super) operation: &'a [u8],
+    pub(super) grant: &'a [u8],
+}
+
+/// Exact per-target ticket text and independently retained pin, plus the
+/// signed operation/grant. None of these fields come from a receipt.
+pub(super) struct TicketEvidence<'a> {
+    pub(super) text: &'a str,
+    pub(super) pin: &'a [u8;32],
     pub(super) operation: &'a [u8],
     pub(super) grant: &'a [u8],
 }
@@ -97,6 +107,41 @@ impl InitialBatch {
         // Canonical output ordering is independent of evidence arrival order.
         scopes.sort_unstable_by_key(|s| s.replica.to_bytes());
         Ok(Self { scopes })
+    }
+
+    /// Verify each ticket against its own pin AND the same independently
+    /// trusted current roster and payload policy. Do not mix valid tickets
+    /// from different plans, even when their record bytes are identical.
+    /// This does not refresh independent pins or authorize live uploads.
+    pub(super) fn verify_tickets(
+        membership: &VerifiedMembership,
+        policy: Policy,
+        record: &[u8],
+        expected_record_hash: &[u8;32],
+        tickets: &[TicketEvidence<'_>],
+    ) -> Result<Self, &'static str> {
+        if !(MIN_TARGETS..=MAX_TARGETS).contains(&tickets.len())
+            || tickets.len()!=membership.members().len(){
+            return Err("invalid batch ticket count");
+        }
+        let context=membership.context();
+        let mut evidence=Vec::with_capacity(tickets.len());
+        for entry in tickets{
+            let ticket=MultiTicket::parse(entry.text,entry.pin)?;
+            let t=ticket.fields();
+            if t.context.workload!=context.workload
+                || t.context.key_epoch!=context.key_epoch
+                || t.context.replica_epoch!=context.replica_epoch
+                || &t.authority!=membership.authority()
+                || &t.membership_hash!=membership.hash()
+                || t.policy.profile!=policy.profile
+                || t.policy.manifest!=policy.manifest
+                || t.policy.envelope!=policy.envelope{
+                return Err("batch ticket differs from independently pinned context");
+            }
+            evidence.push(Evidence{approval:t.approval,operation:entry.operation,grant:entry.grant});
+        }
+        Self::verify(membership,policy,record,expected_record_hash,&evidence)
     }
 
     /// Missing receipts are reported, not counted. Reject duplicate,
@@ -310,5 +355,57 @@ mod tests {
             f.key.verifying_key().as_bytes()).unwrap();
         assert!(InitialBatch::verify(&roster,f.policy,&f.record,blake3::hash(&f.record).as_bytes(),
             &f.evidence()).is_err());
+    }
+
+    fn tickets(f:&Fixture)->Vec<String>{
+        let context=f.membership.context();
+        let roster=replica_membership::issue(&context,f.membership.members(),&f.key).unwrap();
+        f.approvals.iter().map(|approval|{
+            MultiTicket::new(crate::replica_lab::Ticket{
+                context,policy:f.policy,authority:f.key.verifying_key().to_bytes(),
+                roster:roster.clone(),membership_hash:*f.membership.hash(),approval:*approval,
+            }).unwrap().text()
+        }).collect()
+    }
+
+    #[test]
+    fn batch_checks_all_ticket_pins_signed_operations_and_receipts(){
+        let f=Fixture::new(5);
+        let texts=tickets(&f);
+        let pins:Vec<_>=texts.iter().map(|t|*blake3::hash(t.as_bytes()).as_bytes()).collect();
+        let mut e:Vec<_>=(0..texts.len()).map(|i|TicketEvidence{
+            text:&texts[i],pin:&pins[i],operation:&f.operations[i],grant:&f.grants[i],
+        }).collect();
+        let verify=|entries:&[TicketEvidence<'_>]|InitialBatch::verify_tickets(
+            &f.membership,f.policy,&f.record,blake3::hash(&f.record).as_bytes(),entries);
+        let batch=verify(&e).unwrap();
+        let receipts:Vec<_>=(0..texts.len()).map(|i|f.receipt(i)).collect();
+        let received:Vec<_>=(0..texts.len()).map(|i|(f.approvals[i].receiver,receipts[i].as_slice())).collect();
+        assert!(batch.verify_receipts(&received).unwrap().is_complete());
+        assert!(verify(&e[..4]).is_err());
+        e[0].pin=&pins[1];
+        assert!(verify(&e).is_err());
+        e[0].pin=&pins[0];
+        e[0].operation=&f.operations[1];
+        assert!(verify(&e).is_err());
+        e[0]=TicketEvidence{text:&texts[1],pin:&pins[1],operation:&f.operations[1],grant:&f.grants[1]};
+        assert!(verify(&e).is_err());
+    }
+
+    #[test]
+    fn individually_valid_ticket_from_different_roster_is_not_batch_evidence(){
+        let f=Fixture::new(2);
+        let other=Fixture::new(2);
+        let texts=tickets(&f);
+        let foreign=tickets(&other);
+        let pin=blake3::hash(texts[0].as_bytes());
+        let foreign_pin=blake3::hash(foreign[1].as_bytes());
+        assert!(MultiTicket::parse(&foreign[1],foreign_pin.as_bytes()).is_ok());
+        let e=[
+            TicketEvidence{text:&texts[0],pin:pin.as_bytes(),operation:&f.operations[0],grant:&f.grants[0]},
+            TicketEvidence{text:&foreign[1],pin:foreign_pin.as_bytes(),operation:&other.operations[1],grant:&other.grants[1]},
+        ];
+        assert!(InitialBatch::verify_tickets(&f.membership,f.policy,&f.record,
+            blake3::hash(&f.record).as_bytes(),&e).is_err());
     }
 }
