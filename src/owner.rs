@@ -234,6 +234,7 @@ fn run() -> Result<(), &'static str> {
         }
         Some("demo-dhpf-transfer") => return demo_payload_owner::run(args),
         Some("demo-dhrp-send") => return demo_payload_owner::run_replica(args),
+        Some("demo-dhrp-multi-send") => return demo_payload_owner::run_multi(args),
         Some("demo-dhrf-fetch") => return demo_payload_owner::run_fetch(args),
         Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),
         Some("verify-descriptor") => false,

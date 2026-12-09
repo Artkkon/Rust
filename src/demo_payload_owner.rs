@@ -221,6 +221,243 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, replica:bool) -> Result<()
     Ok(())
 }
 
+// Explicit initial multi-replica lab only. No membership transitions,
+// background retries or production placement. One fresh sender per target.
+#[derive(Clone, Copy)]
+struct MultiTarget {
+    peer: PeerId,
+    ip: std::net::Ipv4Addr,
+    port: u16,
+}
+
+fn multi_targets(mut args:impl Iterator<Item=OsString>)->Result<Vec<MultiTarget>,&'static str>{
+    let mut targets:Vec<MultiTarget>=Vec::new();
+    let next=|args:&mut dyn Iterator<Item=OsString>|args.next().and_then(|v|v.into_string().ok())
+        .ok_or("missing multi-replica target argument");
+    while let Some(flag)=args.next(){
+        if flag!="--target" || targets.len()==5{return Err("expected two to five --target <peer> <IPv4> <port>");}
+        let peer_text=next(&mut args)?;
+        let peer:PeerId=peer_text.parse().map_err(|_|"invalid target PeerId")?;
+        if peer.to_string()!=peer_text{return Err("noncanonical target PeerId");}
+        let address=next(&mut args)?;
+        let ip=if address=="127.0.0.1"{std::net::Ipv4Addr::LOCALHOST}else{parse_lan_ip(&address)?};
+        let port:u16=next(&mut args)?.parse().map_err(|_|"invalid target port")?;
+        if port==0 || targets.iter().any(|t|t.peer==peer || (t.ip==ip && t.port==port)){
+            return Err("duplicate target PeerId or endpoint, or invalid port");
+        }
+        targets.push(MultiTarget{peer,ip,port});
+    }
+    if targets.len()<2{return Err("multi-replica requires two to five targets");}
+    Ok(targets)
+}
+
+fn check_multi_destination(output:&std::path::Path,record:&std::path::Path,fresh:&Freshness)
+    ->Result<(),&'static str>{
+    use std::path::{Path,Component};
+    let parent=|path:&Path|->Result<PathBuf,&'static str>{
+        crate::owner_file_access::check_private_parent(path)?;
+        std::fs::canonicalize(path.parent().ok_or("missing multi-replica parent")?)
+            .map_err(|_|"cannot resolve multi-replica parent")
+    };
+    let out_parent=parent(output)?;
+    if out_parent!=parent(record)? || !matches!(output.components().next_back(),Some(Component::Normal(_))){
+        return Err("multi-replica receipt directory must be a new private sibling of ciphertext");
+    }
+    let candidate=out_parent.join(output.file_name().ok_or("missing receipt directory name")?);
+    match std::fs::symlink_metadata(&candidate){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>(),
+        _=>return Err("multi-replica receipt directory must not exist"),
+    }
+    for path in [&fresh.registry,&fresh.journal]{
+        let trust=std::fs::canonicalize(path).map_err(|_|"cannot resolve trust directory")?;
+        if candidate.starts_with(&trust) || trust.starts_with(&candidate){
+            return Err("multi-replica receipt directory overlaps trust directory");
+        }
+    }
+    Ok(())
+}
+
+struct MultiEvidence {
+    text:String,
+    pin:[u8;32],
+    operation:Vec<u8>,
+    grant:Vec<u8>,
+    receipt:[u8;crate::replica_receipt::LEN],
+    peer:PeerId,
+}
+
+fn save_exact(path:&std::path::Path,bytes:&[u8])->Result<(),&'static str>{
+    crate::owner_file_access::publish_new_private(path,bytes)?;
+    let saved=crate::owner_data::read_private_bounded(path,bytes.len())?;
+    if saved.as_slice()!=bytes{return Err("multi-replica evidence readback mismatch");}
+    Ok(())
+}
+
+// Single initial roster, manually approved independently of any network
+// input. A complete run verifies every saved operation and signed receipt.
+// On any failure stop, preserve the partial directory and reconcile;
+// receipt absence does not prove that the remote journal is empty.
+pub(super) fn run_multi(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    use crate::{replica_lab,replica_membership::{Context,Member,VerifiedMembership},
+        replica_operation::Policy,replica_batch::{InitialBatch,TicketEvidence}};
+    let descriptor=PathBuf::from(args.next().ok_or("missing multi-replica descriptor")?);
+    let next=|args:&mut dyn Iterator<Item=OsString>|args.next().and_then(|v|v.into_string().ok())
+        .ok_or("missing multi-replica argument");
+    let fingerprint=hex_field(&next(&mut args)?)?;
+    let approved=Approval::parse(&mut args)?;
+    if approved.operation!=Operation::Store || approved.epoch!=1{
+        return Err("multi-replica laboratory requires initial key epoch and store");
+    }
+    let file=PathBuf::from(args.next().ok_or("missing private DHDR path")?);
+    if args.next().as_deref()!=Some(std::ffi::OsStr::new("--expect-checkpoint-hash")){
+        return Err("multi-replica requires --expect-checkpoint-hash");
+    }
+    let checkpoint_hash=hex_field(&next(&mut args)?)?;
+    let fresh=Freshness{
+        registry:required_path(&mut args,"--registry")?,
+        journal:required_path(&mut args,"--freshness")?,
+        envelope:required_path(&mut args,"--envelope")?,
+        fingerprint,workload:WorkloadId::from_bytes(approved.workload),
+        epoch:approved.epoch,checkpoint_hash,
+    };
+    let output=required_path(&mut args,"--receipt-dir")?;
+    let targets=multi_targets(args)?;
+    let checkpoint=fresh.current()?;
+    fresh.envelope(&checkpoint)?;
+    check_multi_destination(&output,&file,&fresh)?;
+    let record=crate::owner_data::read_private_bounded(&file,approved.len as usize)?;
+    if record.len()!=approved.len as usize || blake3::hash(&record).as_bytes()!=&approved.hash{
+        return Err("multi-replica payload differs from independently approved bytes");
+    }
+    crate::dhdr_format::validate_payload(&record)?;
+    if record[46]!=0{return Err("multi-replica laboratory supports Standard payloads only");}
+    let owner=crate::owner_vault::load_descriptor(&descriptor,&fingerprint)?;
+    // Explicitly restrict this to a fresh workload; current owner key
+    // checkpoint does not itself establish that no prior roster exists.
+    println!("Initial multi-replica laboratory only. Use a NEW workload with no prior replica roster.");
+    println!("Approved targets (compare independently):");
+    for t in &targets{println!("{} {}:{}",t.peer,t.ip,t.port);}
+    if replica_lab::line("Type NEW to confirm initial workload and exact target list:",3)?!="NEW"{
+        return Err("initial multi-replica setup not confirmed");
+    }
+    let (signer,replication)={
+        let (phrase,passphrase)=crate::recovery_input()?;
+        (owner.derive_workload_authority(&phrase,&passphrase,fresh.workload,fresh.epoch)?,
+         owner.derive_replication_authority(&phrase,&passphrase,fresh.workload,1)?)
+    };
+    let envelope=fresh.verify(&signer)?;
+    check_record(&record,&envelope,&signer)?;
+    let context=Context{workload:approved.workload,key_epoch:approved.epoch,replica_epoch:1};
+    let policy=Policy{profile:0,manifest:record[47..79].try_into().unwrap(),
+        envelope:record[120..152].try_into().unwrap()};
+    let members:Vec<_>=targets.iter().map(|t|Member{peer:t.peer,store:true,catch_up:false}).collect();
+    let roster=replication.issue_replica_membership(&context,&members)?;
+    let membership_hash=*blake3::hash(&roster).as_bytes();
+    let authority=replication.public_key();
+    let membership=VerifiedMembership::verify(&roster,context,&membership_hash,&authority)?;
+    // This laboratory has no distributed registry of initial roster pins.
+    // Retain this original pin independently; do not generate another
+    // roster for this workload on an ambiguous or incomplete run.
+    println!("Common signed DHRM BLAKE3: {}",hex::encode(membership_hash));
+    if !replica_lab::line("Retain the roster pin independently. Press Enter to create the new batch directory:",0)?.is_empty(){
+        return Err("expected empty confirmation");
+    }
+    fresh.verify(&signer)?;
+    check_multi_destination(&output,&file,&fresh)?;
+    crate::owner_file_access::init_private_directory(&output)?;
+    save_exact(&output.join("membership.dhrm"),&roster)?;
+    let mut completed:Vec<MultiEvidence>=Vec::with_capacity(targets.len());
+    for (i,target) in targets.iter().enumerate(){
+        let result=send_multi_target(&fresh,&signer,&replication,&membership,&roster,policy,
+            approved,&record,*target,&output.join(format!("replica-{:02}",i+1)));
+        match result{
+            Ok(evidence)=>{
+                completed.push(evidence);
+                println!("Verified historical acknowledgements: {}/{}",completed.len(),targets.len());
+            }
+            Err(error)=>{
+                eprintln!("Stopped after {}/{} verified acknowledgements: {error}",completed.len(),targets.len());
+                return Err("incomplete multi-replica batch; preserve all evidence and reconcile before retry");
+            }
+        }
+    }
+    let envelope=fresh.verify(&signer)?;
+    check_record(&record,&envelope,&signer)?;
+    let evidence:Vec<_>=completed.iter().map(|e|TicketEvidence{text:&e.text,pin:&e.pin,
+        operation:&e.operation,grant:&e.grant}).collect();
+    let batch=InitialBatch::verify_tickets(&membership,policy,&record,&approved.hash,&evidence)?;
+    let receipts:Vec<_>=completed.iter().map(|e|(e.peer,e.receipt.as_slice())).collect();
+    let report=batch.verify_receipts(&receipts)?;
+    if !report.is_complete(){return Err("multi-replica acknowledgement set is incomplete");}
+    println!("DHRP multi-replica batch complete: {}/{} exact signed historical acknowledgements.",
+        report.acknowledged.len(),targets.len());
+    println!("No proof of continued retention, quorum, execution or automatic failover.");
+    Ok(())
+}
+
+fn send_multi_target(
+    fresh:&Freshness,signer:&WorkloadAuthoritySigner,
+    replication:&crate::tenant_identity_recovery::ReplicationAuthorizationSigner,
+    membership:&crate::replica_membership::VerifiedMembership,roster:&[u8],
+    policy:crate::replica_operation::Policy,approved:Approval,record:&[u8],
+    target:MultiTarget,output:&std::path::Path,
+)->Result<MultiEvidence,&'static str>{
+    use crate::{replica_lab::{self,Ticket,MultiTicket},replica_operation::{self,Head,Transfer},
+        replica_grant::Permission,replica_session, demo_payload_transport::{bounded,dial_at,EXCHANGE}};
+    println!("Next replica: {} at {}:{}",target.peer,target.ip,target.port);
+    if !replica_lab::line("Start the intended protected receiver. Press Enter when ready to issue the target ticket:",0)?.is_empty(){
+        return Err("expected empty confirmation");
+    }
+    let envelope=fresh.verify(signer)?;
+    check_record(record,&envelope,signer)?;
+    let key=Keypair::generate_ed25519();
+    let local=key.public().to_peer_id();
+    approved.scope(local,target.peer).check_payload(record)?;
+    let genesis=Head::initial(membership,target.peer,policy)?;
+    crate::owner_file_access::init_private_directory(output)?;
+    let now=replica_lab::clock()?;
+    let expires=now.checked_add(300).ok_or("multi-replica clock overflow")?;
+    let grant=replication.issue_replica_grant(membership,&target.peer,Permission::Store,now,expires)?;
+    let input=Transfer{sender:&local,permission:Permission::Store,grant:&grant,record};
+    let op=replication.issue_replica_operation(&genesis,membership,&input,now,expires)?;
+    let approval=replica_session::Approval{sender:local,receiver:target.peer,permission:Permission::Store,
+        operation_hash:*blake3::hash(&op).as_bytes(),grant_hash:*blake3::hash(&grant).as_bytes(),
+        record_hash:approved.hash,record_len:approved.len,sequence:1};
+    let ticket=MultiTicket::new(Ticket{context:membership.context(),policy,authority:*membership.authority(),
+        roster:roster.to_vec(),membership_hash:*membership.hash(),approval})?;
+    let text=ticket.text();
+    let pin=*blake3::hash(text.as_bytes()).as_bytes();
+    // Persist the exact approved operation and grant BEFORE network I/O.
+    // These are ciphertext-scoped public authorizations, not private keys.
+    save_exact(&output.join("approval.txt"),text.as_bytes())?;
+    save_exact(&output.join("operation.dhop"),&op)?;
+    save_exact(&output.join("grant.dhgt"),&grant)?;
+    println!("PUBLIC DHRP MULTI LAB TICKET (not a recovery secret):\n{text}");
+    println!("Ticket BLAKE3: {}",hex::encode(pin));
+    println!("Operation expiry Unix seconds: {expires}");
+    if !replica_lab::line("Compare ticket and independent pin on receiver. After DHRP READY, press Enter here:",0)?.is_empty(){
+        return Err("expected empty confirmation");
+    }
+    fresh.verify(signer)?;
+    replica_operation::verify(&genesis,membership,&input,&target.peer,replica_lab::clock()?,&op)?;
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()
+        .map_err(|_|"cannot start multi-replica owner runtime")?;
+    let operation=&op;
+    let permission=&grant;
+    let receipt=runtime.block_on(bounded(EXCHANGE,async{
+        dial_at(&key,target.ip,target.port,target.peer).await?.exchange_replica(|mut s,remote,local|async move{
+            replica_session::client(&mut s,approval,remote,local,operation,permission,record).await
+        }).await
+    })).map_err(|error|{eprintln!("DHRP multi laboratory: {error}");"multi-replica transfer failed; reconcile journal"})?;
+    crate::replica_receipt::verify(&ticket.receipt_scope(),&receipt)?;
+    // Preserve a valid historical acknowledgement even if freshness
+    // changed during the exchange; do not claim current batch success.
+    save_exact(&output.join("receipt.dhrc"),&receipt)?;
+    fresh.verify(signer)?;
+    println!("Verified DHRC for {}: {}",target.peer,blake3::hash(&receipt).to_hex());
+    Ok(MultiEvidence{text,pin,operation:op,grant,receipt,peer:target.peer})
+}
+
 // Read-only recovery from the original persistent laboratory replica.
 // No new membership, grant, operation, or storage receipt is issued.
 pub(super) fn run_fetch(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
@@ -579,5 +816,53 @@ mod tests {
         assert!(check_fetch_destination(&out,&ticket,&receipt,&descriptor,&fresh).is_err());
         assert_eq!(std::fs::read(&receipt).unwrap(),b"fixture");
         assert_eq!(std::fs::read_dir(&out).unwrap().count(),0);
+    }
+
+    fn target_args(targets:&[(PeerId,&str,u16)])->Vec<OsString>{
+        targets.iter().flat_map(|(peer,ip,port)|[
+            OsString::from("--target"),OsString::from(peer.to_string()),
+            OsString::from(*ip),OsString::from(port.to_string()),
+        ]).collect()
+    }
+
+    #[test]
+    fn multi_target_arguments_require_distinct_pinned_peers_and_endpoints(){
+        let a=Keypair::generate_ed25519().public().to_peer_id();
+        let b=Keypair::generate_ed25519().public().to_peer_id();
+        let targets=[(a,"192.168.1.10",19091),(b,"192.168.1.11",19091)];
+        let valid=multi_targets(target_args(&targets).into_iter()).unwrap();
+        assert_eq!(valid.len(),2);
+        assert_eq!(valid[0].peer,a);
+        assert!(multi_targets(target_args(&targets[..1]).into_iter()).is_err());
+        for invalid in [[targets[0],(a,"192.168.1.11",19091)],
+            [targets[0],(b,"192.168.1.10",19091)],
+            [targets[0],(b,"8.8.8.8",19091)],
+            [targets[0],(b,"192.168.1.11",0)]]{
+            assert!(multi_targets(target_args(&invalid).into_iter()).is_err());
+        }
+        let many:Vec<_>=(0..6).map(|i|(Keypair::generate_ed25519().public().to_peer_id(),
+            "127.0.0.1",19091+i)).collect();
+        assert!(multi_targets(target_args(&many).into_iter()).is_err());
+        let local=[(a,"127.0.0.1",19091),(b,"127.0.0.1",19092)];
+        assert!(multi_targets(target_args(&local).into_iter()).is_ok());
+    }
+
+    #[test]
+    fn multi_output_is_new_private_sibling_and_evidence_never_overwrites(){
+        let (dir,fresh,_,record)=fixture();
+        let source=dir.path().join("app.dhdr");
+        save_exact(&source,&record).unwrap();
+        let output=dir.path().join("batch");
+        check_multi_destination(&output,&source,&fresh).unwrap();
+        assert!(!output.exists());
+        assert!(check_multi_destination(&fresh.registry,&source,&fresh).is_err());
+        assert!(check_multi_destination(&fresh.journal.join("new"),&source,&fresh).is_err());
+        assert!(check_multi_destination(&source,&source,&fresh).is_err());
+        init_private_directory(&output).unwrap();
+        assert!(check_multi_destination(&output,&source,&fresh).is_err());
+        let evidence=output.join("approval.txt");
+        save_exact(&evidence,b"original").unwrap();
+        assert!(save_exact(&evidence,b"changed").is_err());
+        assert_eq!(std::fs::read(evidence).unwrap(),b"original");
     }
 }
