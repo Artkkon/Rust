@@ -348,4 +348,54 @@ mod tests{
         drop(retained);
         assert_eq!(SESSIONS.available_permits(),1);
     }
+
+    #[tokio::test]
+    async fn alternate_multi_replica_fetch_without_first_replica_online(){
+        use crate::replica_lab::MultiTicket;
+        use crate::replica_lab_node::prepare_multi_fetch;
+        let _guard=TESTS.lock().await;
+        let dir=crate::owner_file_access::private_test_dir();
+        let first=Keypair::generate_ed25519().public().to_peer_id();
+        let host=Keypair::generate_ed25519();
+        let receiver=host.public().to_peer_id();
+        let client=Keypair::generate_ed25519();
+        let client_id=client.public().to_peer_id();
+        let sender=Keypair::generate_ed25519().public().to_peer_id();
+        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let context=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
+        let roster=replica_membership::issue(&context,&[
+            Member{peer:first,store:true,catch_up:false},Member{peer:receiver,store:true,catch_up:false},
+        ],&key).unwrap();
+        let membership_hash=*blake3::hash(&roster).as_bytes();
+        let authority=key.verifying_key().to_bytes();
+        let membership=VerifiedMembership::verify(&roster,context,&membership_hash,&authority).unwrap();
+        let policy=PayloadPolicy{profile:0,manifest:[2;32],envelope:[3;32]};
+        let genesis=Head::initial(&membership,receiver,policy).unwrap();
+        let root=dir.path().join("alternate");
+        let grant=replica_grant::issue(&membership.grant_scope(&receiver,Permission::Store).unwrap(),100,250,&key).unwrap();
+        let mut record=vec![0;crate::dhdr_format::HEADER_LEN+16];
+        record[..6].copy_from_slice(crate::dhdr_format::MAGIC);
+        record[6..38].fill(7);record[38..46].copy_from_slice(&1u64.to_be_bytes());
+        record[47..79].fill(2);record[79]=1;record[88..120].fill(4);record[120..152].fill(3);
+        let input=Transfer{sender:&sender,permission:Permission::Store,grant:&grant,record:&record};
+        let op=replica_operation::issue(&genesis,&membership,&input,110,200,&key).unwrap();
+        let approval=Approval{sender,receiver,permission:Permission::Store,operation_hash:*blake3::hash(&op).as_bytes(),
+            grant_hash:*blake3::hash(&grant).as_bytes(),record_hash:*blake3::hash(&record).as_bytes(),
+            record_len:record.len() as u32,sequence:1};
+        let ticket=MultiTicket::new(Ticket{context,policy,authority,roster,membership_hash,approval}).unwrap();
+        let pin=*blake3::hash(ticket.text().as_bytes()).as_bytes();
+        assert!(prepare_multi_fetch(root.clone(),&ticket,&pin,&membership_hash,first,client_id).is_err());
+        assert!(prepare_multi_fetch(root.clone(),&ticket,&pin,&[0;32],receiver,client_id).is_err());
+        let prepared=prepare_multi_fetch(root.clone(),&ticket,&pin,&membership_hash,receiver,client_id).unwrap();
+        assert!(!root.exists());
+        replica_journal::init(&root,&genesis).unwrap();
+        replica_journal::append(&root,&genesis,&membership,genesis.hash(),&input,&receiver,&op,||Ok(150)).unwrap();
+        let f=Fixture{host,client,key,policy:prepared,record};
+        let before=f.saved();
+        // Only the alternate host is listening. No contact with first.
+        let (s,c)=f.run(&f.client,receiver,0).await;
+        s.unwrap();assert_eq!(c.unwrap(),f.record);
+        assert_eq!(f.saved(),before);
+        assert_eq!(replica_journal::load(&root,&f.policy.genesis,&f.policy.membership,&f.policy.current).unwrap().sequence(),1);
+    }
 }

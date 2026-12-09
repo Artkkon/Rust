@@ -2,7 +2,7 @@
 //! DEK release or production freshness/membership authority in this module.
 //! Local policy supplies the independently pinned storage ticket and the
 //! approved new client PeerId; a remote message cannot establish trust.
-use crate::replica_lab::Ticket;
+use crate::replica_lab::{Ticket,MultiTicket};
 use crate::replica_grant::Permission;
 use crate::replica_membership::VerifiedMembership;
 use crate::replica_operation::{Head, Policy};
@@ -45,6 +45,20 @@ impl Scope{
             return Err("fetch ticket differs from independent pin");
         }
         let (membership,_)=ticket.verified()?;
+        Self::from_verified_fields(ticket,&membership,pin,client)
+    }
+
+    /// The original multi-ticket text has a separate format prefix. Its
+    /// exact independent hash remains part of the existing DHRF transcript.
+    pub(super) fn from_multi_ticket(ticket:&MultiTicket,pin:&[u8;32],client:PeerId)->Result<Self,&'static str>{
+        if blake3::hash(ticket.text().as_bytes()).as_bytes()!=pin{
+            return Err("multi-fetch ticket differs from independent pin");
+        }
+        let (membership,_)=ticket.verified()?;
+        Self::from_verified_fields(ticket.fields(),&membership,pin,client)
+    }
+
+    fn from_verified_fields(ticket:&Ticket,membership:&VerifiedMembership,pin:&[u8;32],client:PeerId)->Result<Self,&'static str>{
         let a=ticket.approval;
         if client==a.receiver{return Err("fetch client and replica must differ");}
         let authority=VerifyingKey::from_bytes(membership.authority()).map_err(|_|"invalid fetch authority")?;
@@ -320,5 +334,35 @@ mod tests{
         let mut token=pending.authorize(&scope.client,&scope.host,&proof).unwrap();
         token.deadline=Instant::now();
         assert!(token.check(&bytes).is_err());
+    }
+
+    #[test]
+    fn multi_fetch_proof_is_bound_to_the_exact_target_ticket(){
+        use crate::replica_lab::MultiTicket;
+        let (mut t,_,key,bytes)=fixture();
+        let first=t.approval.receiver;
+        let second=peer();
+        let members=[Member{peer:first,store:true,catch_up:false},Member{peer:second,store:true,catch_up:false}];
+        t.roster=replica_membership::issue(&t.context,&members,&key).unwrap();
+        t.membership_hash=*blake3::hash(&t.roster).as_bytes();
+        let other=Ticket{context:t.context,policy:t.policy,authority:t.authority,roster:t.roster.clone(),
+            membership_hash:t.membership_hash,approval:Approval{receiver:second,operation_hash:[12;32],
+                grant_hash:[13;32],..t.approval}};
+        let a=MultiTicket::new(t).unwrap();
+        let b=MultiTicket::new(other).unwrap();
+        let a_pin=*blake3::hash(a.text().as_bytes()).as_bytes();
+        let b_pin=*blake3::hash(b.text().as_bytes()).as_bytes();
+        let client=peer();
+        let sa=Scope::from_multi_ticket(&a,&a_pin,client).unwrap();
+        let sb=Scope::from_multi_ticket(&b,&b_pin,client).unwrap();
+        assert!(Scope::from_multi_ticket(&a,&b_pin,client).is_err());
+        assert!(Scope::from_ticket(a.fields(),&a_pin,client).is_err());
+        assert!(Scope::from_multi_ticket(&a,&a_pin,first).is_err());
+        let pending=Pending::issue(sb.clone(),&client,&second).unwrap();
+        let wrong=sa.sign(pending.challenge(),&key).unwrap();
+        assert!(pending.authorize(&client,&second,&wrong).is_err());
+        let pending=Pending::issue(sb.clone(),&client,&second).unwrap();
+        let proof=sb.sign(pending.challenge(),&key).unwrap();
+        pending.authorize(&client,&second,&proof).unwrap().check(&bytes).unwrap();
     }
 }

@@ -159,19 +159,30 @@ pub(super) fn prompt_multi_ticket()->Result<MultiTicket,&'static str>{
     MultiTicket::parse(&text,&pin)
 }
 
+fn read_saved(path:&Path,limit:usize)->Result<Vec<u8>,&'static str>{
+    let mut bytes=Vec::new();
+    crate::owner_file_access::open_regular(path,true)?.take((limit+1) as u64)
+        .read_to_end(&mut bytes).map_err(|_|"cannot read laboratory file")?;
+    if bytes.len()>limit{return Err("laboratory file exceeds limit");}
+    Ok(bytes)
+}
+
 /// Load a previously retained exact ticket and verify its original receipt.
 /// The caller provides an independently retained ticket pin.
 pub(super) fn load_saved(ticket:&Path,pin:&[u8;32],receipt:&Path)->Result<Ticket,&'static str>{
-    let read=|path:&Path,limit:usize|->Result<Vec<u8>,&'static str>{
-        let mut bytes=Vec::new();
-        crate::owner_file_access::open_regular(path,true)?.take((limit+1) as u64)
-            .read_to_end(&mut bytes).map_err(|_|"cannot read laboratory file")?;
-        if bytes.len()>limit{return Err("laboratory file exceeds limit");}
-        Ok(bytes)
-    };
-    let bytes=read(ticket,MAX_TICKET)?;
+    let bytes=read_saved(ticket,MAX_TICKET)?;
     let ticket=Ticket::parse(std::str::from_utf8(&bytes).map_err(|_|"invalid ticket encoding")?,pin)?;
-    replica_receipt::verify(&ticket.receipt_scope(),&read(receipt,replica_receipt::LEN)?)?;
+    replica_receipt::verify(&ticket.receipt_scope(),&read_saved(receipt,replica_receipt::LEN)?)?;
+    Ok(ticket)
+}
+
+/// Independently retained per-target ticket AND original common roster pin
+/// are required. The receipt is historical, not a live availability proof.
+pub(super) fn load_multi_saved(ticket:&Path,pin:&[u8;32],receipt:&Path,roster_pin:&[u8;32])->Result<MultiTicket,&'static str>{
+    let bytes=read_saved(ticket,MAX_TICKET)?;
+    let ticket=MultiTicket::parse(std::str::from_utf8(&bytes).map_err(|_|"invalid ticket encoding")?,pin)?;
+    if &ticket.fields().membership_hash!=roster_pin{return Err("multi-fetch ticket differs from independent roster pin");}
+    replica_receipt::verify(&ticket.receipt_scope(),&read_saved(receipt,replica_receipt::LEN)?)?;
     Ok(ticket)
 }
 
@@ -319,5 +330,33 @@ mod tests{
         assert_eq!(a_roster.hash(),b_roster.hash());
         assert_ne!(a_head.hash(),b_head.hash());
         assert_ne!(a.receipt_scope().replica,b.receipt_scope().replica);
+    }
+
+    #[test]
+    fn multi_saved_receipt_requires_both_independent_pins_and_exact_node(){
+        let (mut t,key,mut members)=multi_fixture(2);
+        let host=Keypair::generate_ed25519();
+        members[0].peer=host.public().to_peer_id();
+        t.approval.receiver=members[0].peer;
+        t.roster=replica_membership::issue(&t.context,&members,&key).unwrap();
+        t.membership_hash=*blake3::hash(&t.roster).as_bytes();
+        let roster_pin=t.membership_hash;
+        let ticket=MultiTicket::new(t).unwrap();
+        let text=ticket.text();
+        let pin=*blake3::hash(text.as_bytes()).as_bytes();
+        let receipt=replica_receipt::issue(&ticket.receipt_scope(),&host).unwrap();
+        let dir=crate::owner_file_access::private_test_dir();
+        let tp=dir.path().join("approval.txt");
+        let rp=dir.path().join("receipt.dhrc");
+        crate::owner_file_access::publish_new_private(&tp,text.as_bytes()).unwrap();
+        crate::owner_file_access::publish_new_private(&rp,&receipt).unwrap();
+        assert!(load_multi_saved(&tp,&pin,&rp,&roster_pin).is_ok());
+        assert!(load_multi_saved(&tp,&[0;32],&rp,&roster_pin).is_err());
+        assert!(load_multi_saved(&tp,&pin,&rp,&[0;32]).is_err());
+        assert!(load_saved(&tp,&pin,&rp).is_err());
+        let mut bad=receipt;
+        bad[replica_receipt::LEN-1]^=1;
+        std::fs::write(&rp,bad).unwrap();
+        assert!(load_multi_saved(&tp,&pin,&rp,&roster_pin).is_err());
     }
 }

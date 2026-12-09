@@ -460,8 +460,27 @@ fn send_multi_target(
 
 // Read-only recovery from the original persistent laboratory replica.
 // No new membership, grant, operation, or storage receipt is issued.
-pub(super) fn run_fetch(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
-    use crate::{replica_lab,replica_fetch_auth::Scope,replica_fetch_session,
+pub(super) fn run_fetch(args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    run_fetch_mode(args,false)
+}
+pub(super) fn run_multi_fetch(args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    run_fetch_mode(args,true)
+}
+enum FetchTicket {
+    Single(crate::replica_lab::Ticket),
+    Multi(crate::replica_lab::MultiTicket),
+}
+impl FetchTicket{
+    fn fields(&self)->&crate::replica_lab::Ticket{
+        match self{Self::Single(t)=>t,Self::Multi(t)=>t.fields()}
+    }
+    fn scope(&self,pin:&[u8;32],client:PeerId)->Result<crate::replica_fetch_auth::Scope,&'static str>{
+        use crate::replica_fetch_auth::Scope;
+        match self{Self::Single(t)=>Scope::from_ticket(t,pin,client),Self::Multi(t)=>Scope::from_multi_ticket(t,pin,client)}
+    }
+}
+fn run_fetch_mode(mut args:impl Iterator<Item=OsString>,multi:bool)->Result<(),&'static str>{
+    use crate::{replica_lab,replica_fetch_session,
         demo_payload_transport::{bounded,dial_at,EXCHANGE}};
     let descriptor=PathBuf::from(args.next().ok_or("missing DHRF descriptor")?);
     let next=|args:&mut dyn Iterator<Item=OsString>|args.next().and_then(|v|v.into_string().ok()).ok_or("missing DHRF argument");
@@ -478,13 +497,23 @@ pub(super) fn run_fetch(mut args:impl Iterator<Item=OsString>)->Result<(),&'stat
     let registry=required_path(&mut args,"--registry")?;
     let journal=required_path(&mut args,"--freshness")?;
     let envelope_path=required_path(&mut args,"--envelope")?;
+    let roster_pin=if multi{
+        if args.next().as_deref()!=Some(std::ffi::OsStr::new("--expect-membership-hash")){
+            return Err("multi-fetch requires --expect-membership-hash");
+        }
+        Some(hex_field(&next(&mut args)?)?)
+    }else{None};
     let host_ip=match args.next(){
         None=>std::net::Ipv4Addr::LOCALHOST,
         Some(flag) if flag=="--lan-ip"=>parse_lan_ip(&next(&mut args)?)?,
         _=>return Err("unexpected DHRF owner argument"),
     };
     if port==0 || args.next().is_some(){return Err("invalid DHRF arguments");}
-    let ticket=replica_lab::load_saved(&ticket_path,&pin,&receipt_path)?;
+    let saved=match roster_pin{
+        Some(hash)=>FetchTicket::Multi(replica_lab::load_multi_saved(&ticket_path,&pin,&receipt_path,&hash)?),
+        None=>FetchTicket::Single(replica_lab::load_saved(&ticket_path,&pin,&receipt_path)?),
+    };
+    let ticket=saved.fields();
     let fresh=Freshness{registry,journal,envelope:envelope_path,fingerprint,
         workload:WorkloadId::from_bytes(ticket.context.workload),epoch:ticket.context.key_epoch,checkpoint_hash};
     // Verify the trust inputs and output location before recovery input.
@@ -504,7 +533,7 @@ pub(super) fn run_fetch(mut args:impl Iterator<Item=OsString>)->Result<(),&'stat
     let key=Keypair::generate_ed25519();
     let local=key.public().to_peer_id();
     let host=ticket.approval.receiver;
-    let scope=Scope::from_ticket(&ticket,&pin,local)?;
+    let scope=saved.scope(&pin,local)?;
     println!("Verified historical DHRC and current owner envelope. No proof of continued retention.");
     println!("DHRF owner client PeerId: {local}");
     println!("Approved replica PeerId: {host}");
@@ -524,7 +553,7 @@ pub(super) fn run_fetch(mut args:impl Iterator<Item=OsString>)->Result<(),&'stat
         .map_err(|_|"cannot start DHRF owner runtime")?;
     let fresh_ref=&fresh;
     let signer_ref=&signer;
-    let ticket_ref=&ticket;
+    let ticket_ref=ticket;
     let replication_ref=&replication;
     let bytes=runtime.block_on(bounded(EXCHANGE,async move{
         dial_at(&key,host_ip,port,host).await?.exchange_replica_fetch(|mut stream,remote,local|async move{

@@ -29,8 +29,9 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
         return Ok(());
     }
     let fetch=command=="demo-dhrf-serve-pinned";
+    let multi_fetch=command=="demo-dhrf-multi-serve-pinned";
     let multi=command=="demo-dhrp-multi-receive-pinned";
-    let pinned=command=="demo-dhrp-receive-pinned" || fetch || multi;
+    let pinned=command=="demo-dhrp-receive-pinned" || fetch || multi || multi_fetch;
     if command!="demo-dhrp-receive" && !pinned{return Err("unknown laboratory command".into());}
     let port:u16=args.next().and_then(|v|v.into_string().ok()).ok_or("missing laboratory port")?.parse()?;
     if port==0{return Err("laboratory requires explicit nonzero port".into());}
@@ -65,6 +66,17 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
     let local=key.public().to_peer_id();
     println!("Laboratory receiver PeerId: {local}");
     println!("No socket is listening during manual approval.");
+    if multi_fetch{
+        let ticket=replica_lab::prompt_multi_ticket()?;
+        if ticket.fields().approval.receiver!=local{return Err("multi-fetch ticket differs from this receiver PeerId".into());}
+        let roster_pin=crate::demo_payload_transport::hex_field(&replica_lab::line(
+            "Enter independently retained common DHRM BLAKE3 hash (64 hex):",64)?)?;
+        if ticket.fields().membership_hash!=roster_pin{return Err("multi-fetch roster pin mismatch".into());}
+        let client=fetch_client_pin()?;
+        let pin=*blake3::hash(ticket.text().as_bytes()).as_bytes();
+        let policy=prepare_multi_fetch(root,&ticket,&pin,&roster_pin,local,client)?;
+        return serve_fetch(&key,policy,client,port,bind_ip,client_ip);
+    }
     if multi{
         let ticket=replica_lab::prompt_multi_ticket()?;
         let policy=prepare_multi_receive(root,&ticket,local)?;
@@ -77,29 +89,52 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
         // No journal creation, repair, export, or pin advancement here.
         let current=ticket.approval.operation_hash;
         let pin=*blake3::hash(ticket.text().as_bytes()).as_bytes();
-        let client_text=replica_lab::line("Enter the independently compared NEW DHRF client PeerId:",127)?;
-        let client:libp2p::PeerId=client_text.parse()?;
-        if client.to_string()!=client_text{return Err("noncanonical DHRF client PeerId".into());}
+        let client=fetch_client_pin()?;
         let scope=crate::replica_fetch_auth::Scope::from_ticket(&ticket,&pin,client)?;
-        // Do not touch the journal until fresh proof and EOF are verified.
-        // fetch_authorized replays the exact pinned existing head.
         let policy=crate::replica_fetch_server::Policy{root,genesis,membership,current,scope};
-        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(async{
-            let listener=bounded(Duration::from_secs(8),Listener::bind_at(&key,port,bind_ip,client_ip)).await?;
-            println!("DHRF READY on {bind_ip}:{}; now confirm retrieval on owner.",listener.port);
-            let connection=bounded(Duration::from_secs(300),listener.accept(client)).await?;
-            bounded(crate::demo_payload_transport::EXCHANGE,connection.exchange_replica_fetch(|mut stream,remote,local|async move{
-                crate::replica_fetch_server::serve(&mut stream,policy,remote,local).await
-            })).await
-        })?;
-        println!("DHRF laboratory response sent; no proof of owner receipt or decryption.");
-        return Ok(());
+        return serve_fetch(&key,policy,client,port,bind_ip,client_ip);
     }
     replica_journal::init(&root,&genesis)?;
     let current=*genesis.hash();
     let policy=replica_server::Policy{root,genesis,membership,current,approval:ticket.approval};
     receive(&key,policy,port,bind_ip,client_ip)
+}
+
+fn fetch_client_pin()->Result<libp2p::PeerId,Box<dyn std::error::Error+Send+Sync>>{
+    let text=replica_lab::line("Enter the independently compared NEW DHRF client PeerId:",127)?;
+    let client:libp2p::PeerId=text.parse()?;
+    if client.to_string()!=text{return Err("noncanonical DHRF client PeerId".into());}
+    Ok(client)
+}
+
+/// No disk access here: the original approved journal is opened only
+/// after the fresh proof and request EOF in the existing fetch server.
+pub(super) fn prepare_multi_fetch(root:PathBuf,ticket:&replica_lab::MultiTicket,pin:&[u8;32],
+    roster_pin:&[u8;32],local:libp2p::PeerId,client:libp2p::PeerId)
+    ->Result<crate::replica_fetch_server::Policy,&'static str>{
+    let a=ticket.fields().approval;
+    if a.receiver!=local || &ticket.fields().membership_hash!=roster_pin{
+        return Err("multi-fetch differs from independent receiver or roster pin");
+    }
+    let (membership,genesis)=ticket.verified()?;
+    let scope=crate::replica_fetch_auth::Scope::from_multi_ticket(ticket,pin,client)?;
+    Ok(crate::replica_fetch_server::Policy{root,genesis,membership,current:a.operation_hash,scope})
+}
+
+fn serve_fetch(key:&Keypair,policy:crate::replica_fetch_server::Policy,client:libp2p::PeerId,
+    port:u16,bind_ip:std::net::Ipv4Addr,client_ip:std::net::Ipv4Addr)
+    ->Result<(),Box<dyn std::error::Error+Send+Sync>>{
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async{
+        let listener=bounded(Duration::from_secs(8),Listener::bind_at(key,port,bind_ip,client_ip)).await?;
+        println!("DHRF READY on {bind_ip}:{}; now confirm retrieval on owner.",listener.port);
+        let connection=bounded(Duration::from_secs(300),listener.accept(client)).await?;
+        bounded(crate::demo_payload_transport::EXCHANGE,connection.exchange_replica_fetch(|mut stream,remote,local|async move{
+            crate::replica_fetch_server::serve(&mut stream,policy,remote,local).await
+        })).await
+    })?;
+    println!("DHRF laboratory response sent; no proof of owner receipt or decryption.");
+    Ok(())
 }
 
 /// Called only after independently pinned ticket approval and protected
