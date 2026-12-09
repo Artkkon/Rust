@@ -192,4 +192,72 @@ mod tests {
         let dir=crate::owner_file_access::private_test_dir();let f=Fixture::new(dir.path().join("journal"));
         for mode in [1,2]{let (s,c)=f.run(&f.sender,mode).await;assert!(s.is_err());assert!(c.is_err());f.empty();}
     }
+
+    #[tokio::test]
+    async fn two_multi_tickets_store_same_payload_in_separate_pinned_journals(){
+        use crate::replica_lab::{Ticket,MultiTicket};
+        use crate::replica_lab_node::prepare_multi_receive;
+        let _guard=TESTS.lock().await;
+        let dir=crate::owner_file_access::private_test_dir();
+        let hosts=[Keypair::generate_ed25519(),Keypair::generate_ed25519()];
+        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let members:Vec<_>=hosts.iter().map(|h|Member{
+            peer:h.public().to_peer_id(),store:true,catch_up:false,
+        }).collect();
+        let ctx=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
+        let roster=replica_membership::issue(&ctx,&members,&key).unwrap();
+        let hash=*blake3::hash(&roster).as_bytes();
+        let authority=key.verifying_key().to_bytes();
+        let membership=VerifiedMembership::verify(&roster,ctx,&hash,&authority).unwrap();
+        let payload_policy=PayloadPolicy{profile:0,manifest:[2;32],envelope:[3;32]};
+        let mut record=vec![0;crate::dhdr_format::HEADER_LEN+16];
+        record[..6].copy_from_slice(crate::dhdr_format::MAGIC);
+        record[6..38].fill(7);record[38..46].copy_from_slice(&1u64.to_be_bytes());
+        record[47..79].fill(2);record[79]=1;record[88..120].fill(4);record[120..152].fill(3);
+        let mut receipts=Vec::new();
+        let mut scopes=Vec::new();
+        let mut heads=Vec::new();
+        for (i,host) in hosts.into_iter().enumerate(){
+            let sender=Keypair::generate_ed25519();
+            let client=sender.public().to_peer_id();
+            let receiver=host.public().to_peer_id();
+            let genesis=Head::initial(&membership,receiver,payload_policy).unwrap();
+            let grant=replica_grant::issue(&membership.grant_scope(&receiver,Permission::Store).unwrap(),100,250,&key).unwrap();
+            let input=Transfer{sender:&client,permission:Permission::Store,grant:&grant,record:&record};
+            let op=replica_operation::issue(&genesis,&membership,&input,110,200,&key).unwrap();
+            let approval=Approval{sender:client,receiver,permission:Permission::Store,
+                operation_hash:*blake3::hash(&op).as_bytes(),grant_hash:*blake3::hash(&grant).as_bytes(),
+                record_hash:*blake3::hash(&record).as_bytes(),record_len:record.len() as u32,sequence:1};
+            let ticket=MultiTicket::new(Ticket{context:ctx,policy:payload_policy,authority,
+                roster:roster.clone(),membership_hash:hash,approval}).unwrap();
+            let text=ticket.text();
+            let ticket=MultiTicket::parse(&text,blake3::hash(text.as_bytes()).as_bytes()).unwrap();
+            let root=dir.path().join(format!("multi-{i}"));
+            assert!(prepare_multi_receive(root.clone(),&ticket,members[1-i].peer).is_err());
+            assert!(!root.exists());
+            let policy=prepare_multi_receive(root.clone(),&ticket,receiver).unwrap();
+            assert!(prepare_multi_receive(root.clone(),&ticket,receiver).is_err());
+            let fixture=Fixture{host,sender,policy,op,grant,record:record.clone()};
+            let (s,c)=fixture.run(&fixture.sender,0).await;
+            s.unwrap();
+            let receipt=c.unwrap();
+            let scope=ticket.receipt_scope();
+            replica_receipt::verify(&scope,&receipt).unwrap();
+            let p=&fixture.policy;
+            let head=replica_journal::load(&p.root,&p.genesis,&p.membership,&approval.operation_hash).unwrap();
+            assert_eq!(head.sequence(),1);
+            let saved=std::fs::read(root.join("0000000000000001.dhcj")).unwrap();
+            assert!(saved.ends_with(&record));
+            // An existing committed journal cannot be reset by a fresh
+            // invocation with the same initial ticket.
+            assert!(prepare_multi_receive(root.clone(),&ticket,receiver).is_err());
+            assert_eq!(std::fs::read(root.join("0000000000000001.dhcj")).unwrap(),saved);
+            receipts.push(receipt);
+            scopes.push(scope);
+            heads.push(*head.hash());
+        }
+        assert_ne!(heads[0],heads[1]);
+        assert!(replica_receipt::verify(&scopes[0],&receipts[1]).is_err());
+        assert!(replica_receipt::verify(&scopes[1],&receipts[0]).is_err());
+    }
 }

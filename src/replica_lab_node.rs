@@ -29,7 +29,8 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
         return Ok(());
     }
     let fetch=command=="demo-dhrf-serve-pinned";
-    let pinned=command=="demo-dhrp-receive-pinned" || fetch;
+    let multi=command=="demo-dhrp-multi-receive-pinned";
+    let pinned=command=="demo-dhrp-receive-pinned" || fetch || multi;
     if command!="demo-dhrp-receive" && !pinned{return Err("unknown laboratory command".into());}
     let port:u16=args.next().and_then(|v|v.into_string().ok()).ok_or("missing laboratory port")?.parse()?;
     if port==0{return Err("laboratory requires explicit nonzero port".into());}
@@ -64,6 +65,11 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
     let local=key.public().to_peer_id();
     println!("Laboratory receiver PeerId: {local}");
     println!("No socket is listening during manual approval.");
+    if multi{
+        let ticket=replica_lab::prompt_multi_ticket()?;
+        let policy=prepare_multi_receive(root,&ticket,local)?;
+        return receive(&key,policy,port,bind_ip,client_ip);
+    }
     let ticket=replica_lab::prompt_ticket()?;
     if ticket.approval.receiver!=local{return Err("ticket differs from this receiver PeerId".into());}
     let (membership,genesis)=ticket.verified()?;
@@ -93,11 +99,29 @@ pub(super) fn run(command:&str,mut args:impl Iterator<Item=OsString>)
     replica_journal::init(&root,&genesis)?;
     let current=*genesis.hash();
     let policy=replica_server::Policy{root,genesis,membership,current,approval:ticket.approval};
+    receive(&key,policy,port,bind_ip,client_ip)
+}
+
+/// Called only after independently pinned ticket approval and protected
+/// identity loading. A wrong target is rejected before touching the journal.
+/// Existing journals are never reopened for a new initial upload.
+pub(super) fn prepare_multi_receive(root:PathBuf,ticket:&replica_lab::MultiTicket,local:libp2p::PeerId)
+    ->Result<replica_server::Policy,&'static str>{
+    let approval=ticket.fields().approval;
+    if approval.receiver!=local{return Err("multi-replica ticket differs from this receiver PeerId");}
+    let (membership,genesis)=ticket.verified()?;
+    replica_journal::init(&root,&genesis)?;
+    let current=*genesis.hash();
+    Ok(replica_server::Policy{root,genesis,membership,current,approval})
+}
+
+fn receive(key:&Keypair,policy:replica_server::Policy,port:u16,bind_ip:std::net::Ipv4Addr,client_ip:std::net::Ipv4Addr)
+    ->Result<(),Box<dyn std::error::Error+Send+Sync>>{
     let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async{
-        let listener=bounded(Duration::from_secs(8),Listener::bind_at(&key,port,bind_ip,client_ip)).await?;
+        let listener=bounded(Duration::from_secs(8),Listener::bind_at(key,port,bind_ip,client_ip)).await?;
         println!("DHRP READY on {bind_ip}:{}; now confirm transfer on sender.",listener.port);
-        let host=&key;
+        let host=key;
         let expected=policy.approval.sender;
         bounded(Duration::from_secs(300),async move{
             listener.accept(expected).await?.exchange_replica(|mut s,remote,local|async move{

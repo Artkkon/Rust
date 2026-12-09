@@ -153,6 +153,12 @@ pub(super) fn prompt_ticket()->Result<Ticket,&'static str>{
     Ticket::parse(&text,&pin)
 }
 
+pub(super) fn prompt_multi_ticket()->Result<MultiTicket,&'static str>{
+    let text=line("Paste the public DHRP-MULTI-LAB-1 ticket for this replica:",MAX_TICKET)?;
+    let pin=hex_field(&line("Enter the independently compared multi-replica ticket BLAKE3 hash (64 hex):",64)?)?;
+    MultiTicket::parse(&text,&pin)
+}
+
 /// Load a previously retained exact ticket and verify its original receipt.
 /// The caller provides an independently retained ticket pin.
 pub(super) fn load_saved(ticket:&Path,pin:&[u8;32],receipt:&Path)->Result<Ticket,&'static str>{
