@@ -1,0 +1,262 @@
+//! Owner-local readiness aggregation. The independently pinned roster
+//! and outstanding-request list are inputs, not a consensus authority.
+use crate::replica_readiness::{self as readiness, Request};
+use ed25519_dalek::VerifyingKey;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+const MAX_MEMBERS: usize = 1024;
+const MAX_INPUT: usize = 256*1024;
+const MAGIC: &[u8;6] = b"DHRG\x00\x01";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RosterInput {
+    version: u32,
+    workload_id: String,
+    membership_epoch: u64,
+    writer_epoch: u64,
+    required: usize,
+    members: Vec<String>,
+}
+
+pub(super) struct Roster {
+    hash: [u8;32],
+    workload: [u8;32],
+    writer_epoch: u64,
+    required: usize,
+    members: BTreeSet<[u8;32]>,
+}
+
+fn hex32(value: &str) -> Result<[u8;32], &'static str> {
+    let mut result = [0;32];
+    hex::decode_to_slice(value,&mut result).map_err(|_| "invalid readiness hex field")?;
+    if result == [0;32] { return Err("zero readiness field"); }
+    Ok(result)
+}
+
+fn pinned(bytes: &[u8], pin: &[u8;32]) -> Result<(), &'static str> {
+    if bytes.len() > MAX_INPUT || blake3::hash(bytes).as_bytes() != pin {
+        return Err("readiness metadata does not match independently trusted hash");
+    }
+    Ok(())
+}
+
+impl Roster {
+    fn parse(bytes: &[u8], pin: &[u8;32]) -> Result<Self, &'static str> {
+        pinned(bytes,pin)?;
+        let input: RosterInput = serde_json::from_slice(bytes).map_err(|_| "invalid readiness roster")?;
+        let n = input.members.len();
+        if input.version != 1 || input.membership_epoch == 0 || input.writer_epoch == 0
+            || n == 0 || n > MAX_MEMBERS || input.required <= n/2 || input.required > n {
+            return Err("invalid roster epochs, size or readiness threshold");
+        }
+        let mut members = BTreeSet::new();
+        for entry in input.members {
+            let key = hex32(&entry)?;
+            let public = VerifyingKey::from_bytes(&key).map_err(|_| "invalid member key")?;
+            if public.is_weak() || !members.insert(key) {
+                return Err("weak or duplicate member key");
+            }
+        }
+        Ok(Self { hash: *pin, workload: hex32(&input.workload_id)?,
+            writer_epoch: input.writer_epoch, required: input.required, members })
+    }
+
+    pub(super) fn load(path: &Path, pin: &[u8;32]) -> Result<Self, &'static str> {
+        Self::parse(&readiness::read(path,MAX_INPUT)?,pin)
+    }
+
+    pub(super) fn check_member(&self, workload: &[u8;32], writer_epoch: u64,
+        key: &[u8;32]) -> Result<(), &'static str> {
+        if workload != &self.workload || writer_epoch != self.writer_epoch || !self.members.contains(key) {
+            return Err("replica is not in the pinned workload roster at this writer epoch");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutstandingInput {
+    version: u32,
+    membership_hash: String,
+    decision_hash: String,
+    requests: Vec<RequestInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestInput {
+    replica_key: String,
+    request_hash: String,
+}
+
+struct Outstanding {
+    hash: [u8;32],
+    requests: BTreeMap<[u8;32],[u8;32]>,
+}
+
+impl Outstanding {
+    fn parse(bytes: &[u8], pin: &[u8;32], roster: &Roster, decision: &[u8;32])
+        -> Result<Self, &'static str> {
+        pinned(bytes,pin)?;
+        let input: OutstandingInput = serde_json::from_slice(bytes).map_err(|_| "invalid outstanding request list")?;
+        if input.version != 1 || hex32(&input.membership_hash)? != roster.hash
+            || hex32(&input.decision_hash)? != *decision || input.requests.len() != roster.members.len() {
+            return Err("outstanding request list does not match the roster and decision");
+        }
+        let mut requests = BTreeMap::new();
+        let mut hashes = BTreeSet::new();
+        for entry in input.requests {
+            let key = hex32(&entry.replica_key)?;
+            let hash = hex32(&entry.request_hash)?;
+            if !roster.members.contains(&key) || !hashes.insert(hash)
+                || requests.insert(key,hash).is_some() {
+                return Err("duplicate or nonmember outstanding request");
+            }
+        }
+        Ok(Self { hash: *pin, requests })
+    }
+}
+
+/// All requests are checked against the exact report and independently
+/// pinned outstanding list, including requests without receipts. Missing
+/// receipts may reduce readiness; malformed receipts always reject.
+fn collect(roster: &Roster, outstanding: &Outstanding, report: &[u8],
+    decision: &[u8;32], directory: &Path) -> Result<(Vec<u8>,usize), &'static str> {
+    if report.get(6..38) != Some(roster.workload.as_slice()) {
+        return Err("readiness roster belongs to another workload");
+    }
+    let _guard = crate::owner_file_access::check_private_parent(&directory.join("readiness-probe"))?;
+    let mut receipts = Vec::new();
+    for (key, pin) in &outstanding.requests {
+        let name = hex::encode(key);
+        let request = Request::load(&directory.join(format!("{name}.dhrq")),pin)?;
+        request.check_report(report,*decision,roster.hash,roster.writer_epoch,*key)?;
+        let path = directory.join(format!("{name}.dhra"));
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("cannot inspect readiness receipt"),
+            Ok(_) => (),
+        }
+        let receipt = readiness::read(&path,readiness::RECEIPT_LEN)?;
+        request.verify(&receipt)?;
+        receipts.push(receipt);
+    }
+    if receipts.len() < roster.required { return Err("insufficient distinct replica readiness receipts"); }
+    let count = receipts.len();
+    let mut result = MAGIC.to_vec();
+    result.extend_from_slice(&roster.hash);
+    result.extend_from_slice(&outstanding.hash);
+    result.extend_from_slice(decision);
+    result.extend_from_slice(&(roster.required as u32).to_be_bytes());
+    result.extend_from_slice(&(count as u32).to_be_bytes());
+    for receipt in receipts { result.extend_from_slice(&receipt); }
+    Ok((result,count))
+}
+
+pub(super) fn run(roster_path: &Path, roster_pin: &[u8;32], requests_path: &Path,
+    requests_pin: &[u8;32], directory: &Path, output: &Path, report: &[u8],
+    decision: &[u8;32], create: bool) -> Result<(), &'static str> {
+    let roster = Roster::load(roster_path,roster_pin)?;
+    let outstanding = Outstanding::parse(&readiness::read(requests_path,MAX_INPUT)?,
+        requests_pin,&roster,decision)?;
+    let (result,count) = collect(&roster,&outstanding,report,decision,directory)?;
+    if create {
+        match std::fs::symlink_metadata(output) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+                crate::owner_file_access::publish_new_private(output,&result)?,
+            Ok(_) => (),
+            Err(_) => return Err("cannot inspect readiness aggregate"),
+        }
+    }
+    if readiness::read(output,result.len())? != result {
+        return Err("readiness aggregate differs from verified receipts");
+    }
+    println!("Verified {count}/{} distinct readiness receipts (required {}). No consensus or activation.",
+        roster.members.len(),roster.required);
+    println!("DHRG v1 aggregate BLAKE3 hash: {}",blake3::hash(&result).to_hex());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use rand::rngs::OsRng;
+
+    fn pin(bytes: &[u8]) -> [u8;32] { *blake3::hash(bytes).as_bytes() }
+
+    #[test]
+    fn threshold_counts_distinct_current_members_and_rejects_replayed_receipts() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let keys: Vec<_> = (0..5).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let public: Vec<_> = keys.iter().map(|k| hex::encode(k.verifying_key().to_bytes())).collect();
+        let roster_bytes = serde_json::to_vec(&serde_json::json!({
+            "version":1,"workload_id":hex::encode([1;32]),"membership_epoch":2,
+            "writer_epoch":7,"required":4,"members":public
+        })).unwrap();
+        let roster = Roster::parse(&roster_bytes,&pin(&roster_bytes)).unwrap();
+        let decision = [3;32];
+        let data = vec![17;216];
+        let mut report = vec![0;348];
+        report[..6].copy_from_slice(b"DHRI\x00\x01");
+        report[6..38].fill(1);
+        report[38..46].copy_from_slice(&1u64.to_be_bytes());
+        report[239..243].copy_from_slice(&1u32.to_be_bytes());
+        report[243..275].fill(2);
+        report[316..348].copy_from_slice(&pin(&data));
+        crate::owner_file_access::publish_new_private(
+            &dir.path().join(format!("{}.dhdr",hex::encode([2u8;32]))),&data).unwrap();
+        let mut entries = Vec::new();
+        let mut receipt_paths = Vec::new();
+        let mut receipts = Vec::new();
+        for key in &keys {
+            let public = key.verifying_key().to_bytes();
+            let name = hex::encode(public);
+            let request = Request::from_verified_report(&report,decision,roster.hash,7,public).unwrap();
+            crate::owner_file_access::publish_new_private(&dir.path().join(format!("{name}.dhrq")),request.bytes()).unwrap();
+            entries.push(serde_json::json!({"replica_key":name,"request_hash":hex::encode(request.hash())}));
+            receipt_paths.push(dir.path().join(format!("{name}.dhra")));
+            receipts.push(request.attest(key,dir.path()).unwrap());
+        }
+        let list = |entries: &[serde_json::Value]| serde_json::to_vec(&serde_json::json!({
+            "version":1,"membership_hash":hex::encode(roster.hash),
+            "decision_hash":hex::encode(decision),"requests":entries
+        })).unwrap();
+        let bytes = list(&entries);
+        let outstanding = Outstanding::parse(&bytes,&pin(&bytes),&roster,&decision).unwrap();
+        for i in 0..3 {
+            crate::owner_file_access::publish_new_private(&receipt_paths[i],&receipts[i]).unwrap();
+        }
+        assert!(collect(&roster,&outstanding,&report,&decision,dir.path()).is_err());
+        crate::owner_file_access::publish_new_private(&receipt_paths[3],&receipts[3]).unwrap();
+        assert_eq!(collect(&roster,&outstanding,&report,&decision,dir.path()).unwrap().1,4);
+        std::fs::write(&receipt_paths[3],&receipts[0]).unwrap();
+        assert!(collect(&roster,&outstanding,&report,&decision,dir.path()).is_err());
+        let mut duplicate = entries.clone();
+        duplicate[4] = duplicate[0].clone();
+        let bytes = list(&duplicate);
+        assert!(Outstanding::parse(&bytes,&pin(&bytes),&roster,&decision).is_err());
+        assert!(collect(&roster,&outstanding,&report,&[9;32],dir.path()).is_err());
+        assert!(roster.check_member(&[1;32],8,&keys[0].verifying_key().to_bytes()).is_err());
+        assert!(roster.check_member(&[1;32],7,&SigningKey::generate(&mut OsRng).verifying_key().to_bytes()).is_err());
+    }
+
+    #[test]
+    fn roster_rejects_low_threshold_duplicate_keys_and_untrusted_pin() {
+        let key = hex::encode(SigningKey::generate(&mut OsRng).verifying_key().to_bytes());
+        let build = |required: usize, members: Vec<String>| serde_json::to_vec(&serde_json::json!({
+            "version":1,"workload_id":hex::encode([1;32]),"membership_epoch":1,
+            "writer_epoch":1,"required":required,"members":members
+        })).unwrap();
+        let valid = build(1,vec![key.clone()]);
+        assert!(Roster::parse(&valid,&pin(&valid)).is_ok());
+        assert!(Roster::parse(&valid,&[0;32]).is_err());
+        for invalid in [build(0,vec![key.clone()]),build(2,vec![key.clone(),key])] {
+            assert!(Roster::parse(&invalid,&pin(&invalid)).is_err());
+        }
+    }
+}

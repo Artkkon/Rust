@@ -15,15 +15,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release binary (Linux)
-        run: cargo build --release
+      - name: Build release binaries (Linux)
+        run: cargo build --release --locked --bins
       - name: Package Linux archive
         run: |
           mkdir -p dist-linux
           cp target/release/rust dist-linux/decentralhost
+          cp target/release/dh-owner dist-linux/
           cp install.sh dist-linux/
           chmod +x dist-linux/install.sh
           tar -czf decentralhost-linux-x86_64.tar.gz -C dist-linux .
+      - name: Verify packaged owner CLI
+        run: |
+          mkdir verify-linux
+          tar -xzf decentralhost-linux-x86_64.tar.gz -C verify-linux
+          python3 -c 'from pathlib import Path; Path("verify-linux/descriptor.bin").write_bytes(bytes.fromhex(Path("tests/fixtures/dhti-v2.hex").read_text()))'
+          ./verify-linux/dh-owner verify-descriptor verify-linux/descriptor.bin --expect-fingerprint 2353934ce7d0bd324c744bf846b369f4
       - uses: actions/upload-artifact@v4
         with:
           name: linux-release
@@ -34,15 +41,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release binary (Windows)
-        run: cargo build --release
+      - name: Build release binaries (Windows)
+        run: cargo build --release --locked --bins
       - name: Package Windows archive
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
           Copy-Item target/release/rust.exe dist-windows/decentralhost.exe
+          Copy-Item target/release/dh-owner.exe dist-windows/
           Copy-Item install-windows.ps1 dist-windows/
           Compress-Archive -Path dist-windows\* -DestinationPath decentralhost-windows-x86_64.zip -Force
+      - name: Verify packaged owner CLI
+        shell: pwsh
+        run: |
+          Expand-Archive decentralhost-windows-x86_64.zip verify-windows
+          $hex = (Get-Content -Raw tests/fixtures/dhti-v2.hex).Trim()
+          [IO.File]::WriteAllBytes("verify-windows/descriptor.bin", [Convert]::FromHexString($hex))
+          ./verify-windows/dh-owner.exe verify-descriptor verify-windows/descriptor.bin --expect-fingerprint 2353934ce7d0bd324c744bf846b369f4
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release

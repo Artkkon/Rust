@@ -1,8 +1,7 @@
-use crate::economy::{EconomicPolicy, SignedEconomicPolicy};
+use crate::economy::{HostOffer, ProtocolEconomicPolicy};
 use crate::runtime::build_demo_wasm_app;
 use crate::telemetry::{NodeResources, ServiceReceipt};
-use crate::workload::{ExecutionMode, SealedWorkload, WorkloadCapabilities};
-use ed25519_dalek::SigningKey;
+use crate::workload::{ExecutionMode, PrivacyProfile, SealedWorkload, WorkloadCapabilities};
 use std::fs;
 use std::sync::{Arc, Mutex};
 
@@ -482,36 +481,41 @@ fn parse_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-pub fn apply_policy_query(
+pub fn apply_host_offer_query(
     query: &str,
-    policy_state: &Arc<Mutex<EconomicPolicy>>,
-    signing_key: &SigningKey,
-) -> Option<SignedEconomicPolicy> {
-    let fee_bps = parse_param(query, "fee_bps").and_then(|v| v.parse().ok());
+    host_offer_state: &Arc<Mutex<HostOffer>>,
+) -> Option<HostOffer> {
     let storage = parse_param(query, "storage").and_then(|v| v.parse().ok());
     let bw = parse_param(query, "bw").and_then(|v| v.parse().ok());
     let ram = parse_param(query, "ram").and_then(|v| v.parse().ok());
     let vram = parse_param(query, "vram").and_then(|v| v.parse().ok());
     let gpu_sec = parse_param(query, "gpu_sec").and_then(|v| v.parse().ok());
 
-    if let Ok(mut pol) = policy_state.lock() {
-        let cur_storage = storage.unwrap_or(pol.price_per_mb_storage);
-        let cur_bw = bw.unwrap_or(pol.price_per_mb_bandwidth);
-        let cur_ram = ram.unwrap_or(pol.price_per_mb_ram);
-        let cur_vram = vram.unwrap_or(pol.price_per_mb_vram);
-        let cur_gpu = gpu_sec.unwrap_or(pol.price_per_gpu_second);
-        let cur_fee = fee_bps.unwrap_or(pol.protocol_fee_bps);
-        if pol
-            .update_rates(cur_storage, cur_bw, cur_ram, cur_vram, cur_gpu, cur_fee)
+    if let Ok(mut offer) = host_offer_state.lock() {
+        let cur_storage = storage.unwrap_or(offer.price_per_mb_storage);
+        let cur_bw = bw.unwrap_or(offer.price_per_mb_bandwidth);
+        let cur_ram = ram.unwrap_or(offer.price_per_mb_ram);
+        let cur_vram = vram.unwrap_or(offer.price_per_mb_vram);
+        let cur_gpu = gpu_sec.unwrap_or(offer.price_per_gpu_second);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if offer
+            .update_prices(cur_storage, cur_bw, cur_ram, cur_vram, cur_gpu, now)
             .is_ok()
         {
-            return SignedEconomicPolicy::sign(pol.clone(), signing_key).ok();
+            return Some(offer.clone());
         }
     }
     None
 }
 
-pub fn build_workload_from_query(query: &str) -> Result<SealedWorkload, String> {
+pub fn build_demo_workload_from_query(
+    query: &str,
+    encryption_key: Option<&crate::demo_keys::DemoWorkloadKey>,
+) -> Result<SealedWorkload, String> {
+    let demo_key = encryption_key.ok_or_else(|| "demo workload key is unavailable".to_string())?;
     let profile = parse_param(query, "profile").unwrap_or("web");
     let ram_mb: u32 = parse_param(query, "ram_mb")
         .and_then(|v| v.parse().ok())
@@ -523,6 +527,12 @@ pub fn build_workload_from_query(query: &str) -> Result<SealedWorkload, String> 
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     let epoch_tag = parse_param(query, "slot_tag").unwrap_or("epoch-1");
+    let privacy_profile = match parse_param(query, "privacy").unwrap_or("standard") {
+        "standard" => PrivacyProfile::Standard,
+        "preferred" => PrivacyProfile::Preferred,
+        "confidential" => PrivacyProfile::Confidential,
+        other => return Err(format!("Unknown privacy profile: {other}")),
+    };
 
     let (caps, initial_db): (WorkloadCapabilities, Option<&[u8]>) = match profile {
         "bot" => (
@@ -559,22 +569,36 @@ pub fn build_workload_from_query(query: &str) -> Result<SealedWorkload, String> 
         ),
     };
 
-    let tenant_key = [42u8; 32];
     let payload = build_demo_wasm_app();
-    SealedWorkload::seal_with_capabilities(
-        &tenant_key,
-        epoch_tag.as_bytes(),
-        caps,
-        replicas,
-        &payload,
-        initial_db,
-        ram_mb,
-    )
-    .map_err(|e| e.to_string())
+    demo_key
+        .seal_with_privacy_profile(
+            epoch_tag.as_bytes(),
+            caps,
+            privacy_profile,
+            replicas,
+            &payload,
+            initial_db,
+            ram_mb,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod workload_key_tests {
+    use super::build_demo_workload_from_query;
+
+    #[test]
+    fn dashboard_demo_workload_builder_requires_explicit_demo_key() {
+        assert_eq!(
+            build_demo_workload_from_query("profile=web", None).err(),
+            Some("demo workload key is unavailable".to_string())
+        );
+    }
 }
 
 pub fn render_dashboard_html(
-    policy_state: &Arc<Mutex<EconomicPolicy>>,
+    host_offer_state: &Arc<Mutex<HostOffer>>,
+    protocol_policy_state: &Arc<Mutex<ProtocolEconomicPolicy>>,
     lang: UiLang,
     notice: Option<&str>,
 ) -> String {
@@ -582,7 +606,8 @@ pub fn render_dashboard_html(
     let hw = NodeResources::collect();
     let (receipts_count, total_vol, host_earned, owner_earned) = summarize_ledger();
     let slots_count = count_vault_slots();
-    let policy = policy_state.lock().unwrap().clone();
+    let host_offer = host_offer_state.lock().unwrap().clone();
+    let protocol_policy = protocol_policy_state.lock().unwrap().clone();
 
     let gpu_text = match &hw.gpu {
         Some(g) => format!(
@@ -656,28 +681,21 @@ pub fn render_dashboard_html(
   </div>
 
   <div id="owner" class="panel active">
-    <h3>{owner_h3} (Policy v{ver})</h3>
+    <h3>{owner_h3} (Host offer v{ver})</h3>
     <div class="grid">
       <div class="card"><div>{c_turnover} ({c_receipts}: {rc})</div><div class="val">{tot} {unit_lbl}</div></div>
       <div class="card"><div>{c_owner_profit} ({fee_pct:.2}%)</div><div class="val">{own} {unit_lbl}</div></div>
       <div class="card"><div>{c_treasury}</div><div class="val" style="font-size:14px">{treasury}</div></div>
     </div>
-    <form method="GET" action="/api/update-policy">
-      <input type="hidden" name="lang" value="{lang_code}">
-      <label>{l_fee}</label>
-      <input type="number" name="fee_bps" value="{fee_bps}" min="0" max="5000">
-      <label>{l_stor}</label>
-      <input type="number" name="storage" value="{p_stor}">
-      <label>{l_bw}</label>
-      <input type="number" name="bw" value="{p_bw}">
-      <label>{l_ram}</label>
-      <input type="number" name="ram" value="{p_ram}">
-      <label>{l_vram}</label>
-      <input type="number" name="vram" value="{p_vram}">
-      <label>{l_gpu}</label>
-      <input type="number" name="gpu_sec" value="{p_gpu}">
-      <button class="action" type="submit">{btn_save_rates}</button>
-    </form>
+    <div class="grid">
+      <div class="card"><div>{l_fee}</div><div class="val">{fee_bps} bps</div></div>
+      <div class="card"><div>{l_stor}</div><div class="val">{p_stor}</div></div>
+      <div class="card"><div>{l_bw}</div><div class="val">{p_bw}</div></div>
+      <div class="card"><div>{l_ram}</div><div class="val">{p_ram}</div></div>
+      <div class="card"><div>{l_vram}</div><div class="val">{p_vram}</div></div>
+      <div class="card"><div>{l_gpu}</div><div class="val">{p_gpu}</div></div>
+    </div>
+    <p>Host resource prices belong to this host offer. Protocol fee and treasury are configured separately by protocol governance.</p>
   </div>
 
   <div id="host" class="panel">
@@ -705,6 +723,12 @@ pub fn render_dashboard_html(
         <option value="web">{opt_web}</option>
         <option value="bot">{opt_bot}</option>
         <option value="ai">{opt_ai}</option>
+      </select>
+      <label>Уровень приватности / Privacy level:</label>
+      <select name="privacy">
+        <option value="standard">Обычный — стандартные узлы / Standard</option>
+        <option value="preferred">Повышенная приватность — предпочитать TEE / Prefer TEE</option>
+        <option value="confidential">Максимальная приватность — только проверенный TEE / Require verified TEE</option>
       </select>
       <label>{l_slot_tag}</label>
       <input type="text" name="slot_tag" value="app-prod-1">
@@ -737,30 +761,29 @@ function showTab(id, btn) {{
         tab_host = t.tab_host,
         tab_tenant = t.tab_tenant,
         owner_h3 = t.owner_h3,
-        ver = policy.policy_version,
+        ver = host_offer.offer_version,
         c_turnover = t.c_turnover,
         c_receipts = t.c_receipts,
         rc = receipts_count,
         tot = total_vol,
         unit_lbl = t.unit_lbl,
         c_owner_profit = t.c_owner_profit,
-        fee_pct = (policy.protocol_fee_bps as f64) / 100.0,
+        fee_pct = (protocol_policy.protocol_fee_bps as f64) / 100.0,
         own = owner_earned,
         c_treasury = t.c_treasury,
-        treasury = policy.treasury_address,
+        treasury = protocol_policy.treasury_address,
         l_fee = t.l_fee,
-        fee_bps = policy.protocol_fee_bps,
+        fee_bps = protocol_policy.protocol_fee_bps,
         l_stor = t.l_stor,
-        p_stor = policy.price_per_mb_storage,
+        p_stor = host_offer.price_per_mb_storage,
         l_bw = t.l_bw,
-        p_bw = policy.price_per_mb_bandwidth,
+        p_bw = host_offer.price_per_mb_bandwidth,
         l_ram = t.l_ram,
-        p_ram = policy.price_per_mb_ram,
+        p_ram = host_offer.price_per_mb_ram,
         l_vram = t.l_vram,
-        p_vram = policy.price_per_mb_vram,
+        p_vram = host_offer.price_per_mb_vram,
         l_gpu = t.l_gpu,
-        p_gpu = policy.price_per_gpu_second,
-        btn_save_rates = t.btn_save_rates,
+        p_gpu = host_offer.price_per_gpu_second,
         host_h3 = t.host_h3,
         c_cpu_ram = t.c_cpu_ram,
         cores = hw.cpu_cores,

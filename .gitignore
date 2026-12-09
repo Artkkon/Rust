@@ -1,4 +1,85 @@
 /target
 *.key
+*.dhti
+*.dhwe
 /vault_slots
 *.jsonl
+/desktop/src-tauri/target
+
+# Owner-local key checkpoint metadata
+*.dhkr
+
+# Prepared owner rotation packages
+*.dhrt
+
+# Experimental owner data records
+*.dhdr
+
+# Owner-local signed rotation inventories
+*.dhri
+
+# Local raw node identity (never commit)
+identity.ed25519
+
+# Windows user-scoped node identity record
+identity.ed25519.dpapi
+
+# Local systemd identity binding
+identity.systemd-peer
+
+# Encrypted local systemd node credential
+identity.systemd.cred
+
+# Portable encrypted node identity backups
+*.dhnb
+
+# Durable local node restore intent
+restore-node-*.dhnr
+
+# Owner-only encrypted device custody records
+*.dhdc
+
+# Linux encrypted owner device custody records
+*.dhds
+
+# Owner-local signed rotation decisions
+*.dhrd
+
+# Private offline replica readiness requests and receipts
+*.dhrq
+*.dhra
+
+# Local readiness aggregates
+*.dhrg
+
+# Experimental local fenced ciphertext event log
+*.dhfw
+
+# Permanent local node state lock markers
+host-offers.lock
+replica-sets.lock
+
+# Local offline demo payload store marker
+demo-payload-store.marker
+
+demo-payload-store.lock
+
+# Experimental signed replica grants (private metadata)
+*.dhgt
+
+# Experimental signed replica membership (private topology metadata)
+*.dhrm
+
+# Experimental local signed membership transitions
+*.dhmt
+
+# Experimental local replica payload commit journal
+*.dhcj
+replica-journal.marker
+replica-journal.lock
+
+# Experimental signed replica storage receipts
+*.dhrc
+
+# Dedicated laboratory identity lock
+dhrp-lab.lock

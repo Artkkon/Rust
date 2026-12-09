@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#10151d">
+  <title>DecentralHost — Host Console</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><div class="brand-mark">D</div><div><strong>DecentralHost</strong><small>HOST CONSOLE</small></div></div>
+      <div class="workspace-label">УПРАВЛЕНИЕ УЗЛОМ</div>
+      <nav id="navigation">
+        <button class="nav-item active" data-view="overview"><span>◫</span> Обзор</button>
+        <button class="nav-item" data-view="resources"><span>▤</span> Ресурсы</button>
+        <button class="nav-item" data-view="workloads"><span>▣</span> Приложения</button>
+        <button class="nav-item" data-view="earnings"><span>◈</span> Доходы</button>
+        <button class="nav-item" data-view="security"><span>⬡</span> Безопасность</button>
+        <button class="nav-item" data-view="network"><span>⌘</span> Сеть и пиры</button>
+        <button class="nav-item" data-view="logs"><span>≡</span> Журнал и диагностика</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <button class="nav-item" data-view="settings"><span>⚙</span> Настройки</button>
+        <div class="build-tag"><span class="live-dot"></span> Desktop preview · 0.1.0</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div><div class="eyebrow">АРЕНДОДАТЕЛЬ / ЛОКАЛЬНЫЙ УЗЕЛ</div><h1 id="page-title">Обзор узла</h1></div>
+        <div class="top-actions"><span class="platform-pill" id="platform">Определение ОС…</span><button class="icon-button" id="refresh" title="Обновить">↻</button><div class="avatar">H</div></div>
+      </header>
+
+      <section class="view active" id="view-overview">
+        <div class="welcome-row"><div><h2>Состояние инфраструктуры</h2><p>Мониторинг узла и доступных ресурсов в реальном времени.</p></div><div class="node-control"><span id="node-state" class="state stopped">● Остановлен</span><button id="node-toggle" class="primary-button">Запустить узел</button></div></div>
+        <div class="metric-grid">
+          <article class="metric-card"><div class="metric-label">ПРОЦЕССОР</div><div class="metric-value" id="cpu-value">— <small>ядер</small></div><div class="metric-foot">Логические потоки ОС</div><div class="metric-icon">⌘</div></article>
+          <article class="metric-card"><div class="metric-label">ОПЕРАТИВНАЯ ПАМЯТЬ</div><div class="metric-value" id="ram-value">— <small>ГБ свободно</small></div><div class="metric-foot" id="ram-foot">Доступно / всего</div><div class="metric-icon">▤</div></article>
+          <article class="metric-card"><div class="metric-label">ДИСК</div><div class="metric-value" id="disk-value">— <small>ГБ свободно</small></div><div class="metric-foot">Наиболее свободный том</div><div class="metric-icon">▣</div></article>
+          <article class="metric-card"><div class="metric-label">GPU / УСКОРИТЕЛЬ</div><div class="metric-value compact" id="gpu-value">Не подключён</div><div class="metric-foot">Ожидает GPU-адаптер</div><div class="metric-icon">◈</div></article>
+        </div>
+        <div class="content-grid">
+          <article class="panel"><div class="panel-heading"><div><h3>Управление узлом</h3><p>Локальный процесс DecentralHost</p></div><span class="panel-symbol">◉</span></div><div class="status-line"><span>Состояние процесса</span><strong id="process-status">Остановлен</strong></div><div class="status-line"><span>Идентификатор процесса</span><strong id="process-pid">—</strong></div><div class="status-line"><span>Сетевая роль</span><strong>Host / Provider</strong></div><div class="status-line"><span>Порт P2P</span><strong id="node-port">9001</strong></div><div class="panel-note">Для запуска рядом с приложением должен находиться бинарный файл узла decentralhost.</div></article>
+          <article class="panel"><div class="panel-heading"><div><h3>Компоненты платформы</h3><p>Состояние интеграции модулей</p></div><span class="panel-symbol">⬡</span></div><div class="component-line"><span><i class="component-dot ok"></i> Локальная телеметрия</span><b>Активна</b></div><div class="component-line"><span><i class="component-dot pending"></i> P2P / сеть</span><b>После запуска узла</b></div><div class="component-line"><span><i class="component-dot pending"></i> GPU мониторинг</span><b>Не подключён</b></div><div class="component-line"><span><i class="component-dot pending"></i> TEE аттестация</span><b>Проверка недоступна</b></div><div class="panel-note">Статусы показывают реальные границы текущей интеграции, а не демонстрационные значения.</div></article>
+        </div>
+      </section>
+
+      <section class="view" id="view-resources"><div class="section-intro"><h2>Ресурсы оборудования</h2><p>Показатели считываются с локальной операционной системы.</p></div><div class="panel resource-panel"><div class="status-line"><span>Логические CPU</span><strong id="resource-cpu">—</strong></div><div class="status-line"><span>ОЗУ всего</span><strong id="resource-total-ram">—</strong></div><div class="status-line"><span>ОЗУ доступно</span><strong id="resource-free-ram">—</strong></div><div class="status-line"><span>Свободное место на диске</span><strong id="resource-disk">—</strong></div><div class="status-line"><span>GPU</span><strong id="resource-gpu">Адаптер не подключён</strong></div></div></section>
+      <section class="view" id="view-workloads"><div class="section-intro"><h2>Размещённые приложения</h2><p>Управление сайтами, ботами, парсерами, сервисами и AI-нагрузками.</p></div><div class="empty-state"><div class="empty-icon">▣</div><h3>Менеджер workloads подключается</h3><p>Здесь появятся запущенные задачи, очередь, лимиты CPU/RAM/GPU, журналы и действия запуска, остановки и перезапуска. Данные не подменяются фиктивными записями.</p></div></section>
+      <section class="view" id="view-earnings"><div class="section-intro"><h2>Доходы и начисления</h2><p>Прозрачный учёт услуг, тарифов и подписанных квитанций.</p></div><div class="empty-state"><div class="empty-icon">◈</div><h3>Экономический модуль ожидает подключение</h3><p>Будут отображаться начисления, история выплат, комиссии, тарифы и проверяемые квитанции.</p></div></section>
+      <section class="view" id="view-security"><div class="section-intro"><h2>Безопасность и доверие</h2><p>Идентичность узла, аппаратная аттестация и политики допуска.</p></div><div class="panel"><div class="status-line"><span>Операционная система</span><strong id="security-os">—</strong></div><div class="status-line"><span>Аппаратная TEE аттестация</span><strong class="warning-text">Проверяющий модуль не подключён</strong></div><div class="status-line"><span>Политика допуска</span><strong>preferred (по умолчанию)</strong></div><div class="panel-note">TPM / Secure Boot, AMD SEV-SNP и Intel TDX — разные сигналы доверия. Наличие TPM не будет выдаваться за подтверждение CPU TEE.</div></div></section>
+      <section class="view" id="view-network"><div class="section-intro"><h2>Сеть и пиры</h2><p>Подключения P2P, bootstrap-узлы и качество связи.</p></div><div class="empty-state"><div class="empty-icon">⌘</div><h3>Сетевой мониторинг подключается</h3><p>Список пиров и сетевые метрики появятся после подключения API узла.</p></div></section>
+      <section class="view" id="view-logs"><div class="section-intro"><h2>Журнал и диагностика</h2><p>Последние 250 строк stdout/stderr процесса узла.</p></div><div class="panel log-panel"><div class="panel-heading"><div><h3>Журнал узла</h3><p>Локальный файл журнала DecentralHost</p></div><button class="icon-button" id="reload-logs" title="Обновить журнал">↻</button></div><pre id="node-logs" class="log-output">Загрузка журнала…</pre></div></section>
+      <section class="view" id="view-settings">
+        <div class="section-intro"><h2>Настройки узла</h2><p>Параметры локального хоста и защищённое управление тарифами.</p></div>
+        <div class="settings-grid">
+          <div class="panel settings-panel">
+            <h3>Параметры процесса</h3>
+            <label for="port">P2P порт</label><input id="port" type="number" min="1" max="65535" value="9001">
+            <p>Бинарный файл узла: переменная окружения DECENTRALHOST_NODE_BIN или decentralhost рядом с Desktop-приложением.</p>
+            <div class="settings-note">Узел пока работает как дочерний процесс Desktop-приложения. Постоянная служба Windows / daemon Linux будет отдельным этапом.</div>
+          </div>
+          <div class="panel settings-panel policy-panel">
+            <h3>Предложение этого хоста</h3>
+            <p>Изменения передаются узлу по приватному каналу stdin родительского процесса. Эти цены относятся только к этому хосту; комиссия протокола управляется отдельно.</p>
+            <div class="policy-fields">
+              <label for="policy-storage">Хранение за МБ<input id="policy-storage" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-bandwidth">Трафик за МБ<input id="policy-bandwidth" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-ram">ОЗУ за МБ<input id="policy-ram" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-vram">VRAM за МБ<input id="policy-vram" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-gpu">GPU за секунду<input id="policy-gpu" type="number" min="0" placeholder="Без изменений"></label>
+            </div>
+            <button id="save-policy" class="primary-button">Опубликовать предложение хоста</button>
+            <div id="policy-status" class="settings-note" role="status" aria-live="polite">Подтверждения узла пока нет.</div>
+            <div id="policy-peer-status" class="settings-note" role="status" aria-live="polite"></div>
+            <div class="settings-note">Передача команды не означает подтверждение всеми P2P-пирами. Результат применения и ответы узлов смотрите в журнале. Получатель связывает предложение с PeerId аутентифицированного отправителя; это не меняет цены принимающего хоста.</div>
+          </div>
+        </div>
+      </section>
+
+      <footer><span>DecentralHost · Desktop Host Console</span><span id="last-updated">Ожидание данных</span></footer>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status"></div>
+  <script src="app.js"></script>
+</body>
+</html>

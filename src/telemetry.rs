@@ -1,4 +1,4 @@
-use crate::economy::{BillingSplit, EconomicPolicy};
+use crate::economy::{BillingSplit, HostOffer, ProtocolEconomicPolicy};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -135,14 +135,15 @@ pub struct ServiceReceipt {
 impl ServiceReceipt {
     pub fn issue(
         signing_key: &SigningKey,
-        policy: &EconomicPolicy,
+        host_offer: &HostOffer,
+        protocol_policy: &ProtocolEconomicPolicy,
         blind_slot_id: &str,
         operation: &str,
         bytes_processed: usize,
         ram_mb: u32,
         vram_mb: u32,
     ) -> Self {
-        let billing = policy.calculate_split(operation, bytes_processed, ram_mb, vram_mb);
+        let billing = host_offer.calculate_split(protocol_policy, operation, bytes_processed, ram_mb, vram_mb);
         let timestamp_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

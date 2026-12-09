@@ -1,41 +1,256 @@
+mod privacy_profile;
 mod dashboard;
+mod demo_keys;
+mod dhdr_format;
+mod demo_payload_auth;
+mod demo_payload_wire;
+mod demo_payload_session;
+mod demo_payload_server;
+mod demo_payload_transport;
+mod demo_payload_store;
+#[cfg(windows)]
+mod private_file_windows;
 mod economy;
 mod identity;
+#[cfg(any(windows, target_os = "linux"))]
+mod identity_backup;
+#[cfg(any(windows, target_os = "linux"))]
+mod replica_readiness;
+mod replica_grant;
+mod replica_membership;
+mod replica_transition;
+mod replica_operation;
+mod replica_journal;
+mod replica_session;
+mod replica_receipt;
+mod replica_server;
+mod replica_lab;
+mod replica_fetch_auth;
+mod replica_fetch_session;
+mod replica_fetch_server;
+mod replica_lab_node;
+#[cfg(any(windows, target_os = "linux"))]
+mod replica_lab_identity;
+#[cfg(any(windows, target_os = "linux"))]
+mod identity_restore_intent;
+#[cfg(target_os = "linux")]
+mod identity_systemd;
+#[cfg(target_os = "linux")]
+mod identity_systemd_prepare;
+#[cfg(windows)]
+mod identity_dpapi;
+#[cfg(windows)]
+mod user_dpapi;
+mod owner_file_access;
+#[cfg(target_os = "linux")]
+mod owner_file_linux;
+#[cfg(windows)]
+mod owner_file_windows;
+mod host_offer_store;
+mod process_lock;
+mod node_shutdown;
+mod manifest;
+mod manifest_cli;
 mod p2p;
+mod placement;
+mod replica_scheduler;
+mod replica_set_store;
+mod writer_fence;
 mod runtime;
 mod telemetry;
+mod tee;
+mod tee_provider;
 mod workload;
 
 use identity::NodeIdentity;
 use libp2p::identity::Keypair;
 use std::env;
+use std::ffi::OsStr;
+use std::process::ExitCode;
+
+fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    if let Some(name @ ("demo-dhrp-identity-init" | "demo-dhrp-identity-check")) =
+        command.as_deref().and_then(OsStr::to_str)
+    {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            if name=="demo-dhrp-identity-init"{replica_lab_identity::init(args)?;}
+            else{replica_lab_identity::check(args)?;}
+            return Ok(ExitCode::SUCCESS);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        return Err("protected laboratory identity is supported on Windows/Linux only".into());
+    }
+    if let Some(name @ ("demo-dhrp-receive" | "demo-dhrp-receive-pinned" | "demo-dhrp-check" | "demo-dhrp-export" | "demo-dhrp-verify-receipt" | "demo-dhrf-serve-pinned")) =
+        command.as_deref().and_then(OsStr::to_str)
+    {
+        replica_lab_node::run(name,args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command.as_deref() == Some(OsStr::new("demo-dhpf-serve")) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(demo_payload_server::run(args))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let backup_command = match command.as_deref().and_then(OsStr::to_str) {
+            Some("export-node-identity") => Some(identity_backup::run_export(&mut args)),
+            Some("attest-replica-readiness") => Some(attest_replica_readiness(&mut args)),
+            Some("node-readiness-public-key") => Some(node_readiness_public_key(&mut args)),
+            Some("verify-node-identity-backup") => Some(identity_backup::run_verify(&mut args)),
+            Some("restore-node-identity-backup") => Some(identity_backup::run_restore(&mut args)),
+            _ => None,
+        };
+        if let Some(result) = backup_command {
+            return match result {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(error) => {
+                    eprintln!("{error}");
+                    Ok(ExitCode::FAILURE)
+                }
+            };
+        }
+    }
+    if command.as_deref() == Some(OsStr::new("prepare-node-identity-systemd")) {
+        #[cfg(target_os = "linux")]
+        return match identity_systemd_prepare::run(args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        return Err("systemd credential preparation is Linux-only".into());
+    }
+    if command.as_deref() == Some(OsStr::new("bind-node-identity-systemd")) {
+        #[cfg(target_os = "linux")]
+        return match identity_systemd::run_bind(args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        return Err("systemd identity binding is Linux-only".into());
+    }
+    if command.as_deref() == Some(OsStr::new("migrate-node-identity-dpapi")) {
+        return match identity::run_dpapi_migration(args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    if command.as_deref() == Some(OsStr::new("protect-node-identity")) {
+        return match identity::run_protect(args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    if let Some(name @ ("init-demo-payload-store" | "demo-store-payload" | "demo-fetch-payload")) =
+        command.as_deref().and_then(OsStr::to_str)
+    {
+        return match demo_payload_store::run(name, args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    if command.as_deref() == Some(OsStr::new("check-manifest")) {
+        return match manifest_cli::run(args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => {
+                eprintln!("{error}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    run_node()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn node_readiness_public_key(mut args: impl Iterator<Item=std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let instance = args.next().and_then(|v| v.into_string().ok()).ok_or("missing instance")?;
+    if args.next().is_some() { return Err("unexpected arguments".into()); }
+    let key = identity_backup::existing(&host_offer_store::node_state_directory()?,&instance)?;
+    let identity = NodeIdentity { signing_key: key };
+    println!("PeerId: {}", libp2p::PeerId::from(identity.to_libp2p_keypair()?.public()));
+    println!("Ed25519 public key: {}", hex::encode(identity.signing_key.verifying_key().to_bytes()));
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn attest_replica_readiness(mut args: impl Iterator<Item=std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::path::Path;
+    let usage = "attest-replica-readiness <instance> <request> <private-staged-dir> <new-receipt> --expect-request-hash <64 hex>";
+    let instance = args.next().and_then(|v| v.into_string().ok()).ok_or(usage)?;
+    let request = args.next().ok_or(usage)?;
+    let directory = args.next().ok_or(usage)?;
+    let output = args.next().ok_or(usage)?;
+    if args.next().as_deref() != Some(OsStr::new("--expect-request-hash")) { return Err(usage.into()); }
+    let pin = replica_readiness::hash_arg(&args.next().ok_or(usage)?)?;
+    if args.next().is_some() { return Err(usage.into()); }
+    let request = replica_readiness::Request::load(Path::new(&request), &pin)?;
+    let key = identity_backup::existing(&host_offer_store::node_state_directory()?,&instance)?;
+    let receipt = request.attest(&key,Path::new(&directory))?;
+    crate::owner_file_access::publish_new_private(Path::new(&output), &receipt)?;
+    replica_readiness::verify_file(&request,Path::new(&output))?;
+    println!("Ciphertext-readiness receipt published. No activation or durability claim.");
+    Ok(())
+}
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw_args: Vec<String> = env::args().collect();
     let args: Vec<String> = if raw_args.len() == 1 {
         let mut defaults = vec![raw_args[0].clone(), "p2p".to_string(), "9001".to_string()];
         if let Ok(boot) = env::var("DECENTRALHOST_BOOTSTRAP") {
-            if !boot.trim().is_empty() { defaults.push(boot.trim().to_string()); }
+            if !boot.trim().is_empty() {
+                defaults.push(boot.trim().to_string());
+            }
         }
         defaults
-    } else { raw_args };
+    } else {
+        raw_args
+    };
 
     if args.get(1).map(|s| s.as_str()) == Some("p2p") {
         let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(9000);
         let bootstrap = args.get(3).cloned();
         let action = match args.get(4).map(|s| s.as_str()) {
             Some("host-relay") => p2p::NodeAction::HostViaRelay,
-            Some("deploy") => p2p::NodeAction::DeployTestApp,
-            Some("deploy-bot") => p2p::NodeAction::DeployBotWithDb,
-            Some("deploy-ai") => p2p::NodeAction::DeployAiJob,
-            Some("find") => p2p::NodeAction::FindTestApp,
-            Some("gateway") => p2p::NodeAction::GatewayProxy,
-            _ => p2p::NodeAction::ListenOnly,
+            Some("demo-deploy") => p2p::NodeAction::DemoDeployTestApp,
+            Some("demo-deploy-bot") => p2p::NodeAction::DemoDeployBotWithDb,
+            Some("demo-deploy-ai") => p2p::NodeAction::DemoDeployAiJob,
+            Some("demo-find") => p2p::NodeAction::DemoFindTestApp,
+            Some("demo-gateway") => p2p::NodeAction::DemoGatewayProxy,
+            None => p2p::NodeAction::ListenOnly,
+            Some(action) => {
+                return Err(std::io::Error::other(format!("unknown P2P action: {action}")).into());
+            }
         };
-        let key_file = format!("node_{}.key", port);
+        // Install handlers before loading state or starting listeners.
+        let shutdown = node_shutdown::Signals::install()?;
+        let legacy_key_file = format!("node_{}.key", port);
 
-        let identity = NodeIdentity::load_or_generate(&key_file)?;
+        let identity = NodeIdentity::load_or_generate_for_node(
+            &port.to_string(),
+            std::path::Path::new(&legacy_key_file),
+        )?;
         let keypair: Keypair = identity.to_libp2p_keypair()?;
         let hw = telemetry::NodeResources::collect();
         let gpu_label = hw
@@ -47,9 +262,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "[TELEMETRY] Node HW: CPU {} cores | RAM {}/{} MB | Disk {} MB | GPU: {}",
             hw.cpu_cores, hw.available_ram_mb, hw.total_ram_mb, hw.available_disk_mb, gpu_label
         );
-        return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action).await;
+        return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action, shutdown).await;
     }
 
-    println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [deploy|deploy-bot|deploy-ai|find|gateway|host-relay]");
+    println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");
+    println!("{}", manifest_cli::USAGE);
+    println!("{}", demo_payload_store::USAGE);
+    println!("{}", identity::PROTECT_USAGE);
+    println!("{}", identity::DPAPI_USAGE);
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        println!("{}", identity_backup::EXPORT_USAGE);
+        println!("{}", identity_backup::VERIFY_USAGE);
+        println!("{}", identity_backup::RESTORE_USAGE);
+    }
+    #[cfg(target_os = "linux")]
+    println!("{}", identity_systemd::USAGE);
+    #[cfg(target_os = "linux")]
+    println!("{}", identity_systemd_prepare::USAGE);
     Ok(())
 }

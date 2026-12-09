@@ -1,0 +1,223 @@
+const invoke = window.__TAURI__?.core?.invoke;
+const $ = (id) => document.getElementById(id);
+let snapshot = null;
+let toastTimer;
+let activeCommandId = null;
+const pendingControlCommands = new Map();
+const seenControlEventIds = new Set();
+
+function showToast(message) {
+  const toast = $("toast");
+  toast.textContent = message;
+  toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), 4200);
+}
+function gb(mb) { return (mb / 1024).toFixed(1); }
+function setText(id, value) { const el = $(id); if (el) el.textContent = value; }
+
+function render(data) {
+  snapshot = data;
+  setText("platform", data.platform.toUpperCase());
+  setText("security-os", data.platform);
+  setText("cpu-value", data.cpu_cores);
+  setText("ram-value", gb(data.available_ram_mb) + " GB");
+  setText("ram-foot", gb(data.available_ram_mb) + " GB доступно из " + gb(data.total_ram_mb) + " GB");
+  setText("disk-value", gb(data.available_disk_mb) + " GB");
+  setText("gpu-value", data.gpu_status);
+  setText("resource-cpu", data.cpu_cores + " логических потоков");
+  setText("resource-total-ram", gb(data.total_ram_mb) + " GB");
+  setText("resource-free-ram", gb(data.available_ram_mb) + " GB");
+  setText("resource-disk", gb(data.available_disk_mb) + " GB");
+  setText("resource-gpu", data.gpu_status);
+  setText("process-status", data.node_running ? "Работает" : "Остановлен");
+  setText("process-pid", data.node_pid ?? "—");
+  const state = $("node-state");
+  state.textContent = data.node_running ? "● Работает" : "● Остановлен";
+  state.className = "state " + (data.node_running ? "running" : "stopped");
+  $("node-toggle").textContent = data.node_running ? "Остановить узел" : "Запустить узел";
+  $("node-toggle").dataset.action = data.node_running ? "stop" : "start";
+  setText("last-updated", "Обновлено: " + new Date().toLocaleTimeString());
+}
+
+async function refresh() {
+  if (!invoke) {
+    setText("platform", "РЕЖИМ ПРЕДПРОСМОТРА");
+    showToast("Откройте приложение через Tauri, чтобы получить системную телеметрию.");
+    return;
+  }
+  try { render(await invoke("get_host_snapshot")); }
+  catch (error) { showToast("Ошибка получения состояния: " + error); }
+}
+
+async function updateHostOffer() {
+  if (!invoke) return showToast("Управление предложением хоста доступно в установленном Desktop-приложении.");
+  if (pendingControlCommands.size > 0) return showToast("Дождитесь завершения предыдущего обновления политики.");
+  const fields = [
+    ["storage", "policy-storage", Number.MAX_SAFE_INTEGER],
+    ["bw", "policy-bandwidth", Number.MAX_SAFE_INTEGER],
+    ["ram", "policy-ram", Number.MAX_SAFE_INTEGER],
+    ["vram", "policy-vram", Number.MAX_SAFE_INTEGER],
+    ["gpu_sec", "policy-gpu", Number.MAX_SAFE_INTEGER],
+  ];
+  const pairs = [];
+  for (const [key, id, max] of fields) {
+    const raw = $(id).value.trim();
+    if (!raw) continue;
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) > max) {
+      return showToast("Проверьте числовое значение поля: " + id);
+    }
+    pairs.push(key + "=" + raw);
+  }
+  if (pairs.length === 0) return showToast("Укажите хотя бы один параметр предложения хоста.");
+  const button = $("save-policy");
+  button.disabled = true;
+  try {
+    activeCommandId = await invoke("update_node_host_offer", { query: pairs.join("&") });
+    pendingControlCommands.set(activeCommandId, { sentAt: Date.now(), peersTargeted: null, outcomes: new Map() });
+    setText("policy-status", "Команда отправлена узлу (ID: " + activeCommandId + "). Ожидается подтверждение локального применения.");
+    showToast("Команда отправлена. Ожидаем подтверждение узла.");
+  } catch (error) {
+    showToast("Не удалось передать предложение хоста: " + error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderPolicyPeerProgress(pending, timedOut = false) {
+  const target = pending.peersTargeted;
+  if (target === null) return;
+  const counts = { pending: 0, accepted: 0, rejected: 0, timeout: 0, disconnected: 0, transport_failed: 0 };
+  for (const status of pending.outcomes.values()) {
+    if (Object.prototype.hasOwnProperty.call(counts, status)) counts[status]++;
+  }
+  const received = Array.from(pending.outcomes.values()).filter((status) => status !== "pending").length;
+  const untracked = Math.max(0, target - pending.outcomes.size);
+  const parts = [];
+  if (counts.pending) parts.push("ожидают ответа: " + counts.pending);
+  if (counts.accepted) parts.push("приняли: " + counts.accepted);
+  if (counts.rejected) parts.push("отклонили: " + counts.rejected);
+  if (counts.timeout) parts.push("тайм-аут: " + counts.timeout);
+  if (counts.disconnected) parts.push("отключились: " + counts.disconnected);
+  if (counts.transport_failed) parts.push("ошибка связи: " + counts.transport_failed);
+  if (untracked) parts.push((timedOut ? "без результата: " : "не получен список: ") + untracked);
+  const statusLabels = {
+    pending: "ожидает ответа",
+    accepted: "принял",
+    rejected: "отклонил",
+    timeout: "тайм-аут",
+    disconnected: "отключился",
+    transport_failed: "ошибка связи"
+  };
+  const peerDetails = Array.from(pending.outcomes.entries())
+    .map(([peerId, status]) => peerId + ": " + (statusLabels[status] || status))
+    .join("\n");
+  setText("policy-peer-status", target === 0
+    ? "Нет подключённых пиров для распространения политики."
+    : "Ответы пиров (" + received + "/" + target + "): " + (parts.join("; ") || "ожидание") +
+      (peerDetails ? "\n" + peerDetails : ""));
+}
+
+async function pollControlEvents() {
+  if (!invoke) return;
+  try {
+    const events = await invoke("get_control_events");
+    for (const event of events) {
+      const eventKey = [event.command_id, event.status, event.peer_id || "", event.peer_status || "", event.error_code || ""].join(":");
+      if (seenControlEventIds.has(eventKey)) continue;
+      if (!pendingControlCommands.has(event.command_id)) continue;
+      seenControlEventIds.add(eventKey);
+      if (seenControlEventIds.size > 1024) {
+        seenControlEventIds.delete(seenControlEventIds.values().next().value);
+      }
+      const pending = pendingControlCommands.get(event.command_id);
+      if (event.status === "applied_locally") {
+        pending.peersTargeted = Number(event.peers_targeted || 0);
+        setText("policy-status", "Узел подтвердил локальное применение предложения v" + event.offer_version + ".");
+        renderPolicyPeerProgress(pending);
+        if (pending.peersTargeted === 0) pendingControlCommands.delete(event.command_id);
+      } else if (event.status === "peer_outcome" && event.peer_id) {
+        pending.outcomes.set(event.peer_id, event.peer_status || "unknown");
+        renderPolicyPeerProgress(pending);
+        const completedPeers = Array.from(pending.outcomes.values()).filter((status) => status !== "pending").length;
+        if (pending.peersTargeted !== null && completedPeers >= pending.peersTargeted) {
+          pendingControlCommands.delete(event.command_id);
+        }
+      } else {
+        pendingControlCommands.delete(event.command_id);
+        const errors = {
+          invalid_command_id: "Некорректный ID команды",
+          command_id_reused: "ID команды повторно использован с другим содержимым",
+          unsupported_protocol_version: "Версия протокола не поддерживается",
+          unknown_command: "Неизвестная команда",
+          invalid_host_offer: "Предложение хоста отклонено проверкой узла",
+          policy_application_failed: "Узел не смог применить предложение хоста"
+        };
+        setText("policy-status", "Узел отклонил команду: " +
+          (errors[event.error_code] || event.error_code || "неизвестная ошибка") + ".");
+      }
+    }
+    for (const [commandId, pending] of pendingControlCommands) {
+      const age = Date.now() - pending.sentAt;
+      const limit = pending.peersTargeted === null ? 15000 : 30000;
+      if (age > limit) {
+        pendingControlCommands.delete(commandId);
+        if (commandId === activeCommandId) {
+          if (pending.peersTargeted === null) {
+            setText("policy-status", "Время ожидания подтверждения локального узла истекло. Это не доказывает, что команда не была применена; проверьте журнал.");
+          } else {
+            setText("policy-status", "Локальное применение подтверждено, но часть ответов пиров не получена. Отсутствие ответа не считается принятием предложения хоста.");
+            renderPolicyPeerProgress(pending, true);
+          }
+        }
+      }
+    }
+  } catch (error) {
+    setText("policy-status", "Не удалось получить подтверждение узла: " + error);
+  }
+}
+async function toggleNode() {
+  if (!invoke) return showToast("Управление узлом доступно в установленном Desktop-приложении.");
+  const button = $("node-toggle");
+  button.disabled = true;
+  try {
+    if (button.dataset.action === "stop") {
+      await invoke("stop_node");
+      showToast("Команда остановки узла выполнена.");
+    } else {
+      const port = Number($("port").value);
+      const pid = await invoke("start_node", { port });
+      showToast("Узел запущен. PID: " + pid);
+    }
+    await refresh();
+  } catch (error) { showToast("Не удалось выполнить действие: " + error); }
+  finally { button.disabled = false; }
+}
+
+document.querySelectorAll(".nav-item[data-view]").forEach((button) => {
+  button.addEventListener("click", () => {
+    document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("active"));
+    button.classList.add("active");
+    document.querySelectorAll(".view").forEach((view) => view.classList.remove("active"));
+    $("view-" + button.dataset.view).classList.add("active");
+    const labels = { overview:"Обзор узла",resources:"Ресурсы оборудования",workloads:"Размещённые приложения",earnings:"Доходы и начисления",security:"Безопасность и доверие",network:"Сеть и пиры",logs:"Журнал и диагностика",settings:"Настройки узла" };
+    setText("page-title", labels[button.dataset.view]);
+  });
+});
+async function loadLogs() {
+  if (!invoke) {
+    setText("node-logs", "Журнал доступен после запуска через Tauri.");
+    return;
+  }
+  try { setText("node-logs", await invoke("get_node_logs")); }
+  catch (error) { setText("node-logs", "Ошибка чтения журнала: " + error); }
+}
+
+$("node-toggle").addEventListener("click", toggleNode);
+$("save-policy").addEventListener("click", updateHostOffer);
+$("refresh").addEventListener("click", refresh);
+$("reload-logs").addEventListener("click", loadLogs);
+document.querySelector('[data-view="logs"]').addEventListener("click", loadLogs);
+refresh();
+setInterval(refresh, 5000);
+setInterval(pollControlEvents, 700);
