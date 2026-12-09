@@ -168,6 +168,110 @@ impl InitialBatch {
     }
 }
 
+// Owner-local historical audit only. Independently retained hashes are
+// mandatory; neither directory names nor untrusted files establish trust.
+// No recovery input, network I/O, journal modification or new authorization.
+use std::{ffi::OsString,path::{Path,PathBuf}};
+
+struct SavedEvidence {
+    text:String,
+    pin:[u8;32],
+    operation:Vec<u8>,
+    grant:Vec<u8>,
+    receipt:Option<Vec<u8>>,
+    peer:PeerId,
+}
+
+fn read_saved(path:&Path,limit:usize)->Result<Vec<u8>,&'static str>{
+    use std::io::Read;
+    let mut bytes=Vec::new();
+    crate::owner_file_access::open_regular(path,true)?.take((limit+1) as u64)
+        .read_to_end(&mut bytes).map_err(|_|"cannot read saved batch evidence")?;
+    if bytes.len()>limit{return Err("saved batch evidence exceeds limit");}
+    Ok(bytes)
+}
+
+/// Require every per-target ticket/operation/grant. A missing receipt is
+/// reported as unacknowledged, never proof that the target did not commit.
+/// An incomplete plan (including a missing ticket) cannot be audited by
+/// this complete-plan verifier. Preserve the evidence for reconciliation.
+fn verify_saved_batch(root:&Path,record:&[u8],record_pin:&[u8;32],
+    roster_pin:&[u8;32],ticket_pins:&[[u8;32]])->Result<StorageReport,&'static str>{
+    if !(MIN_TARGETS..=MAX_TARGETS).contains(&ticket_pins.len()){
+        return Err("saved batch requires two to five independent ticket pins");
+    }
+    crate::dhdr_format::validate_payload(record)?;
+    if blake3::hash(record).as_bytes()!=record_pin{
+        return Err("saved batch ciphertext differs from independent pin");
+    }
+    let roster=read_saved(&root.join("membership.dhrm"),512)?;
+    if blake3::hash(&roster).as_bytes()!=roster_pin{
+        return Err("saved batch roster differs from independent pin");
+    }
+    let mut saved=Vec::with_capacity(ticket_pins.len());
+    let mut context=None;
+    for (i,pin) in ticket_pins.iter().enumerate(){
+        let target=root.join(format!("replica-{:02}",i+1));
+        let text=String::from_utf8(read_saved(&target.join("approval.txt"),4096)?)
+            .map_err(|_|"invalid saved ticket encoding")?;
+        let ticket=MultiTicket::parse(&text,pin)?;
+        let t=ticket.fields();
+        if &t.membership_hash!=roster_pin || t.roster.as_slice()!=roster.as_slice(){
+            return Err("saved ticket differs from independently pinned common roster");
+        }
+        // Authority and policy are committed by the independently retained
+        // exact ticket hash, not accepted from an arbitrary received file.
+        if context.is_none(){
+            let (membership,_)=ticket.verified()?;
+            context=Some((membership,t.policy));
+        }
+        let operation=read_saved(&target.join("operation.dhop"),replica_operation::MAX_BYTES)?;
+        let grant=read_saved(&target.join("grant.dhgt"),crate::replica_grant::MAX_GRANT)?;
+        let receipt_path=target.join("receipt.dhrc");
+        let receipt=match std::fs::symlink_metadata(&receipt_path){
+            Ok(_)=>Some(read_saved(&receipt_path,replica_receipt::LEN)?),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            Err(_)=>return Err("cannot inspect saved receipt"),
+        };
+        saved.push(SavedEvidence{text,pin:*pin,operation,grant,receipt,peer:t.approval.receiver});
+    }
+    let (membership,policy)=context.ok_or("missing saved batch context")?;
+    let evidence:Vec<_>=saved.iter().map(|e|TicketEvidence{text:&e.text,pin:&e.pin,
+        operation:&e.operation,grant:&e.grant}).collect();
+    let batch=InitialBatch::verify_tickets(&membership,policy,record,record_pin,&evidence)?;
+    let receipts:Vec<_>=saved.iter().filter_map(|e|e.receipt.as_ref().map(|r|(e.peer,r.as_slice()))).collect();
+    batch.verify_receipts(&receipts)
+}
+
+pub(super) fn run_verify_saved(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    use crate::demo_payload_transport::hex_field;
+    let usage="demo-dhrp-multi-verify <private-batch-dir> <private-dhdr> <record-hash> <record-length> <membership-hash> <ticket-01-hash> <ticket-02-hash> [up to five ticket hashes]";
+    let root=PathBuf::from(args.next().ok_or(usage)?);
+    let file=PathBuf::from(args.next().ok_or(usage)?);
+    let next=|args:&mut dyn Iterator<Item=OsString>|args.next().and_then(|v|v.into_string().ok()).ok_or(usage);
+    let record_pin=hex_field(&next(&mut args)?)?;
+    let len:usize=next(&mut args)?.parse().map_err(|_|"invalid saved batch record length")?;
+    if !(crate::dhdr_format::HEADER_LEN+16..=crate::dhdr_format::MAX_RECORD).contains(&len){
+        return Err("invalid saved batch record length");
+    }
+    let roster_pin=hex_field(&next(&mut args)?)?;
+    let mut pins=Vec::new();
+    for arg in args{
+        if pins.len()==MAX_TARGETS{return Err(usage);}
+        pins.push(hex_field(&arg.into_string().map_err(|_|usage)?)?);
+    }
+    if pins.len()<MIN_TARGETS{return Err(usage);}
+    let record=crate::owner_data::read_private_bounded(&file,len)?;
+    if record.len()!=len{return Err("saved batch record length differs from independent pin");}
+    let report=verify_saved_batch(&root,&record,&record_pin,&roster_pin,&pins)?;
+    println!("Verified historical DHRC acknowledgements: {}/{}",report.acknowledged.len(),pins.len());
+    for peer in &report.acknowledged{println!("ACKNOWLEDGED {peer}");}
+    for peer in &report.missing{println!("MISSING RECEIPT {peer}");}
+    println!("Historical audit only; no proof of current membership, retention or live availability.");
+    if !report.is_complete(){return Err("incomplete acknowledgement set; preserve evidence and reconcile");}
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +511,67 @@ mod tests {
         ];
         assert!(InitialBatch::verify_tickets(&f.membership,f.policy,&f.record,
             blake3::hash(&f.record).as_bytes(),&e).is_err());
+    }
+
+    fn save_fixture(f:&Fixture,root:&Path,receipts:usize)->Vec<[u8;32]>{
+        use crate::owner_file_access::{init_private_directory,publish_new_private};
+        init_private_directory(root).unwrap();
+        let roster=replica_membership::issue(&f.membership.context(),f.membership.members(),&f.key).unwrap();
+        publish_new_private(&root.join("membership.dhrm"),&roster).unwrap();
+        let texts=tickets(f);
+        for (i,text) in texts.iter().enumerate(){
+            let target=root.join(format!("replica-{:02}",i+1));
+            init_private_directory(&target).unwrap();
+            publish_new_private(&target.join("approval.txt"),text.as_bytes()).unwrap();
+            publish_new_private(&target.join("operation.dhop"),&f.operations[i]).unwrap();
+            publish_new_private(&target.join("grant.dhgt"),&f.grants[i]).unwrap();
+            if i<receipts{publish_new_private(&target.join("receipt.dhrc"),&f.receipt(i)).unwrap();}
+        }
+        texts.iter().map(|t|*blake3::hash(t.as_bytes()).as_bytes()).collect()
+    }
+
+    #[test]
+    fn saved_batch_audit_checks_complete_and_partial_receipt_sets_read_only(){
+        let f=Fixture::new(2);
+        let dir=crate::owner_file_access::private_test_dir();
+        let root=dir.path().join("batch");
+        let pins=save_fixture(&f,&root,1);
+        let record_pin=blake3::hash(&f.record);
+        let audit=||verify_saved_batch(&root,&f.record,record_pin.as_bytes(),f.membership.hash(),&pins);
+        let r=audit().unwrap();
+        assert_eq!(r.acknowledged,vec![f.approvals[0].receiver]);
+        assert_eq!(r.missing,vec![f.approvals[1].receiver]);
+        assert!(!r.is_complete());
+        let target=root.join("replica-02").join("receipt.dhrc");
+        assert!(!target.exists());
+        crate::owner_file_access::publish_new_private(&target,&f.receipt(1)).unwrap();
+        assert!(audit().unwrap().is_complete());
+        assert_eq!(std::fs::read(&target).unwrap(),f.receipt(1).to_vec());
+        assert!(verify_saved_batch(&root,&f.record,&[0;32],f.membership.hash(),&pins).is_err());
+        assert!(verify_saved_batch(&root,&f.record,record_pin.as_bytes(),&[0;32],&pins).is_err());
+        let mut wrong=pins.clone();wrong.swap(0,1);
+        assert!(verify_saved_batch(&root,&f.record,record_pin.as_bytes(),f.membership.hash(),&wrong).is_err());
+    }
+
+    #[test]
+    fn saved_batch_audit_rejects_bad_receipt_or_operation_and_missing_ticket(){
+        let f=Fixture::new(2);
+        let dir=crate::owner_file_access::private_test_dir();
+        let root=dir.path().join("batch");
+        let pins=save_fixture(&f,&root,2);
+        let record_pin=blake3::hash(&f.record);
+        let audit=||verify_saved_batch(&root,&f.record,record_pin.as_bytes(),f.membership.hash(),&pins);
+        let target=root.join("replica-02");
+        let receipt=target.join("receipt.dhrc");
+        std::fs::write(&receipt,f.receipt(0)).unwrap();
+        assert!(audit().is_err());
+        std::fs::write(&receipt,f.receipt(1)).unwrap();
+        let op=target.join("operation.dhop");
+        std::fs::write(&op,&f.operations[0]).unwrap();
+        assert!(audit().is_err());
+        std::fs::write(&op,&f.operations[1]).unwrap();
+        assert!(audit().unwrap().is_complete());
+        std::fs::remove_file(target.join("approval.txt")).unwrap();
+        assert!(audit().is_err());
     }
 }
