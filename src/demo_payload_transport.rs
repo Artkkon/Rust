@@ -342,7 +342,7 @@ impl Approval {
         Ok(approval)
     }
 
-    pub(super) fn scope(self, client: PeerId, host: PeerId) -> crate::demo_payload_auth::Scope {
+    pub(super) fn scope(&self, client: PeerId, host: PeerId) -> crate::demo_payload_auth::Scope {
         crate::demo_payload_auth::Scope {
             operation: self.operation,
             workload_id: self.workload,

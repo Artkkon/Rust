@@ -369,7 +369,7 @@ pub(super) fn run_multi(mut args:impl Iterator<Item=OsString>)->Result<(),&'stat
     let mut completed:Vec<MultiEvidence>=Vec::with_capacity(targets.len());
     for (i,target) in targets.iter().enumerate(){
         let result=send_multi_target(&fresh,&signer,&replication,&membership,&roster,policy,
-            approved,&record,*target,&output.join(format!("replica-{:02}",i+1)));
+            &approved,&record,*target,&output.join(format!("replica-{:02}",i+1)));
         match result{
             Ok(evidence)=>{
                 completed.push(evidence);
@@ -399,7 +399,7 @@ fn send_multi_target(
     fresh:&Freshness,signer:&WorkloadAuthoritySigner,
     replication:&crate::tenant_identity_recovery::ReplicationAuthorizationSigner,
     membership:&crate::replica_membership::VerifiedMembership,roster:&[u8],
-    policy:crate::replica_operation::Policy,approved:Approval,record:&[u8],
+    policy:crate::replica_operation::Policy,approved:&Approval,record:&[u8],
     target:MultiTarget,output:&std::path::Path,
 )->Result<MultiEvidence,&'static str>{
     use crate::{replica_lab::{self,Ticket,MultiTicket},replica_operation::{self,Head,Transfer},
@@ -864,5 +864,30 @@ mod tests {
         save_exact(&evidence,b"original").unwrap();
         assert!(save_exact(&evidence,b"changed").is_err());
         assert_eq!(std::fs::read(evidence).unwrap(),b"original");
+    }
+
+    #[test]
+    fn multi_payload_approval_can_be_borrowed_for_each_target(){
+        let (_dir,fresh,_,record)=fixture();
+        let approved=Approval{
+            operation:Operation::Store,workload:*fresh.workload.as_bytes(),
+            epoch:fresh.epoch,hash:*blake3::hash(&record).as_bytes(),len:record.len() as u32,
+        };
+        let approved_ref=&approved;
+        let mut peers=Vec::new();
+        for _ in 0..5{
+            let client=Keypair::generate_ed25519().public().to_peer_id();
+            let host=Keypair::generate_ed25519().public().to_peer_id();
+            let scope=approved_ref.scope(client,host);
+            scope.check_payload(&record).unwrap();
+            assert_eq!(scope.client,client);
+            assert_eq!(scope.host,host);
+            assert_eq!(scope.record_hash,approved.hash);
+            assert_eq!(scope.record_len,approved.len);
+            assert!(!peers.contains(&host));
+            peers.push(host);
+        }
+        assert_eq!(approved.hash,*blake3::hash(&record).as_bytes());
+        assert_eq!(approved.len as usize,record.len());
     }
 }
