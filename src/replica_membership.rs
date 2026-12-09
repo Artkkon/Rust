@@ -158,6 +158,9 @@ impl VerifiedMembership {
         Ok(Self { context, authority: *authority, hash: *expected_hash, members })
     }
 
+    /// Read-only canonical roster; only verified membership exposes members.
+    pub(super) fn members(&self) -> &[Member] { &self.members }
+
     pub(super) fn context(&self) -> Context { self.context }
     pub(super) fn authority(&self) -> &[u8; 32] { &self.authority }
     pub(super) fn hash(&self) -> &[u8; 32] { &self.hash }

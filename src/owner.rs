@@ -25,6 +25,7 @@ mod replica_transition;
 mod replica_operation;
 mod replica_session;
 mod replica_receipt;
+mod replica_batch;
 mod replica_lab;
 mod replica_fetch_auth;
 mod replica_fetch_session;
