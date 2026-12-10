@@ -272,6 +272,98 @@ pub(super) fn run_verify_saved(mut args:impl Iterator<Item=OsString>)->Result<()
     Ok(())
 }
 
+/// Read-only initial-epoch replacement draft. A nominated unavailable
+/// peer is not a proven failure; a candidate is not an admitted host.
+/// Neither this value nor a historical DHRC grants any live permissions.
+struct RepairDraft {
+    source:PeerId,
+    remove:PeerId,
+    candidate:PeerId,
+    predecessor:[u8;32],
+    record:[u8;32],
+    next_epoch:u32,
+    members:Vec<crate::replica_membership::Member>,
+}
+
+fn repair_draft(ticket:&MultiTicket,receipt:&[u8],operation:&[u8],grant:&[u8],
+    record:&[u8],record_pin:&[u8;32],roster_pin:&[u8;32],remove:PeerId,candidate:PeerId)
+    ->Result<RepairDraft,&'static str>{
+    let t=ticket.fields();
+    let (membership,genesis)=ticket.verified()?;
+    if membership.hash()!=roster_pin || &t.approval.record_hash!=record_pin{
+        return Err("repair source differs from independent roster or record pin");
+    }
+    let source=t.approval.receiver;
+    if source==remove || !membership.members().iter().any(|m|m.peer==remove)
+        || membership.members().iter().any(|m|m.peer==candidate)
+        || candidate==t.approval.sender{
+        return Err("repair requires a retained source, a nominated current member and a distinct outside candidate");
+    }
+    // Historical transfer evidence verifies the actual saved DHOP/DHGT,
+    // target-specific DHRC and exact encrypted record. Never use a receipt
+    // alone to nominate a live source or to authorize a new operation.
+    crate::dhdr_format::validate_payload(record)?;
+    t.approval.check_record(record).map_err(|_|"repair ciphertext differs from approval")?;
+    let scope=t.approval.receipt_scope(operation,grant)
+        .map_err(|_|"repair source operation or grant differs from approval")?;
+    let (next,sender,permission)=replica_operation::verify_history(
+        &genesis,&membership,operation,grant,record)?;
+    if next.sequence()!=1 || next.hash()!=&t.approval.operation_hash
+        || sender!=t.approval.sender || permission!=Permission::Store{
+        return Err("repair source history differs from approval");
+    }
+    replica_receipt::verify(&scope,receipt)?;
+    let next_epoch=membership.context().replica_epoch.checked_add(1)
+        .filter(|e|*e<=0x7fff_ffff).ok_or("repair epoch exhausted")?;
+    // Preserve every other member and permission bit. Candidate Store is
+    // a proposed future role only, not a grant or admission decision.
+    let mut members:Vec<_>=membership.members().iter().filter(|m|m.peer!=remove).cloned().collect();
+    members.push(crate::replica_membership::Member{peer:candidate,store:true,catch_up:false});
+    members.sort_unstable_by_key(|m|m.peer.to_bytes());
+    Ok(RepairDraft{source,remove,candidate,predecessor:*roster_pin,record:*record_pin,next_epoch,members})
+}
+
+pub(super) fn run_repair_plan(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    use crate::demo_payload_transport::hex_field;
+    let usage="demo-dhrp-repair-plan <private-source-replica-dir> <ticket-hash> <membership-hash> <private-dhdr> <record-hash> <record-length> <nominated-unavailable-peer> <candidate-peer>";
+    let root=PathBuf::from(args.next().ok_or(usage)?);
+    let next=|args:&mut dyn Iterator<Item=OsString>|args.next().and_then(|v|v.into_string().ok()).ok_or(usage);
+    let pin=hex_field(&next(&mut args)?)?;
+    let roster_pin=hex_field(&next(&mut args)?)?;
+    let file=PathBuf::from(args.next().ok_or(usage)?);
+    let record_pin=hex_field(&next(&mut args)?)?;
+    let len:usize=next(&mut args)?.parse().map_err(|_|"invalid repair record length")?;
+    if !(crate::dhdr_format::HEADER_LEN+16..=crate::dhdr_format::MAX_RECORD).contains(&len){
+        return Err("invalid repair record length");
+    }
+    let peer=|s:String|->Result<PeerId,&'static str>{
+        let p:PeerId=s.parse().map_err(|_|"invalid repair PeerId")?;
+        if p.to_string()!=s{return Err("noncanonical repair PeerId");}
+        Ok(p)
+    };
+    let remove=peer(next(&mut args)?)?;
+    let candidate=peer(next(&mut args)?)?;
+    if args.next().is_some(){return Err(usage);}
+    let ticket=crate::replica_lab::load_multi_saved(&root.join("approval.txt"),&pin,
+        &root.join("receipt.dhrc"),&roster_pin)?;
+    let receipt=read_saved(&root.join("receipt.dhrc"),replica_receipt::LEN)?;
+    let operation=read_saved(&root.join("operation.dhop"),replica_operation::MAX_BYTES)?;
+    let grant=read_saved(&root.join("grant.dhgt"),crate::replica_grant::MAX_GRANT)?;
+    let record=crate::owner_data::read_private_bounded(&file,len)?;
+    if record.len()!=len{return Err("repair record length differs from independent pin");}
+    let draft=repair_draft(&ticket,&receipt,&operation,&grant,&record,&record_pin,&roster_pin,remove,candidate)?;
+    println!("UNSIGNED INITIAL REPLICA REPAIR DRAFT — no activation or grants");
+    println!("Pinned predecessor: {}",hex::encode(draft.predecessor));
+    println!("Pinned ciphertext: {}",hex::encode(draft.record));
+    println!("Historical source: {}",draft.source);
+    println!("Nominated unavailable (not proven failed): {}",draft.remove);
+    println!("Unverified candidate: {}",draft.candidate);
+    println!("Proposed replica epoch: {}",draft.next_epoch);
+    for m in &draft.members{println!("PROPOSED {} store={} catch_up={}",m.peer,m.store,m.catch_up);}
+    println!("No proof of live source availability, candidate admission, current distributed membership or readiness.");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +665,63 @@ mod tests {
         assert!(audit().unwrap().is_complete());
         std::fs::remove_file(target.join("approval.txt")).unwrap();
         assert!(audit().is_err());
+    }
+
+    #[test]
+    fn repair_draft_preserves_count_and_other_members_without_authorizing_candidate(){
+        for count in [2,5]{
+            let f=Fixture::new(count);
+            let texts=tickets(&f);
+            let t=MultiTicket::parse(&texts[0],blake3::hash(texts[0].as_bytes()).as_bytes()).unwrap();
+            let remove=f.approvals[1].receiver;
+            let candidate=Keypair::generate_ed25519().public().to_peer_id();
+            let d=repair_draft(&t,&f.receipt(0),&f.operations[0],&f.grants[0],&f.record,
+                blake3::hash(&f.record).as_bytes(),f.membership.hash(),remove,candidate).unwrap();
+            assert_eq!(d.next_epoch,2);
+            assert_eq!(d.members.len(),count);
+            assert_eq!(d.source,f.approvals[0].receiver);
+            assert!(d.members.iter().any(|m|m.peer==candidate&&m.store&&!m.catch_up));
+            assert!(!d.members.iter().any(|m|m.peer==remove));
+            for m in f.membership.members().iter().filter(|m|m.peer!=remove){
+                assert!(d.members.iter().any(|n|n.peer==m.peer&&n.store==m.store&&n.catch_up==m.catch_up));
+            }
+            assert!(f.membership.grant_scope(&candidate,Permission::Store).is_err());
+            assert!(f.membership.grant_scope(&remove,Permission::Store).is_ok());
+        }
+    }
+
+    #[test]
+    fn repair_draft_rejects_source_removal_existing_candidate_and_outside_removal(){
+        let f=Fixture::new(2);
+        let texts=tickets(&f);
+        let t=MultiTicket::parse(&texts[0],blake3::hash(texts[0].as_bytes()).as_bytes()).unwrap();
+        let other=Keypair::generate_ed25519().public().to_peer_id();
+        let candidate=Keypair::generate_ed25519().public().to_peer_id();
+        let plan=|remove,candidate|repair_draft(&t,&f.receipt(0),&f.operations[0],&f.grants[0],&f.record,
+            blake3::hash(&f.record).as_bytes(),f.membership.hash(),remove,candidate);
+        assert!(plan(f.approvals[0].receiver,candidate).is_err());
+        assert!(plan(f.approvals[1].receiver,f.approvals[0].receiver).is_err());
+        assert!(plan(other,candidate).is_err());
+        assert!(plan(f.approvals[1].receiver,f.approvals[0].sender).is_err());
+    }
+
+    #[test]
+    fn repair_draft_rejects_swapped_history_receipt_and_independent_pins(){
+        let f=Fixture::new(2);
+        let texts=tickets(&f);
+        let t=MultiTicket::parse(&texts[0],blake3::hash(texts[0].as_bytes()).as_bytes()).unwrap();
+        let candidate=Keypair::generate_ed25519().public().to_peer_id();
+        let remove=f.approvals[1].receiver;
+        let rp=blake3::hash(&f.record);
+        let plan=|receipt:&[u8],op:&[u8],grant:&[u8],record:&[u8],record_pin:&[u8;32],roster_pin:&[u8;32]|
+            repair_draft(&t,receipt,op,grant,record,record_pin,roster_pin,remove,candidate);
+        let a=f.receipt(0);
+        assert!(plan(&f.receipt(1),&f.operations[0],&f.grants[0],&f.record,rp.as_bytes(),f.membership.hash()).is_err());
+        assert!(plan(&a,&f.operations[1],&f.grants[0],&f.record,rp.as_bytes(),f.membership.hash()).is_err());
+        assert!(plan(&a,&f.operations[0],&f.grants[1],&f.record,rp.as_bytes(),f.membership.hash()).is_err());
+        assert!(plan(&a,&f.operations[0],&f.grants[0],&f.record,&[0;32],f.membership.hash()).is_err());
+        assert!(plan(&a,&f.operations[0],&f.grants[0],&f.record,rp.as_bytes(),&[0;32]).is_err());
+        let mut bad=f.record.clone();*bad.last_mut().unwrap()^=1;
+        assert!(plan(&a,&f.operations[0],&f.grants[0],&bad,rp.as_bytes(),f.membership.hash()).is_err());
     }
 }
