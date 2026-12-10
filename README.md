@@ -545,6 +545,72 @@ must be bound to the transfer's authorization, atomically accounted for and
 safely released or reconciled after expiry and restart. Windows/Linux
 compilation and physical validation of this stage remain pending.
 
+### Persistent candidate reservation (laboratory)
+
+The candidate can explicitly reserve one bounded DHDR-sized allocation for
+a current owner-pinned challenge. The laboratory instance must already
+have a protected identity. The reservation directory is fixed at
+`node-<instance>/repair-reservation` under the normal node state root;
+no arbitrary path or identity generation is accepted. Initialize it once:
+
+```text
+rust demo-dhrp-repair-reservation init <existing-lab-instance> --expect-peer-id <trusted-peer>
+```
+
+With a fresh challenge and independently checked pin and ciphertext length:
+
+```text
+rust demo-dhrp-repair-reservation reserve <existing-lab-instance> --expect-peer-id <trusted-peer> <challenge-hex> --expect-challenge <trusted-challenge-hash> --record-length <required-ciphertext-bytes>
+```
+
+One slot per instance, on the node state volume, is supported. Cooperating
+processes take the existing laboratory identity lock and a persistent
+reservation-directory OS lock. Free-space checks allow for the record,
+metadata and an extra 1 MiB headroom. The allocation writes bounded random
+padding (the exact ciphertext length, at most approximately 16 MiB), not
+a sparse length-only file, together with the challenge and signed DHPS
+proof. It is published exclusively using the existing synced private-file
+helper and reread and authenticated. A retry of the identical current
+challenge and length returns the existing proof, without allocating again;
+other challenges or sizes are refused while the slot is live.
+
+The owner appends `--reservation-proof <candidate-reservation-proof-hex>`
+to `demo-dhrp-repair-verify-candidate` and supplies the consent signature
+printed by the candidate. A capacity proof is optional and may also be
+verified. All supplied proofs must verify before success is reported.
+DHPS binds the exact challenge hash, candidate signature, length,
+observation time and padding hash. The current DHPA and challenge still
+need to pass the owner's independent checks. The reservation has no
+separate longer lifetime: its deadline is the challenge deadline.
+
+After restart or expiry, reopen and reconcile using:
+
+```text
+rust demo-dhrp-repair-reservation sweep <existing-lab-instance> --expect-peer-id <trusted-peer>
+```
+
+The reserve command also reconciles an expired slot before a new allocation.
+Only a correctly signed, canonical placeholder with matching complete
+padding hash and expired deadline is removed. Unknown, corrupt or foreign
+entries and leftovers from interrupted publication fail closed and need
+manual inspection; do not delete them automatically. Live reservations
+are retained. The lock marker is never unlinked. A trusted local clock,
+cooperating processes and uncompromised private storage are assumed.
+There is no background sweeper yet; an expired allocation can remain
+on disk until the next reserve or sweep command.
+
+This is a local written placeholder, not a guarantee of physical allocation
+on every compressed, deduplicating, thin-provisioned or remote filesystem.
+The remote owner only verifies the node's signed claim, not the actual
+allocation. The candidate must explicitly approve local commands and the
+trusted challenge pin. One slot per instance is not a global machine
+quota or network abuse policy. No transfer or conversion of the allocation
+into a real stored record is supported yet, so the placeholder cannot be
+treated as a replica or storage receipt. The future transfer path must
+consume/reconcile the reservation atomically, enforce volume and quota
+policy, recheck authorization, and prevent overwriting or deleting actual
+ciphertext. Windows/Linux compilation and real multi-node tests are pending.
+
 ### Experimental owner data staging
 
 `stage-rotation-data` uses the arguments of `verify-prepared-rotation`, followed in order by `--data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>`. The exact source and prepared package hashes must be independently trusted. Only DHDR v1 records are accepted; the legacy SealedWorkload format is not supported or converted. The local payload commands above can create DHDR payload records; there is still no deployment/import CLI. This stage re-encrypts one bounded record (maximum 16 MiB plaintext) in the owner process, validates the result, exclusively publishes a new ciphertext file and prints its hash. The current key, registry, source ciphertext and replica state are never modified. No activation, deployment, full dataset migration, or automatic freshness is implemented. Plaintext exists in owner process memory during staging; no claim of complete memory isolation is made.
