@@ -210,7 +210,7 @@ impl Connection {
         self.exchange_protocol(crate::replica_fetch_session::PROTOCOL,session).await
     }
 
-    async fn exchange_protocol<T, F>(
+    pub(super) async fn exchange_protocol<T, F>(
         mut self,
         protocol: &'static str,
         session: impl FnOnce(Stream, PeerId, PeerId) -> F,
