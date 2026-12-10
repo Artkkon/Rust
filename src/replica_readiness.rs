@@ -741,6 +741,314 @@ pub(crate) mod repair_candidate {
             Ok(proof)
         }
 
+
+        /// Manual owner-pinned handoff. The pin must be obtained independently
+        /// after current DHPA verification; this is not a network bearer grant.
+        pub(crate) mod staging {
+            use super::*;
+
+            const TICKET_MAGIC: &[u8; 6] = b"DHPT\0\x01";
+            const RECEIPT_MAGIC: &[u8; 6] = b"DHPR\0\x01";
+            const DOMAIN: &[u8] = b"DecentralHost/ReplicaRepair/staged-ciphertext/v1\0";
+            pub(crate) const TICKET_LEN: usize = 6 + LEN + PROOF_LEN + 32 + 4;
+            const RECEIPT_BODY: usize = 6 + 32 + 8;
+            pub(crate) const RECEIPT_LEN: usize = RECEIPT_BODY + 64;
+            const HEADER: usize = TICKET_LEN + RECEIPT_LEN;
+            const STAGED: &str = "staged.dhpt";
+
+            pub(crate) struct Ticket {
+                bytes: [u8; TICKET_LEN],
+                challenge: Challenge,
+                reservation: [u8; PROOF_LEN],
+                record: [u8; 32],
+                length: u32,
+            }
+
+            impl Ticket {
+                pub(crate) fn new(
+                    challenge: &Challenge, reservation: &[u8; PROOF_LEN],
+                    record: [u8; 32], length: u32, now: u64,
+                ) -> Result<Self, &'static str> {
+                    super::verify(challenge, length, reservation, now)?;
+                    if record == [0; 32] { return Err("invalid transfer record hash"); }
+                    let mut bytes = [0; TICKET_LEN];
+                    bytes[..6].copy_from_slice(TICKET_MAGIC);
+                    bytes[6..6+LEN].copy_from_slice(challenge.bytes());
+                    bytes[6+LEN..6+LEN+PROOF_LEN].copy_from_slice(reservation);
+                    bytes[TICKET_LEN-36..TICKET_LEN-4].copy_from_slice(&record);
+                    bytes[TICKET_LEN-4..].copy_from_slice(&length.to_be_bytes());
+                    Ok(Self {
+                        bytes,
+                        challenge: Challenge::parse(*challenge.bytes(), now)?,
+                        reservation: *reservation, record, length,
+                    })
+                }
+
+                pub(crate) fn parse(
+                    bytes: [u8; TICKET_LEN], pin: &[u8; 32], now: u64,
+                ) -> Result<Self, &'static str> {
+                    if !bytes.starts_with(TICKET_MAGIC) || blake3::hash(&bytes).as_bytes() != pin {
+                        return Err("transfer ticket differs from independent pin");
+                    }
+                    let challenge = Challenge::parse(bytes[6..6+LEN].try_into().unwrap(), now)?;
+                    let reservation = bytes[6+LEN..6+LEN+PROOF_LEN].try_into().unwrap();
+                    let record = bytes[TICKET_LEN-36..TICKET_LEN-4].try_into().unwrap();
+                    let length = u32::from_be_bytes(bytes[TICKET_LEN-4..].try_into().unwrap());
+                    let result = Self::new(&challenge, &reservation, record, length, now)?;
+                    if result.bytes != bytes { return Err("noncanonical transfer ticket"); }
+                    Ok(result)
+                }
+
+                pub(crate) fn bytes(&self) -> &[u8; TICKET_LEN] { &self.bytes }
+                pub(crate) fn hash(&self) -> [u8; 32] { *blake3::hash(&self.bytes).as_bytes() }
+                pub(crate) fn peer(&self) -> Result<PeerId, &'static str> { self.challenge.peer() }
+
+                fn check_record(&self, bytes: &[u8]) -> Result<(), &'static str> {
+                    if bytes.len() != checked_size(self.length)? ||
+                        blake3::hash(bytes).as_bytes() != &self.record {
+                        return Err("staged ciphertext differs from approved exact length or hash");
+                    }
+                    crate::dhdr_format::validate_payload(bytes)?;
+                    if bytes[46] != 0 { return Err("repair staging requires Standard payload"); }
+                    Ok(())
+                }
+            }
+
+            fn message(body: &[u8]) -> Vec<u8> { [DOMAIN, body].concat() }
+
+            fn issue(ticket: &Ticket, key: &Keypair, now: u64)
+                -> Result<[u8; RECEIPT_LEN], &'static str>
+            {
+                ticket.challenge.live(now)?;
+                if key.public().to_peer_id() != ticket.peer()? {
+                    return Err("staging receipt signer differs from approved candidate");
+                }
+                let mut receipt = [0; RECEIPT_LEN];
+                receipt[..6].copy_from_slice(RECEIPT_MAGIC);
+                receipt[6..38].copy_from_slice(&ticket.hash());
+                receipt[38..46].copy_from_slice(&now.to_be_bytes());
+                let sig = key.sign(&message(&receipt[..RECEIPT_BODY]))
+                    .map_err(|_| "cannot sign staging receipt")?;
+                if sig.len() != 64 { return Err("invalid staging signature length"); }
+                receipt[RECEIPT_BODY..].copy_from_slice(&sig);
+                verify_receipt(ticket, &receipt, now)?;
+                Ok(receipt)
+            }
+
+            pub(crate) fn verify_receipt(
+                ticket: &Ticket, receipt: &[u8; RECEIPT_LEN], now: u64,
+            ) -> Result<(), &'static str> {
+                let observed = u64::from_be_bytes(receipt[38..46].try_into().unwrap());
+                ticket.challenge.live(now)?;
+                super::verify(&ticket.challenge, ticket.length, &ticket.reservation, observed)?;
+                if observed > now || !receipt.starts_with(RECEIPT_MAGIC) ||
+                    receipt[6..38] != ticket.hash() {
+                    return Err("staging receipt differs from approved ticket or time");
+                }
+                let sig = Signature::from_bytes(receipt[RECEIPT_BODY..].try_into().unwrap());
+                ticket.challenge.key()?.verify_strict(&message(&receipt[..RECEIPT_BODY]), &sig)
+                    .map_err(|_| "invalid staging receipt signature")
+            }
+
+            fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
+                let mut bytes = Vec::new();
+                crate::owner_file_access::open_regular(path, true)?
+                    .take(max as u64 + 1).read_to_end(&mut bytes)
+                    .map_err(|_| "cannot read private staging file")?;
+                if bytes.len() > max { return Err("staging file exceeds limit"); }
+                Ok(bytes)
+            }
+
+            fn read_staged(directory: &Path, peer: &PeerId)
+                -> Result<(Ticket, [u8; RECEIPT_LEN]), &'static str>
+            {
+                let bytes = read_bounded(&directory.join(STAGED), HEADER + crate::dhdr_format::MAX_RECORD)?;
+                if bytes.len() < HEADER { return Err("truncated staged ciphertext"); }
+                let receipt: [u8; RECEIPT_LEN] = bytes[TICKET_LEN..HEADER].try_into().unwrap();
+                let observed = u64::from_be_bytes(receipt[38..46].try_into().unwrap());
+                let encoded: [u8; TICKET_LEN] = bytes[..TICKET_LEN].try_into().unwrap();
+                let ticket = Ticket::parse(encoded, blake3::hash(&encoded).as_bytes(), observed)?;
+                if &ticket.peer()? != peer { return Err("staging record belongs to another node"); }
+                verify_receipt(&ticket, &receipt, observed)?;
+                ticket.check_record(&bytes[HEADER..])?;
+                Ok((ticket, receipt))
+            }
+
+            // Recognize only the canonical files; never adopt pending or
+            // unrelated entries. The reservation lock is held by the caller.
+            fn layout(directory: &Path) -> Result<(bool, bool), &'static str> {
+                let mut slot = false;
+                let mut staged = false;
+                for entry in std::fs::read_dir(directory).map_err(|_| "cannot enumerate staging directory")? {
+                    let name = entry.map_err(|_| "cannot inspect staging entry")?.file_name();
+                    match name.to_str() {
+                        Some(LOCK) => (),
+                        Some(SLOT) if !slot => slot = true,
+                        Some(STAGED) if !staged => staged = true,
+                        _ => return Err("unexpected staging entry; preserve evidence for inspection"),
+                    }
+                }
+                Ok((slot, staged))
+            }
+
+            fn check_slot(directory: &Path, ticket: &Ticket) -> Result<(), &'static str> {
+                let saved = read_slot(&directory.join(SLOT), &ticket.peer()?)?;
+                if saved.challenge.bytes() != ticket.challenge.bytes() ||
+                    saved.proof != ticket.reservation || saved.length != ticket.length {
+                    return Err("staging requires the exact reserved allocation");
+                }
+                Ok(())
+            }
+
+            fn release_matching_slot(directory: &Path, ticket: &Ticket) -> Result<(), &'static str> {
+                check_slot(directory, ticket)?;
+                let _guard = crate::owner_file_access::check_private_parent(&directory.join(SLOT))?;
+                std::fs::remove_file(directory.join(SLOT))
+                    .map_err(|_| "staging saved but reservation cleanup failed; reconcile")?;
+                #[cfg(target_os = "linux")]
+                _guard.sync_all().map_err(|_| "staging cleanup sync failed; reconcile")?;
+                Ok(())
+            }
+
+            fn stage_at(
+                directory: &Path, ticket: &Ticket, key: &Keypair, record: &[u8], now: u64,
+            ) -> Result<[u8; RECEIPT_LEN], &'static str> {
+                ticket.challenge.live(now)?;
+                let peer = ticket.peer()?;
+                if key.public().to_peer_id() != peer { return Err("staging targets another node"); }
+                ticket.check_record(record)?;
+                let _lock = lock(directory)?;
+                let (slot, staged) = layout(directory)?;
+                if staged {
+                    let (old, receipt) = read_staged(directory, &peer)?;
+                    if old.bytes != ticket.bytes { return Err("different staging record already exists"); }
+                    verify_receipt(ticket, &receipt, now)?;
+                    if slot { release_matching_slot(directory, ticket)?; }
+                    return Ok(receipt);
+                }
+                if !slot { return Err("no live reservation for staging"); }
+                check_slot(directory, ticket)?;
+                // Preserve the placeholder until the new immutable record
+                // has been published and reread. This requires temporary
+                // extra space; never release capacity to make room first.
+                let needed = (record.len() as u64).checked_add(HEADER as u64)
+                    .and_then(|n| n.checked_add(HEADROOM)).ok_or("staging size overflow")?;
+                if available_space(directory)? < needed { return Err("insufficient extra space for safe staging"); }
+                let receipt = issue(ticket, key, now)?;
+                let mut bytes = Vec::with_capacity(HEADER + record.len());
+                bytes.extend_from_slice(ticket.bytes());
+                bytes.extend_from_slice(&receipt);
+                bytes.extend_from_slice(record);
+                crate::owner_file_access::publish_new_private(&directory.join(STAGED), &bytes)?;
+                let (saved, stored_receipt) = read_staged(directory, &peer)?;
+                if saved.bytes != ticket.bytes || stored_receipt != receipt {
+                    return Err("staging readback differs; preserve evidence");
+                }
+                release_matching_slot(directory, ticket)?;
+                Ok(receipt)
+            }
+
+            pub(crate) fn stage(
+                directory: &Path, ticket: &Ticket, key: &Keypair, input: &Path,
+            ) -> Result<[u8; RECEIPT_LEN], &'static str> {
+                let record = read_bounded(input, checked_size(ticket.length)?)?;
+                let receipt = stage_at(directory, ticket, key, &record, crate::replica_lab::clock()?)?;
+                verify_receipt(ticket, &receipt, crate::replica_lab::clock()?)?;
+                Ok(receipt)
+            }
+
+            /// Recover a committed staging receipt even after expiry. This
+            /// authenticates historical bytes only, never current permission.
+            /// Cleanup is allowed only for a matching signed placeholder.
+            pub(crate) fn recover(
+                directory: &Path, peer: &PeerId, pin: &[u8; 32],
+            ) -> Result<[u8; RECEIPT_LEN], &'static str> {
+                let _lock = lock(directory)?;
+                let (slot, staged) = layout(directory)?;
+                if !staged { return Err("no staged ciphertext to recover"); }
+                let (ticket, receipt) = read_staged(directory, peer)?;
+                if &ticket.hash() != pin { return Err("staged record differs from independent ticket pin"); }
+                if slot { release_matching_slot(directory, &ticket)?; }
+                Ok(receipt)
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+
+                fn record() -> Vec<u8> {
+                    let mut data = vec![0u8; crate::dhdr_format::HEADER_LEN + 16];
+                    data[..6].copy_from_slice(crate::dhdr_format::MAGIC);
+                    data[6..38].fill(1);
+                    data[38..46].copy_from_slice(&1u64.to_be_bytes());
+                    data[47..79].fill(2);
+                    data[79] = 1;
+                    data[88..120].fill(3);
+                    data[120..152].fill(4);
+                    data
+                }
+
+                #[test]
+                fn staging_consumes_only_matching_reserve_and_retries_without_overwriting() {
+                    let base = crate::owner_file_access::private_test_dir();
+                    let dir = base.path().join("reservation");
+                    initialize(&dir).unwrap();
+                    let key = Keypair::generate_ed25519();
+                    let peer = key.public().to_peer_id();
+                    let challenge = Challenge::new([1; 32], peer, 100, 140).unwrap();
+                    let data = record();
+                    let proof = reserve_at(&dir, &challenge, &key, data.len() as u32, 101).unwrap();
+                    let ticket = Ticket::new(&challenge, &proof, *blake3::hash(&data).as_bytes(), data.len() as u32, 102).unwrap();
+                    let mut altered = data.clone();
+                    *altered.last_mut().unwrap() ^= 1;
+                    assert!(stage_at(&dir, &ticket, &key, &altered, 103).is_err());
+                    assert!(stage_at(&dir, &ticket, &Keypair::generate_ed25519(), &data, 103).is_err());
+                    assert!(stage_at(&dir, &ticket, &key, &data, 140).is_err());
+                    assert!(dir.join(SLOT).exists());
+                    // Preserve a copy to simulate the commit-before-cleanup crash window.
+                    let placeholder = std::fs::read(dir.join(SLOT)).unwrap();
+                    let receipt = stage_at(&dir, &ticket, &key, &data, 103).unwrap();
+                    let original = std::fs::read(dir.join(STAGED)).unwrap();
+                    assert_eq!(&original[HEADER..], &data);
+                    assert!(!dir.join(SLOT).exists());
+                    assert_eq!(stage_at(&dir, &ticket, &key, &data, 104).unwrap(), receipt);
+                    assert!(verify_receipt(&ticket, &receipt, 140).is_err());
+                    assert!(sweep(&dir, &peer, 140).is_err());
+                    crate::owner_file_access::publish_new_private(&dir.join(SLOT), &placeholder).unwrap();
+                    assert!(recover(&dir, &peer, &[0;32]).is_err());
+                    assert!(dir.join(SLOT).exists());
+                    assert_eq!(recover(&dir, &peer, &ticket.hash()).unwrap(), receipt);
+                    assert!(!dir.join(SLOT).exists());
+                    assert_eq!(std::fs::read(dir.join(STAGED)).unwrap(), original);
+                }
+
+                #[test]
+                fn corrupted_or_foreign_stage_is_never_recovered_or_deleted() {
+                    let base = crate::owner_file_access::private_test_dir();
+                    let dir = base.path().join("reservation");
+                    initialize(&dir).unwrap();
+                    let key = Keypair::generate_ed25519();
+                    let peer = key.public().to_peer_id();
+                    let challenge = Challenge::new([1; 32], peer, 100, 140).unwrap();
+                    let data = record();
+                    let proof = reserve_at(&dir, &challenge, &key, data.len() as u32, 101).unwrap();
+                    let ticket = Ticket::new(&challenge, &proof, *blake3::hash(&data).as_bytes(), data.len() as u32, 102).unwrap();
+                    assert!(Ticket::parse(*ticket.bytes(), &[0;32], 102).is_err());
+                    let receipt = stage_at(&dir, &ticket, &key, &data, 103).unwrap();
+                    let mut bad = receipt;
+                    bad[RECEIPT_LEN-1] ^= 1;
+                    assert!(verify_receipt(&ticket, &bad, 104).is_err());
+                    assert!(recover(&dir, &Keypair::generate_ed25519().public().to_peer_id(), &ticket.hash()).is_err());
+                    let path = dir.join(STAGED);
+                    let mut bytes = std::fs::read(&path).unwrap();
+                    *bytes.last_mut().unwrap() ^= 1;
+                    std::fs::write(&path, &bytes).unwrap();
+                    assert!(recover(&dir, &peer, &ticket.hash()).is_err());
+                    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                }
+            }
+        }
+
         #[cfg(test)]
         mod tests {
             use super::*;
