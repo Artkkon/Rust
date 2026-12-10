@@ -248,6 +248,10 @@ fn run() -> Result<(), &'static str> {
         Some("demo-dhrp-repair-authorize") => return replica_batch::authorization::run(args, true),
         #[cfg(any(windows, target_os = "linux"))]
         Some("demo-dhrp-repair-verify-authorization") => return replica_batch::authorization::run(args, false),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-challenge") => return replica_batch::authorization::candidate(args, true),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-verify-candidate") => return replica_batch::authorization::candidate(args, false),
         Some("demo-dhrf-fetch") => return demo_payload_owner::run_fetch(args),
         Some("demo-dhrf-multi-fetch") => return demo_payload_owner::run_multi_fetch(args),
         Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),
