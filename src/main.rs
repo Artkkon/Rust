@@ -101,6 +101,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
             Some("attest-replica-readiness") => Some(attest_replica_readiness(&mut args)),
             Some("demo-dhrp-repair-candidate-consent") => Some(attest_repair_candidate(&mut args)),
             Some("demo-dhrp-repair-reservation") => Some(repair_reservation(&mut args)),
+            Some("demo-dhrp-repair-stage") => Some(repair_stage(&mut args)),
             Some("node-readiness-public-key") => Some(node_readiness_public_key(&mut args)),
             Some("verify-node-identity-backup") => Some(identity_backup::run_verify(&mut args)),
             Some("restore-node-identity-backup") => Some(identity_backup::run_restore(&mut args)),
@@ -321,6 +322,50 @@ fn repair_reservation(mut args: impl Iterator<Item = std::ffi::OsString>)
         }
         _ => return Err(usage.into()),
     }
+    Ok(())
+}
+
+
+#[cfg(any(windows, target_os = "linux"))]
+fn repair_stage(mut args: impl Iterator<Item = std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+{
+    use replica_readiness::repair_candidate::{decode, reservation::staging};
+    let usage = "demo-dhrp-repair-stage import|recover <existing-lab-instance> --expect-peer-id <trusted-peer> --expect-ticket <hash> [--ticket <hex> --ciphertext <private-DHDR-file>]";
+    let mode = args.next().ok_or(usage)?;
+    let (instance, expected) = replica_lab_identity::take_pin(&mut args)?;
+    if args.next().as_deref() != Some(OsStr::new("--expect-ticket")) {
+        return Err(usage.into());
+    }
+    let pin = decode::<32>(&args.next().ok_or(usage)?)?;
+    let input = match mode.to_str() {
+        Some("recover") => None,
+        Some("import") => {
+            if args.next().as_deref() != Some(OsStr::new("--ticket")) {
+                return Err(usage.into());
+            }
+            let encoded = decode::<{ staging::TICKET_LEN }>(&args.next().ok_or(usage)?)?;
+            let ticket = staging::Ticket::parse(encoded, &pin, replica_lab::clock()?)?;
+            if ticket.peer()? != expected { return Err("staging ticket targets another node".into()); }
+            if args.next().as_deref() != Some(OsStr::new("--ciphertext")) {
+                return Err(usage.into());
+            }
+            Some((ticket, std::path::PathBuf::from(args.next().ok_or(usage)?)))
+        }
+        _ => return Err(usage.into()),
+    };
+    if args.next().is_some() { return Err(usage.into()); }
+
+    let (key, _identity_lock) = replica_lab_identity::load(&instance, &expected)?;
+    let directory = host_offer_store::node_state_directory()?
+        .join(format!("node-{instance}")).join("repair-reservation");
+    let receipt = if let Some((ticket, path)) = input {
+        staging::stage(&directory, &ticket, &key, &path)?
+    } else {
+        staging::recover(&directory, &expected, &pin)?
+    };
+    println!("Candidate staged ciphertext receipt: {}", hex::encode(receipt));
+    println!("Staging evidence only; no membership, execution or current authorization claim.");
     Ok(())
 }
 
