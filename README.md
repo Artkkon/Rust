@@ -337,6 +337,10 @@ One common signed DHRM is issued and saved before any network upload. Retain its
 
 Failure stops the sequence; earlier and partial evidence is preserved, and no retry, rollback, competing roster or journal reset occurs. A missing receipt is not evidence that the replica did not commit. The count on error refers to completed verified steps, not all possibly committed journals. Offline complete-plan audit and manual multi-replica retrieval are described below; incomplete-plan reconciliation remains separate follow-on work. This is a manually authorized storage experiment, not a production scheduler, distributed commit, retention proof, automatic failover or key release. No new dependencies. Tests cover bounded distinct target arguments, private destination and exclusive evidence publication. Compilation and physical multi-target execution pending.
 
+### Physical multi-replica validation
+
+On 2026-12-09, three physical computers completed a two-replica encrypted storage, offline acknowledgement audit, and explicit alternate-node retrieval experiment. With the Ubuntu host shut down, the owner received the exact ciphertext from the separate Windows host, authenticated/decrypted it locally, and verified byte-identical WASM. The tested Windows owner revision passed 430 tests. See [the physical multi-replica validation report](docs/lab-dhrp-multi-physical-2026-12-09.md) for evidence and limits. No automatic failover, membership activation or production retention guarantee was demonstrated.
+
 ### Explicit retrieval from a chosen multi-replica laboratory node
 
 Node: `demo-dhrf-multi-serve-pinned <existing-private-journal> <port> --instance <dhrp-lab-name> --expect-peer-id <independently trusted peer> [--lan-ip <private IPv4> --client-ip <private IPv4>]`. Use the original DHRP-MULTI-LAB-1 ticket for this exact node, independently retained ticket hash, common DHRM hash and new owner client PeerId. Requires the same protected node identity. No journal creation or repair; existing DHRF proof, deadlines, exact journal replay and read-only fetch apply.
