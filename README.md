@@ -373,6 +373,75 @@ The default output is the complete unsigned `DHRP-REPAIR-DRAFT-1` review text on
 
 The draft covers one operator-nominated replacement in the initial Standard roster of two to five storage members. The candidate must have a canonical, non-weak Ed25519 PeerId compatible with storage receipts and receives only a proposed Store role. Operator nomination and an offline key check cannot establish a live outage, candidate possession of the key, capacity, physical independence or readiness. Freshness depends on the owner's pins and local journal snapshots. The diagnostic has no network, signing, key release, decryption, activation or failover step.
 
+### Experimental owner-local replica repair authorization (Windows / Linux)
+
+These diagnostics approve **preparation only** for a reviewed initial Standard
+storage roster. They do not issue a DHRM successor, DHMT transition, storage
+grant, execution permission, DEK, or network request.
+
+Create a new, dedicated private device-state directory using the trusted
+owner terminal (the directory itself must not already exist):
+
+```text
+dh-owner demo-dhrp-repair-device-state init <descriptor> <fingerprint> <new-private-state-dir>
+dh-owner demo-dhrp-repair-device-state revoke <descriptor> <fingerprint> <private-state-dir> <current-epoch> <current-state-hash> <device-public-key-to-revoke>
+```
+
+The root-signed DHRV journal starts at epoch 1. Retain the returned epoch and
+BLAKE3 state hash independently after initialization and every revocation.
+Revocation is permanent in this journal; every new epoch invalidates all
+prior repair approvals, even those signed by retained devices. The bounded
+journal accepts at most 1024 events. Do not initialize a replacement journal
+to bypass a missing or damaged history. Missing entries, extra entries,
+invalid signatures, wrong pins and a busy lock fail closed. The lock marker
+is persistent; verification never creates it.
+
+Use the same arguments as `demo-dhrp-repair-draft` (omit its optional
+`--verify` flag), followed in this exact order:
+
+```text
+dh-owner demo-dhrp-repair-authorize <draft-arguments> --draft <private-draft-file> --expect-draft <independent-draft-BLAKE3> --device-state <private-state-dir> --expect-auth-epoch <epoch> --expect-state <independent-state-hash> --expect-device <enrolled-device-public-key> --device-file <private-device-custody-file>
+
+dh-owner demo-dhrp-repair-verify-authorization <draft-arguments> --draft <private-draft-file> --expect-draft <independent-draft-BLAKE3> --device-state <private-state-dir> --expect-auth-epoch <epoch> --expect-state <independent-state-hash> --expect-device <enrolled-device-public-key> --authorization <private-DHPA-file>
+```
+
+Retain the hash of the exact reviewed draft independently (ASCII, LF and
+final newline, no BOM). Use an existing enrolled device with platform
+custody and an independently trusted public key. The state directory must
+be separate from the entire original batch (the source target's parent
+directory), ciphertext, membership, descriptor and freshness journals.
+Do not place device-state initialization in any evidence or replica
+directory. Keep all evidence and current pins quiescent and independently
+trusted. Do not publish custody files, journals, draft files or DHPA files
+in a repository or logs; DHPA includes the tenant ID.
+
+Issuance requires the enrolled device signature and the owner-derived
+replication authority of the current predecessor, checked against that
+roster. It requires recovery input in a trusted terminal and local device
+custody. The distinct DHPA preparation domain covers the exact reconstructed
+draft, tenant identity, device enrollment, authorization epoch and journal
+head, random authorization ID and issue time. The draft itself binds the
+workload, epochs, roster, key checkpoint, ciphertext and proposed roles.
+The output is exclusively published under `issued/<id>.dhpa`. Both
+signatures and the current pinned context are reverified before publication.
+Verification needs no recovery phrase, device custody or DEK and does not
+consume the authorization.
+
+The current laboratory validity interval is 300 seconds from issue time;
+verification rejects future issue times and expired approvals. This assumes
+a trusted local clock, current independently retained pins, a quiescent
+snapshot of owner evidence and cooperating processes. A rolled-back copy of
+all state and pins, a compromised owner account or clock, and global
+distributed freshness are not solved. Device enrollment alone does not grant
+workload authority; both signatures are mandatory. The diagnostics provide
+no candidate liveness, key possession or capacity evidence. They are not a
+production authorization protocol and cannot activate membership. A future
+activation design must recheck current authority and readiness and
+atomically fence the predecessor and consume the authorization ID; that
+transaction and automatic repair are not implemented. Windows and Linux
+compilation, full test results and real Linux device custody remain to be
+verified for this WIP revision.
+
 ### Experimental owner data staging
 
 `stage-rotation-data` uses the arguments of `verify-prepared-rotation`, followed in order by `--data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>`. The exact source and prepared package hashes must be independently trusted. Only DHDR v1 records are accepted; the legacy SealedWorkload format is not supported or converted. The local payload commands above can create DHDR payload records; there is still no deployment/import CLI. This stage re-encrypts one bounded record (maximum 16 MiB plaintext) in the owner process, validates the result, exclusively publishes a new ciphertext file and prints its hash. The current key, registry, source ciphertext and replica state are never modified. No activation, deployment, full dataset migration, or automatic freshness is implemented. Plaintext exists in owner process memory during staging; no claim of complete memory isolation is made.
