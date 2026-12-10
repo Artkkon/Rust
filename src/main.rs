@@ -16,6 +16,8 @@ mod identity;
 mod identity_backup;
 #[cfg(any(windows, target_os = "linux"))]
 mod replica_readiness;
+#[cfg(any(windows, target_os = "linux"))]
+mod replica_repair_network;
 mod replica_grant;
 mod replica_membership;
 mod replica_transition;
@@ -102,6 +104,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
             Some("demo-dhrp-repair-candidate-consent") => Some(attest_repair_candidate(&mut args)),
             Some("demo-dhrp-repair-reservation") => Some(repair_reservation(&mut args)),
             Some("demo-dhrp-repair-stage") => Some(repair_stage(&mut args)),
+            Some("demo-dhrp-repair-network") => Some(replica_repair_network::run(&mut args)),
             Some("node-readiness-public-key") => Some(node_readiness_public_key(&mut args)),
             Some("verify-node-identity-backup") => Some(identity_backup::run_verify(&mut args)),
             Some("restore-node-identity-backup") => Some(identity_backup::run_restore(&mut args)),
