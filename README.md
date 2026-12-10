@@ -604,12 +604,90 @@ on every compressed, deduplicating, thin-provisioned or remote filesystem.
 The remote owner only verifies the node's signed claim, not the actual
 allocation. The candidate must explicitly approve local commands and the
 trusted challenge pin. One slot per instance is not a global machine
-quota or network abuse policy. No transfer or conversion of the allocation
-into a real stored record is supported yet, so the placeholder cannot be
-treated as a replica or storage receipt. The future transfer path must
+quota or network abuse policy. The placeholder cannot be treated as a replica or storage receipt. The
+separate manual staging diagnostic below can publish a distinct checked
+ciphertext bundle and then release the matching placeholder. The future transfer path must
 consume/reconcile the reservation atomically, enforce volume and quota
 policy, recheck authorization, and prevent overwriting or deleting actual
 ciphertext. Windows/Linux compilation and real multi-node tests are pending.
+
+### Manual repair ciphertext staging and receipt recovery (laboratory)
+
+The owner may prepare a DHPT handoff ticket only after revalidating the
+current signed DHPA, independent draft and membership pins, device state,
+candidate challenge, consent and reservation proof. Use the same arguments
+as `demo-dhrp-repair-verify-candidate`, with exactly the reservation proof
+(and without the optional capacity proof):
+
+```text
+dh-owner demo-dhrp-repair-transfer-ticket <verify-authorization-arguments> --challenge <challenge-hex> --expect-challenge <independent-hash> --candidate-signature <signature-hex> --reservation-proof <DHPS-proof-hex>
+```
+
+Retain the resulting DHPT BLAKE3 independently and communicate it through
+a trusted out-of-band channel. The ticket contains the exact challenge,
+reservation proof, ciphertext hash and length. It is not independently
+owner-signed or a bearer grant: the candidate must establish trust in the
+exact ticket pin through the owner/operator. Do not send the private DHPA,
+descriptor, device journal, recovery phrase, DEK or plaintext to the
+candidate. The owner uses the original verified ciphertext or the exact
+ciphertext previously retrieved through authenticated DHRF. Deliver the
+DHDR via a separate trusted channel into a private file on the candidate.
+
+Before the challenge expires, on the nominated protected laboratory node:
+
+```text
+rust demo-dhrp-repair-stage import <existing-lab-instance> --expect-peer-id <trusted-peer> --expect-ticket <independent-DHPT-hash> --ticket <DHPT-hex> --ciphertext <private-DHDR-file>
+```
+
+The existing identity and reservation locks serialize local operations.
+The exact signed and live reservation must be present. The candidate
+checks the ciphertext length, BLAKE3 and Standard DHDR framing. It publishes
+a new private immutable `staged.dhpt` bundle in the reservation directory,
+containing the ticket, separate node-signed DHPR receipt and ciphertext.
+The bundle is reopened and checked before removing the authenticated
+matching placeholder. The source and caller's input are not deleted.
+To keep the placeholder intact until publication succeeds, this method
+requires extra free space for the staged record, metadata and 1 MiB
+headroom; it is not an in-place conversion or a guarantee of zero extra
+allocation. No existing stage is overwritten. A retry of the identical
+live ticket returns the same saved receipt.
+
+If publication succeeded but its response or reservation cleanup failed,
+recover the historical receipt (even after expiry) with:
+
+```text
+rust demo-dhrp-repair-stage recover <existing-lab-instance> --expect-peer-id <trusted-peer> --expect-ticket <independent-DHPT-hash>
+```
+
+Recovery authenticates the complete saved bundle and retained independent
+ticket pin before cleaning up a matching placeholder, if present. Unknown,
+corrupt, mismatched and partial pending files are preserved for inspection.
+The old reservation sweep/reserve commands refuse directories containing
+a staged bundle; they do not delete stored ciphertext or start a new
+reservation. A new stage in that directory is not supported until a future
+explicit transition/retirement design. A crash before successful atomic
+publication may leave pending files; no automatic adoption or deletion
+of those files is attempted.
+
+Owner: before expiry, recheck current authorization and all original
+ticket inputs using the transfer-ticket arguments above:
+
+```text
+dh-owner demo-dhrp-repair-verify-staging <transfer-ticket-arguments> --expect-ticket <independent-DHPT-hash> --staging-receipt <DHPR-hex>
+```
+
+The DHPR signature is domain-separated and binds the exact ticket and
+observation time; the candidate only reports it after checked publication
+and reread. The recorded time is not a trusted external commit timestamp.
+Expired historical recovery is not a renewed authorization. This is a
+signed statement of staging, not proof of durable retention, current
+availability or honest remote storage. It is not DHRC, DHGT, DHMT or
+DHRM and cannot activate membership or authorize execution. Direct
+authenticated source-to-candidate network transfer, independently
+verifiable network authorization, fresh post-storage proof, distributed
+fencing, restart integration and activation remain separate work.
+Windows/Linux compilation and physical verification of this stage remain
+pending.
 
 ### Experimental owner data staging
 
