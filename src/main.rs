@@ -99,6 +99,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
         let backup_command = match command.as_deref().and_then(OsStr::to_str) {
             Some("export-node-identity") => Some(identity_backup::run_export(&mut args)),
             Some("attest-replica-readiness") => Some(attest_replica_readiness(&mut args)),
+            Some("demo-dhrp-repair-candidate-consent") => Some(attest_repair_candidate(&mut args)),
             Some("node-readiness-public-key") => Some(node_readiness_public_key(&mut args)),
             Some("verify-node-identity-backup") => Some(identity_backup::run_verify(&mut args)),
             Some("restore-node-identity-backup") => Some(identity_backup::run_restore(&mut args)),
@@ -210,6 +211,38 @@ fn attest_replica_readiness(mut args: impl Iterator<Item=std::ffi::OsString>)
     crate::owner_file_access::publish_new_private(Path::new(&output), &receipt)?;
     replica_readiness::verify_file(&request,Path::new(&output))?;
     println!("Ciphertext-readiness receipt published. No activation or durability claim.");
+    Ok(())
+}
+
+
+
+#[cfg(any(windows, target_os = "linux"))]
+fn attest_repair_candidate(mut args: impl Iterator<Item = std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+{
+    use replica_readiness::repair_candidate::{decode, Challenge, LEN};
+    let usage = "demo-dhrp-repair-candidate-consent <existing-lab-instance> --expect-peer-id <trusted-peer> <challenge-hex> --expect-challenge <hash>";
+    let instance = args.next().and_then(|v| v.into_string().ok()).ok_or(usage)?;
+    if args.next().as_deref() != Some(OsStr::new("--expect-peer-id")) {
+        return Err(usage.into());
+    }
+    let expected: libp2p::PeerId = args.next().and_then(|v| v.into_string().ok())
+        .ok_or(usage)?.parse()?;
+    let encoded = decode::<LEN>(&args.next().ok_or(usage)?)?;
+    if args.next().as_deref() != Some(OsStr::new("--expect-challenge")) {
+        return Err(usage.into());
+    }
+    let pin = decode::<32>(&args.next().ok_or(usage)?)?;
+    if args.next().is_some() { return Err(usage.into()); }
+    let challenge = Challenge::parse(encoded, replica_lab::clock()?)?;
+    if challenge.hash() != pin || challenge.peer()? != expected {
+        return Err("challenge differs from independently trusted pin or node".into());
+    }
+    // Existing protected laboratory identity only; no generation or fallback.
+    let (key, _lock) = replica_lab_identity::load(&instance, &expected)?;
+    let signature = challenge.sign(&key, replica_lab::clock()?)?;
+    println!("Candidate consent signature: {}", hex::encode(signature));
+    println!("Identity consent only; no storage or execution authority.");
     Ok(())
 }
 
