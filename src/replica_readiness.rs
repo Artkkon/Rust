@@ -229,3 +229,175 @@ mod tests {
         assert!(Request::load(&path,&[0;32]).is_err());
     }
 }
+
+/// Pre-transfer candidate consent and proof of possession. Separate from
+/// post-storage readiness: no inventory, storage receipt or grant is issued.
+pub(crate) mod repair_candidate {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    use libp2p::{identity::{ed25519, Keypair, PublicKey}, PeerId};
+    use rand::{rngs::OsRng, RngCore};
+
+    const MAGIC: &[u8; 6] = b"DHPC\0\x01";
+    const DOMAIN: &[u8] = b"DecentralHost/ReplicaRepair/candidate-consent/v1\0";
+    pub(crate) const LEN: usize = 118;
+    pub(crate) const TTL: u64 = 60;
+
+    pub(crate) struct Challenge {
+        bytes: [u8; LEN],
+    }
+
+    impl Challenge {
+        pub(crate) fn new(
+            authorization: [u8; 32],
+            candidate: PeerId,
+            now: u64,
+            authorization_deadline: u64,
+        ) -> Result<Self, &'static str> {
+            let public = PublicKey::try_decode_protobuf(candidate.as_ref().digest())
+                .map_err(|_| "candidate must have an inline Ed25519 key")?;
+            if public.to_peer_id() != candidate {
+                return Err("noncanonical candidate PeerId");
+            }
+            let raw = public.try_into_ed25519()
+                .map_err(|_| "candidate must have an Ed25519 key")?.to_bytes();
+            let mut nonce = [0; 32];
+            OsRng.try_fill_bytes(&mut nonce).map_err(|_| "challenge entropy unavailable")?;
+            let deadline = now.checked_add(TTL).ok_or("challenge deadline overflow")?
+                .min(authorization_deadline);
+            let mut bytes = [0; LEN];
+            bytes[..6].copy_from_slice(MAGIC);
+            bytes[6..38].copy_from_slice(&authorization);
+            bytes[38..70].copy_from_slice(&raw);
+            bytes[70..102].copy_from_slice(&nonce);
+            bytes[102..110].copy_from_slice(&now.to_be_bytes());
+            bytes[110..118].copy_from_slice(&deadline.to_be_bytes());
+            Self::parse(bytes, now)
+        }
+
+        pub(crate) fn parse(bytes: [u8; LEN], now: u64) -> Result<Self, &'static str> {
+            if !bytes.starts_with(MAGIC) || bytes[6..38] == [0; 32]
+                || bytes[70..102] == [0; 32] {
+                return Err("invalid candidate challenge");
+            }
+            let result = Self { bytes };
+            result.key()?;
+            result.live(now)?;
+            Ok(result)
+        }
+
+        pub(crate) fn bytes(&self) -> &[u8; LEN] { &self.bytes }
+        pub(crate) fn hash(&self) -> [u8; 32] { *blake3::hash(&self.bytes).as_bytes() }
+        fn issued(&self) -> u64 { u64::from_be_bytes(self.bytes[102..110].try_into().unwrap()) }
+        fn deadline(&self) -> u64 { u64::from_be_bytes(self.bytes[110..118].try_into().unwrap()) }
+        fn live(&self, now: u64) -> Result<(), &'static str> {
+            let issued = self.issued();
+            let deadline = self.deadline();
+            if issued == 0 || deadline <= issued || deadline - issued > TTL
+                || now < issued || now >= deadline {
+                return Err("expired or invalid candidate challenge");
+            }
+            Ok(())
+        }
+
+        fn key(&self) -> Result<VerifyingKey, &'static str> {
+            let key = VerifyingKey::from_bytes(self.bytes[38..70].try_into().unwrap())
+                .map_err(|_| "invalid candidate signing key")?;
+            if key.is_weak() { return Err("weak candidate signing key"); }
+            Ok(key)
+        }
+
+        pub(crate) fn peer(&self) -> Result<PeerId, &'static str> {
+            let key = ed25519::PublicKey::try_from_bytes(&self.bytes[38..70])
+                .map_err(|_| "invalid candidate signing key")?;
+            Ok(PublicKey::from(key).to_peer_id())
+        }
+
+        pub(crate) fn check_context(
+            &self, pin: &[u8; 32], authorization: &[u8; 32], candidate: &PeerId,
+            authorization_issued: u64, authorization_deadline: u64, now: u64,
+        ) -> Result<(), &'static str> {
+            self.live(now)?;
+            if &self.hash() != pin || &self.bytes[6..38] != authorization.as_slice()
+                || &self.peer()? != candidate || self.issued() < authorization_issued
+                || self.deadline() > authorization_deadline {
+                return Err("candidate challenge differs from current authorization or pin");
+            }
+            Ok(())
+        }
+
+        fn transcript(&self) -> Vec<u8> {
+            [DOMAIN, self.bytes.as_slice()].concat()
+        }
+
+        pub(crate) fn sign(&self, key: &Keypair, now: u64) -> Result<[u8; 64], &'static str> {
+            self.live(now)?;
+            if key.public().to_peer_id() != self.peer()? {
+                return Err("challenge targets a different node");
+            }
+            let signature: [u8; 64] = key.sign(&self.transcript())
+                .map_err(|_| "cannot sign candidate challenge")?.try_into()
+                .map_err(|_| "invalid candidate signature size")?;
+            self.verify(&signature, now)?;
+            Ok(signature)
+        }
+
+        pub(crate) fn verify(&self, signature: &[u8; 64], now: u64) -> Result<(), &'static str> {
+            self.live(now)?;
+            self.key()?.verify_strict(&self.transcript(), &Signature::from_bytes(signature))
+                .map_err(|_| "invalid candidate consent signature")
+        }
+    }
+
+    pub(crate) fn decode<const N: usize>(value: &std::ffi::OsStr) -> Result<[u8; N], &'static str> {
+        let mut bytes = [0; N];
+        hex::decode_to_slice(value.to_str().ok_or("invalid hex argument")?, &mut bytes)
+            .map_err(|_| "invalid fixed-length hex argument")?;
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn consent_is_bound_to_candidate_authorization_nonce_and_deadline() {
+            let key = Keypair::generate_ed25519();
+            let other = Keypair::generate_ed25519();
+            let peer = key.public().to_peer_id();
+            let c = Challenge::new([1; 32], peer, 100, 140).unwrap();
+            let pin = c.hash();
+            let sig = c.sign(&key, 101).unwrap();
+            c.check_context(&pin, &[1; 32], &peer, 90, 140, 101).unwrap();
+            c.verify(&sig, 139).unwrap();
+            assert!(c.sign(&other, 101).is_err());
+            assert!(c.verify(&sig, 99).is_err());
+            assert!(c.verify(&sig, 140).is_err());
+            assert!(c.check_context(&pin, &[2; 32], &peer, 90, 140, 101).is_err());
+            assert!(c.check_context(&pin, &[1; 32], &other.public().to_peer_id(), 90, 140, 101).is_err());
+            assert!(c.check_context(&pin, &[1; 32], &peer, 101, 140, 101).is_err());
+            assert!(c.check_context(&pin, &[1; 32], &peer, 90, 139, 101).is_err());
+            let next = Challenge::new([1; 32], peer, 100, 140).unwrap();
+            assert!(next.verify(&sig, 101).is_err());
+            assert!(next.check_context(&pin, &[1; 32], &peer, 90, 140, 101).is_err());
+            let mut bad = sig;
+            bad[0] ^= 1;
+            assert!(c.verify(&bad, 101).is_err());
+        }
+
+        #[test]
+        fn invalid_challenge_framing_and_time_fail_closed() {
+            let peer = Keypair::generate_ed25519().public().to_peer_id();
+            let c = Challenge::new([1; 32], peer, 100, 200).unwrap();
+            for index in [0, 6, 70] {
+                let mut bytes = *c.bytes();
+                if index == 0 { bytes[0] ^= 1; }
+                else { bytes[index..index+32].fill(0); }
+                assert!(Challenge::parse(bytes, 100).is_err());
+            }
+            assert!(Challenge::new([1; 32], peer, 100, 100).is_err());
+            assert!(Challenge::new([1; 32], peer, u64::MAX, u64::MAX).is_err());
+            assert!(decode::<LEN>(std::ffi::OsStr::new("00")).is_err());
+            assert!(Challenge::parse(*c.bytes(), 160).is_err());
+        }
+    }
+}
