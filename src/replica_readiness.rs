@@ -348,6 +348,206 @@ pub(crate) mod repair_candidate {
         }
     }
 
+
+
+    // Signed claim of a bounded, local disk check, not a reservation or a
+    // proof that a potentially dishonest candidate actually ran the check.
+    const CAPACITY_MAGIC: &[u8; 6] = b"DHCP\0\x01";
+    const CAPACITY_DOMAIN: &[u8] = b"DecentralHost/ReplicaRepair/capacity-probe/v1\0";
+    const CAPACITY_BODY: usize = 6 + 32 + 4 + 8 + 8;
+    pub(crate) const CAPACITY_LEN: usize = CAPACITY_BODY + 64;
+
+    fn checked_size(length: u32) -> Result<usize, &'static str> {
+        let n = length as usize;
+        if !(crate::dhdr_format::HEADER_LEN + 16..=crate::dhdr_format::MAX_RECORD).contains(&n) {
+            return Err("invalid capacity probe record length");
+        }
+        Ok(n)
+    }
+
+    fn capacity_body(
+        challenge: &Challenge, length: u32, available: u64, observed: u64,
+    ) -> Result<[u8; CAPACITY_BODY], &'static str> {
+        checked_size(length)?;
+        challenge.live(observed)?;
+        if available < u64::from(length) {
+            return Err("insufficient reported free space after write probe");
+        }
+        let mut bytes = [0; CAPACITY_BODY];
+        bytes[..6].copy_from_slice(CAPACITY_MAGIC);
+        bytes[6..38].copy_from_slice(&challenge.hash());
+        bytes[38..42].copy_from_slice(&length.to_be_bytes());
+        bytes[42..50].copy_from_slice(&available.to_be_bytes());
+        bytes[50..58].copy_from_slice(&observed.to_be_bytes());
+        Ok(bytes)
+    }
+
+    fn capacity_message(body: &[u8]) -> Vec<u8> {
+        [CAPACITY_DOMAIN, body].concat()
+    }
+
+    fn sign_capacity(
+        challenge: &Challenge, key: &Keypair, length: u32, available: u64, observed: u64,
+    ) -> Result<[u8; CAPACITY_LEN], &'static str> {
+        if key.public().to_peer_id() != challenge.peer()? {
+            return Err("capacity probe targets a different node");
+        }
+        let body = capacity_body(challenge, length, available, observed)?;
+        let signature = key.sign(&capacity_message(&body))
+            .map_err(|_| "cannot sign capacity probe")?;
+        if signature.len() != 64 { return Err("invalid capacity signature size"); }
+        let mut proof = [0; CAPACITY_LEN];
+        proof[..CAPACITY_BODY].copy_from_slice(&body);
+        proof[CAPACITY_BODY..].copy_from_slice(&signature);
+        verify_capacity(challenge, length, &proof, observed)?;
+        Ok(proof)
+    }
+
+    pub(crate) fn verify_capacity(
+        challenge: &Challenge, expected_length: u32, proof: &[u8; CAPACITY_LEN], now: u64,
+    ) -> Result<(), &'static str> {
+        challenge.live(now)?;
+        let available = u64::from_be_bytes(proof[42..50].try_into().unwrap());
+        let observed = u64::from_be_bytes(proof[50..58].try_into().unwrap());
+        if observed > now || proof[..CAPACITY_BODY] !=
+            capacity_body(challenge, expected_length, available, observed)? {
+            return Err("capacity proof differs from trusted challenge, size or time");
+        }
+        let signature = Signature::from_bytes(proof[CAPACITY_BODY..].try_into().unwrap());
+        challenge.key()?.verify_strict(&capacity_message(&proof[..CAPACITY_BODY]), &signature)
+            .map_err(|_| "invalid candidate capacity signature")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn available_space(directory: &std::path::Path) -> Result<u64, &'static str> {
+        use std::os::fd::AsRawFd;
+        let handle = crate::owner_file_access::check_private_parent(&directory.join("capacity-check"))?;
+        let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: handle is a checked open directory; fstatvfs writes info on success.
+        if unsafe { libc::fstatvfs(handle.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+            return Err("cannot query free bytes on candidate filesystem");
+        }
+        let info = unsafe { info.assume_init() };
+        (info.f_bavail as u64).checked_mul(info.f_frsize as u64)
+            .ok_or("candidate free-space overflow")
+    }
+
+    #[cfg(windows)]
+    fn available_space(directory: &std::path::Path) -> Result<u64, &'static str> {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "Kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                path: *const u16, available: *mut u64, total: *mut u64, free: *mut u64,
+            ) -> i32;
+        }
+        let guard = crate::owner_file_access::check_private_parent(&directory.join("capacity-check"))?;
+        let path = guard.path().parent().ok_or("missing checked capacity directory")?;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) { return Err("invalid capacity directory"); }
+        wide.push(0);
+        let mut available = 0u64;
+        // SAFETY: NUL-terminated checked directory path and valid output pointer.
+        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+            return Err("cannot query free bytes on candidate volume");
+        }
+        Ok(available)
+    }
+
+    // Only use a dedicated existing empty private probe directory. The
+    // actual write is bounded to one DHDR and uses the existing checked,
+    // synced, exclusive publisher. Same-account mutation is out of scope.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn probe_directory(directory: &std::path::Path, length: u32) -> Result<u64, &'static str> {
+        use std::io::Read;
+        let size = checked_size(length)?;
+        let _guard = crate::owner_file_access::check_private_parent(&directory.join("capacity-check"))?;
+        if std::fs::read_dir(directory).map_err(|_| "cannot inspect candidate probe directory")?
+            .next().is_some() {
+            return Err("capacity probe directory must be empty");
+        }
+        let required = u64::from(length).checked_mul(2).ok_or("capacity probe size overflow")?;
+        if available_space(directory)? < required {
+            return Err("insufficient free bytes for write probe and payload");
+        }
+        let mut nonce = [0u8; 16];
+        OsRng.try_fill_bytes(&mut nonce).map_err(|_| "probe name entropy unavailable")?;
+        let mut bytes = vec![0u8; size];
+        OsRng.try_fill_bytes(&mut bytes).map_err(|_| "probe data entropy unavailable")?;
+        let path = directory.join(format!("capacity-{}.probe", hex::encode(nonce)));
+        crate::owner_file_access::publish_new_private(&path, &bytes)?;
+        // Only remove this exact newly published probe; never a pre-existing
+        // file, journal or arbitrary caller-supplied path.
+        let result = (|| {
+            let mut observed = Vec::new();
+            crate::owner_file_access::open_regular(&path, true)?
+                .take(size as u64 + 1).read_to_end(&mut observed)
+                .map_err(|_| "cannot read back capacity probe")?;
+            if observed != bytes { return Err("capacity write probe differs on readback"); }
+            let available = available_space(directory)?;
+            if available < u64::from(length) { return Err("insufficient free bytes after probe write"); }
+            Ok(available)
+        })();
+        std::fs::remove_file(&path).map_err(|_| "cannot remove capacity probe; inspect private directory")?;
+        result
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn probe_and_sign(
+        challenge: &Challenge, key: &Keypair, directory: &std::path::Path, length: u32,
+    ) -> Result<[u8; CAPACITY_LEN], &'static str> {
+        let now = crate::replica_lab::clock()?;
+        challenge.live(now)?;
+        if key.public().to_peer_id() != challenge.peer()? {
+            return Err("capacity probe targets a different node");
+        }
+        let available = probe_directory(directory, length)?;
+        sign_capacity(challenge, key, length, available, crate::replica_lab::clock()?)
+    }
+
+    #[cfg(test)]
+    mod capacity_tests {
+        use super::*;
+
+        #[test]
+        fn capacity_proof_requires_exact_size_challenge_node_and_current_time() {
+            let key = Keypair::generate_ed25519();
+            let peer = key.public().to_peer_id();
+            let c = Challenge::new([1; 32], peer, 100, 140).unwrap();
+            let size = (crate::dhdr_format::HEADER_LEN + 16) as u32;
+            let proof = sign_capacity(&c, &key, size, size as u64, 101).unwrap();
+            verify_capacity(&c, size, &proof, 102).unwrap();
+            assert!(verify_capacity(&c, size + 1, &proof, 102).is_err());
+            assert!(verify_capacity(&c, size, &proof, 100).is_err());
+            assert!(verify_capacity(&c, size, &proof, 140).is_err());
+            assert!(sign_capacity(&c, &key, size, size as u64 - 1, 101).is_err());
+            assert!(sign_capacity(&c, &key, 0, u64::MAX, 101).is_err());
+            assert!(sign_capacity(&c, &key, u32::MAX, u64::MAX, 101).is_err());
+            assert!(sign_capacity(&c, &Keypair::generate_ed25519(), size, u64::MAX, 101).is_err());
+            let other = Challenge::new([1; 32], peer, 100, 140).unwrap();
+            assert!(verify_capacity(&other, size, &proof, 102).is_err());
+            for index in [0, 6, 38, 42, 50, CAPACITY_LEN - 1] {
+                let mut bad = proof;
+                bad[index] ^= 1;
+                assert!(verify_capacity(&c, size, &bad, 102).is_err());
+            }
+        }
+
+        #[cfg(any(windows, target_os = "linux"))]
+        #[test]
+        fn real_private_write_probe_leaves_no_file_and_preserves_existing_data() {
+            let dir = crate::owner_file_access::private_test_dir();
+            let size = (crate::dhdr_format::HEADER_LEN + 16) as u32;
+            assert!(probe_directory(dir.path(), size).unwrap() >= size as u64);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            let existing = dir.path().join("keep");
+            crate::owner_file_access::publish_new_private(&existing, b"preserve").unwrap();
+            assert!(probe_directory(dir.path(), size).is_err());
+            assert_eq!(std::fs::read(existing).unwrap(), b"preserve");
+            assert!(probe_directory(dir.path(), u32::MAX).is_err());
+        }
+    }
+
     pub(crate) fn decode<const N: usize>(value: &std::ffi::OsStr) -> Result<[u8; N], &'static str> {
         let mut bytes = [0; N];
         hex::decode_to_slice(value.to_str().ok_or("invalid hex argument")?, &mut bytes)
