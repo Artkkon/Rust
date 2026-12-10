@@ -198,16 +198,24 @@ pub(crate) fn candidate(mut args: impl Iterator<Item = OsString>, create: bool)
             decode::<64>(&field(&mut args, "--candidate-signature")?)?,
         ))
     };
-    let capacity = match args.next() {
-        None => None,
-        Some(flag) if !create && flag == OsStr::new("--capacity-proof") => {
-            Some(decode::<{ crate::replica_readiness::repair_candidate::CAPACITY_LEN }>(
-                &args.next().ok_or("missing capacity proof")?,
-            )?)
+    let mut capacity = None;
+    let mut reservation = None;
+    while let Some(flag) = args.next() {
+        if create { return Err("unexpected candidate challenge arguments"); }
+        match flag.to_str() {
+            Some("--capacity-proof") if capacity.is_none() => {
+                capacity = Some(decode::<{ crate::replica_readiness::repair_candidate::CAPACITY_LEN }>(
+                    &args.next().ok_or("missing capacity proof")?,
+                )?);
+            }
+            Some("--reservation-proof") if reservation.is_none() => {
+                reservation = Some(decode::<{ crate::replica_readiness::repair_candidate::reservation::PROOF_LEN }>(
+                    &args.next().ok_or("missing reservation proof")?,
+                )?);
+            }
+            _ => return Err("unexpected or duplicate candidate proof argument"),
         }
-        Some(_) => return Err("unexpected candidate challenge arguments"),
-    };
-    if args.next().is_some() { return Err("unexpected candidate challenge arguments"); }
+    }
     let bytes = read_saved(&file, HEADER + MAX_DRAFT + SIGS)?;
     let draft = request.check()?;
     let state = request.current(&draft)?;
@@ -225,7 +233,13 @@ pub(crate) fn candidate(mut args: impl Iterator<Item = OsString>, create: bool)
             crate::replica_readiness::repair_candidate::verify_capacity(
                 &challenge, draft.plan.record_len, &proof, now,
             )?;
-            println!("Candidate capacity claim verified for {} ciphertext bytes. No persistent reservation.", draft.plan.record_len);
+            println!("Candidate capacity claim verified for {} ciphertext bytes. Capacity claim alone does not establish a reservation.", draft.plan.record_len);
+        }
+        if let Some(proof) = reservation {
+            crate::replica_readiness::repair_candidate::reservation::verify(
+                &challenge, draft.plan.record_len, &proof, now,
+            )?;
+            println!("Candidate reservation claim verified for {} ciphertext bytes. No storage or activation authority.", draft.plan.record_len);
         }
         println!("Candidate consent verified. No storage, admission or membership change.");
     } else {
