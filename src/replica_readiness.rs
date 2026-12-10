@@ -803,7 +803,32 @@ pub(crate) mod repair_candidate {
                 pub(crate) fn hash(&self) -> [u8; 32] { *blake3::hash(&self.bytes).as_bytes() }
                 pub(crate) fn peer(&self) -> Result<PeerId, &'static str> { self.challenge.peer() }
 
-                fn check_record(&self, bytes: &[u8]) -> Result<(), &'static str> {
+                pub(crate) fn record_hash(&self) -> &[u8;32] { &self.record }
+                pub(crate) fn record_len(&self) -> u32 { self.length }
+                pub(crate) fn require_live(&self, now:u64) -> Result<(), &'static str> {
+                    super::verify(&self.challenge, self.length, &self.reservation, now)
+                }
+
+                /// Network handoff has a separate independently conveyed pin.
+                /// It includes the retained source ticket, exact staging ticket
+                /// and source PeerId; the candidate is already inside DHPT.
+                pub(crate) fn network_pin(&self, source:&PeerId, source_ticket:&[u8;32])
+                    -> Result<[u8;32], &'static str>
+                {
+                    if source == &self.peer()? || source_ticket == &[0;32] {
+                        return Err("invalid network repair source");
+                    }
+                    let mut hash = blake3::Hasher::new();
+                    hash.update(b"DecentralHost/ReplicaRepair/network-handoff/v1\0");
+                    hash.update(&self.hash());
+                    hash.update(source_ticket);
+                    let bytes = source.to_bytes();
+                    hash.update(&(bytes.len() as u32).to_be_bytes());
+                    hash.update(&bytes);
+                    Ok(*hash.finalize().as_bytes())
+                }
+
+                pub(crate) fn check_record(&self, bytes: &[u8]) -> Result<(), &'static str> {
                     if bytes.len() != checked_size(self.length)? ||
                         blake3::hash(bytes).as_bytes() != &self.record {
                         return Err("staged ciphertext differs from approved exact length or hash");
@@ -948,13 +973,41 @@ pub(crate) mod repair_candidate {
                 Ok(receipt)
             }
 
+            /// Read-only preflight before sending READY on an authenticated
+            /// connection. stage_at repeats all checks under the same lock
+            /// before publishing, so this is not a reservation lease.
+            pub(crate) fn preflight(directory: &Path, ticket: &Ticket, now: u64)
+                -> Result<(), &'static str>
+            {
+                ticket.require_live(now)?;
+                let _lock = lock(directory)?;
+                let (slot, staged) = layout(directory)?;
+                if staged {
+                    let (old, receipt) = read_staged(directory, &ticket.peer()?)?;
+                    if old.bytes != ticket.bytes {
+                        return Err("different staging record already exists");
+                    }
+                    verify_receipt(ticket, &receipt, now)?;
+                    if slot { check_slot(directory, ticket)?; }
+                    return Ok(());
+                }
+                if !slot { return Err("no live reservation for staging"); }
+                check_slot(directory, ticket)
+            }
+
+            pub(crate) fn stage_bytes(
+                directory: &Path, ticket: &Ticket, key: &Keypair, record: &[u8],
+            ) -> Result<[u8; RECEIPT_LEN], &'static str> {
+                let receipt = stage_at(directory, ticket, key, record, crate::replica_lab::clock()?)?;
+                verify_receipt(ticket, &receipt, crate::replica_lab::clock()?)?;
+                Ok(receipt)
+            }
+
             pub(crate) fn stage(
                 directory: &Path, ticket: &Ticket, key: &Keypair, input: &Path,
             ) -> Result<[u8; RECEIPT_LEN], &'static str> {
                 let record = read_bounded(input, checked_size(ticket.length)?)?;
-                let receipt = stage_at(directory, ticket, key, &record, crate::replica_lab::clock()?)?;
-                verify_receipt(ticket, &receipt, crate::replica_lab::clock()?)?;
-                Ok(receipt)
+                stage_bytes(directory, ticket, key, &record)
             }
 
             /// Recover a committed staging receipt even after expiry. This
