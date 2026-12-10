@@ -149,10 +149,12 @@ pub(super) fn run(mut args: impl Iterator<Item=OsString>) -> Result<(), Error> {
             let record = crate::replica_journal::repair_snapshot(&root, &original_ticket)?;
             scope.ticket.check_record(&record)?;
             let candidate = scope.ticket.peer()?;
+            let scope_ref = &scope;
+            let record_ref = &record;
             let receipt = runtime.block_on(bounded(transport::EXCHANGE, async {
                 transport::dial_at(&key, ip, port, candidate).await?
-                    .exchange_protocol(PROTOCOL, |mut s, remote, local| async {
-                        send(&mut s, &scope, remote, local, &record).await
+                    .exchange_protocol(PROTOCOL, |mut s, remote, local| async move {
+                        send(&mut s, scope_ref, remote, local, record_ref).await
                     }).await
             }))?;
             println!("Candidate staged ciphertext receipt: {}", hex::encode(receipt));
@@ -177,12 +179,15 @@ pub(super) fn run(mut args: impl Iterator<Item=OsString>) -> Result<(), Error> {
             let dir = crate::host_offer_store::node_state_directory()?
                 .join(format!("node-{instance}")).join("repair-reservation");
             staging::preflight(&dir, &scope.ticket, crate::replica_lab::clock()?)?;
+            let scope_ref = &scope;
+            let key_ref = &key;
+            let dir_ref = &dir;
             let receipt = runtime.block_on(bounded(Duration::from_secs(60), async {
-                let listener = Listener::bind_at(&key, port, ip, client).await?;
+                let listener = Listener::bind_at(key_ref, port, ip, client).await?;
                 println!("Repair receiver READY on {ip}:{}", listener.port);
                 listener.accept(source).await?
-                    .exchange_protocol(PROTOCOL, |mut s, remote, local| async {
-                        receive(&mut s, &scope, remote, local, &key, &dir).await
+                    .exchange_protocol(PROTOCOL, |mut s, remote, local| async move {
+                        receive(&mut s, scope_ref, remote, local, key_ref, dir_ref).await
                     }).await
             }))?;
             println!("Candidate staged ciphertext receipt: {}", hex::encode(receipt));
@@ -233,23 +238,27 @@ mod tests {
         for truncate in [true, false, false] {
             let listener = Listener::bind(&candidate_key, 0).await.unwrap();
             let port = listener.port;
+            let scope_ref = &scope;
+            let key_ref = &candidate_key;
+            let dir_ref = &dir;
+            let data_ref = &data;
             let server = async {
-                listener.accept(source).await?.exchange_protocol(PROTOCOL, |mut s, remote, local| async {
-                    receive(&mut s, &scope, remote, local, &candidate_key, &dir).await
+                listener.accept(source).await?.exchange_protocol(PROTOCOL, |mut s, remote, local| async move {
+                    receive(&mut s, scope_ref, remote, local, key_ref, dir_ref).await
                 }).await
             };
             let client = async {
-                transport::dial(&source_key, port, candidate).await?.exchange_protocol(PROTOCOL, |mut s, remote, local| async {
+                transport::dial(&source_key, port, candidate).await?.exchange_protocol(PROTOCOL, |mut s, remote, local| async move {
                     if truncate {
                         s.write_all(BEGIN).await?;
-                        s.write_all(&scope.pin).await?;
+                        s.write_all(&scope_ref.pin).await?;
                         s.flush().await?;
                         magic(&mut s, READY).await?;
-                        s.write_all(&data[..data.len()-1]).await?;
+                        s.write_all(&data_ref[..data_ref.len()-1]).await?;
                         s.close().await?;
                         return Ok([0;staging::RECEIPT_LEN]);
                     }
-                    send(&mut s, &scope, remote, local, &data).await
+                    send(&mut s, scope_ref, remote, local, data_ref).await
                 }).await
             };
             let (a,b) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server,client) }).await.unwrap();
