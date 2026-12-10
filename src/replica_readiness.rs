@@ -548,6 +548,264 @@ pub(crate) mod repair_candidate {
         }
     }
 
+
+    /// A single bounded, persistent laboratory allocation per protected node.
+    /// The file is never a workload record and is not accepted by transfer code.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) mod reservation {
+        use super::*;
+        use std::{io::Read, path::Path};
+        use crate::process_lock::ProcessLock;
+
+        const MAGIC: &[u8; 6] = b"DHPS\0\x01";
+        const DOMAIN: &[u8] = b"DecentralHost/ReplicaRepair/reservation/v1\0";
+        const BODY: usize = 6 + 32 + 4 + 8 + 32;
+        pub(crate) const PROOF_LEN: usize = BODY + 64;
+        const RECORD_HEADER: usize = LEN + PROOF_LEN;
+        const LOCK: &str = "reservation.lock";
+        const SLOT: &str = "reservation.dhps";
+        const HEADROOM: u64 = 1024 * 1024;
+
+        fn message(body: &[u8]) -> Vec<u8> {
+            [DOMAIN, body].concat()
+        }
+
+        fn sign_proof(
+            challenge: &Challenge, key: &Keypair, length: u32,
+            padding_hash: &[u8; 32], observed: u64,
+        ) -> Result<[u8; PROOF_LEN], &'static str> {
+            checked_size(length)?;
+            challenge.live(observed)?;
+            if key.public().to_peer_id() != challenge.peer()? || padding_hash == &[0; 32] {
+                return Err("invalid reservation signer or padding commitment");
+            }
+            let mut proof = [0; PROOF_LEN];
+            proof[..6].copy_from_slice(MAGIC);
+            proof[6..38].copy_from_slice(&challenge.hash());
+            proof[38..42].copy_from_slice(&length.to_be_bytes());
+            proof[42..50].copy_from_slice(&observed.to_be_bytes());
+            proof[50..82].copy_from_slice(padding_hash);
+            let signature = key.sign(&message(&proof[..BODY]))
+                .map_err(|_| "cannot sign reservation")?;
+            if signature.len() != 64 { return Err("invalid reservation signature size"); }
+            proof[BODY..].copy_from_slice(&signature);
+            verify(challenge, length, &proof, observed)?;
+            Ok(proof)
+        }
+
+        pub(crate) fn verify(
+            challenge: &Challenge, length: u32, proof: &[u8; PROOF_LEN], now: u64,
+        ) -> Result<(), &'static str> {
+            checked_size(length)?;
+            challenge.live(now)?;
+            let observed = u64::from_be_bytes(proof[42..50].try_into().unwrap());
+            challenge.live(observed)?;
+            if observed > now || !proof.starts_with(MAGIC)
+                || proof[6..38] != challenge.hash()
+                || proof[38..42] != length.to_be_bytes()
+                || proof[50..82] == [0; 32] {
+                return Err("reservation differs from pinned challenge, length or time");
+            }
+            let signature = Signature::from_bytes(proof[BODY..].try_into().unwrap());
+            challenge.key()?.verify_strict(&message(&proof[..BODY]), &signature)
+                .map_err(|_| "invalid reservation signature")
+        }
+
+        struct Saved {
+            challenge: Challenge,
+            proof: [u8; PROOF_LEN],
+            length: u32,
+            observed: u64,
+        }
+
+        // Expired evidence is still authenticated at its original observation
+        // time before it may be deleted. No unsigned filenames or timestamps
+        // can authorize cleanup.
+        fn read_slot(path: &Path, peer: &PeerId) -> Result<Saved, &'static str> {
+            let max = RECORD_HEADER + crate::dhdr_format::MAX_RECORD;
+            let file = crate::owner_file_access::open_regular(path, true)?;
+            let mut bytes = Vec::new();
+            file.take(max as u64 + 1).read_to_end(&mut bytes)
+                .map_err(|_| "cannot read reservation")?;
+            if bytes.len() < RECORD_HEADER || bytes.len() > max {
+                return Err("invalid reservation file length");
+            }
+            let proof: [u8; PROOF_LEN] = bytes[LEN..RECORD_HEADER].try_into().unwrap();
+            let observed = u64::from_be_bytes(proof[42..50].try_into().unwrap());
+            let length = u32::from_be_bytes(proof[38..42].try_into().unwrap());
+            let size = checked_size(length)?;
+            let challenge = Challenge::parse(bytes[..LEN].try_into().unwrap(), observed)?;
+            if &challenge.peer()? != peer || bytes.len() != RECORD_HEADER + size {
+                return Err("reservation belongs to another node or has wrong length");
+            }
+            verify(&challenge, length, &proof, observed)?;
+            if proof[50..82] != *blake3::hash(&bytes[RECORD_HEADER..]).as_bytes() {
+                return Err("reservation padding hash mismatch");
+            }
+            Ok(Saved { challenge, proof, length, observed })
+        }
+
+        pub(crate) fn initialize(directory: &Path) -> Result<(), &'static str> {
+            crate::owner_file_access::init_private_directory(directory)?;
+            let _lock = ProcessLock::acquire(&directory.join(LOCK))
+                .map_err(|_| "cannot initialize reservation lock")?;
+            Ok(())
+        }
+
+        fn lock(directory: &Path) -> Result<ProcessLock, &'static str> {
+            ProcessLock::acquire_existing(&directory.join(LOCK))
+                .map_err(|_| "reservation directory missing, unsafe or busy")
+        }
+
+        fn existing(directory: &Path, peer: &PeerId) -> Result<Option<Saved>, &'static str> {
+            let mut present = false;
+            for entry in std::fs::read_dir(directory).map_err(|_| "cannot enumerate reservation directory")? {
+                let name = entry.map_err(|_| "cannot inspect reservation entry")?.file_name();
+                if name == std::ffi::OsStr::new(LOCK) { continue; }
+                if name == std::ffi::OsStr::new(SLOT) && !present {
+                    present = true;
+                } else {
+                    return Err("unexpected reservation entry; inspect manually without deleting evidence");
+                }
+            }
+            if present { Ok(Some(read_slot(&directory.join(SLOT), peer)?)) }
+            else { Ok(None) }
+        }
+
+        fn reconcile(directory: &Path, peer: &PeerId, now: u64)
+            -> Result<Option<Saved>, &'static str>
+        {
+            if now == 0 { return Err("invalid reservation clock"); }
+            let Some(saved) = existing(directory, peer)? else { return Ok(None); };
+            if now < saved.observed { return Err("reservation clock moved backwards"); }
+            if now < saved.challenge.deadline() { return Ok(Some(saved)); }
+            // Only delete the canonical, authenticated placeholder. All
+            // malformed, foreign and unknown files are preserved.
+            let _guard = crate::owner_file_access::check_private_parent(&directory.join(SLOT))?;
+            std::fs::remove_file(directory.join(SLOT))
+                .map_err(|_| "cannot release expired reservation")?;
+            #[cfg(target_os = "linux")]
+            _guard.sync_all().map_err(|_| "reservation removal sync failed; reconcile state")?;
+            Ok(None)
+        }
+
+        /// Reopens persistent state and releases a verified expired allocation.
+        /// True means a live allocation still exists, false means the slot is empty.
+        pub(crate) fn sweep(directory: &Path, peer: &PeerId, now: u64)
+            -> Result<bool, &'static str>
+        {
+            let _lock = lock(directory)?;
+            Ok(reconcile(directory, peer, now)?.is_some())
+        }
+
+        fn reserve_at(
+            directory: &Path, challenge: &Challenge, key: &Keypair, length: u32, now: u64,
+        ) -> Result<[u8; PROOF_LEN], &'static str> {
+            challenge.live(now)?;
+            let size = checked_size(length)?;
+            let peer = challenge.peer()?;
+            if peer != key.public().to_peer_id() { return Err("reservation targets another node"); }
+            let _lock = lock(directory)?;
+            if let Some(saved) = reconcile(directory, &peer, now)? {
+                if saved.challenge.bytes() != challenge.bytes() || saved.length != length {
+                    return Err("node already has a live reservation");
+                }
+                verify(challenge, length, &saved.proof, now)?;
+                return Ok(saved.proof);
+            }
+
+            let needed = (size as u64).checked_add(RECORD_HEADER as u64)
+                .and_then(|n| n.checked_add(HEADROOM)).ok_or("reservation size overflow")?;
+            if available_space(directory)? < needed { return Err("insufficient free disk space for reservation"); }
+            let mut padding = vec![0u8; size];
+            OsRng.try_fill_bytes(&mut padding).map_err(|_| "reservation entropy unavailable")?;
+            let proof = sign_proof(challenge, key, length, blake3::hash(&padding).as_bytes(), now)?;
+            let mut bytes = Vec::with_capacity(RECORD_HEADER + size);
+            bytes.extend_from_slice(challenge.bytes());
+            bytes.extend_from_slice(&proof);
+            bytes.extend_from_slice(&padding);
+            let path = directory.join(SLOT);
+            crate::owner_file_access::publish_new_private(&path, &bytes)?;
+            let saved = read_slot(&path, &peer)?;
+            if saved.proof != proof { return Err("published reservation differs; reconcile retained evidence"); }
+            Ok(proof)
+        }
+
+        pub(crate) fn reserve(
+            directory: &Path, challenge: &Challenge, key: &Keypair, length: u32,
+        ) -> Result<[u8; PROOF_LEN], &'static str> {
+            let proof = reserve_at(directory, challenge, key, length, crate::replica_lab::clock()?)?;
+            // If publication crosses the deadline, leave the signed allocation
+            // for safe reconciliation instead of reporting a stale success.
+            verify(challenge, length, &proof, crate::replica_lab::clock()?)?;
+            Ok(proof)
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            fn length() -> u32 { (crate::dhdr_format::HEADER_LEN + 16) as u32 }
+
+            #[test]
+            fn reservation_reopens_is_idempotent_and_excludes_other_challenges_until_expiry() {
+                let base = crate::owner_file_access::private_test_dir();
+                let dir = base.path().join("reservation");
+                initialize(&dir).unwrap();
+                let key = Keypair::generate_ed25519();
+                let peer = key.public().to_peer_id();
+                let challenge = Challenge::new([1; 32], peer, 100, 140).unwrap();
+                let second = Challenge::new([2; 32], peer, 100, 160).unwrap();
+                let proof = reserve_at(&dir, &challenge, &key, length(), 101).unwrap();
+                assert_eq!(std::fs::metadata(dir.join(SLOT)).unwrap().len(),
+                    (RECORD_HEADER + length() as usize) as u64);
+                verify(&challenge, length(), &proof, 102).unwrap();
+                assert_eq!(reserve_at(&dir, &challenge, &key, length(), 103).unwrap(), proof);
+                assert!(reserve_at(&dir, &second, &key, length(), 103).is_err());
+                assert!(reserve_at(&dir, &challenge, &key, length() + 1, 103).is_err());
+                assert!(sweep(&dir, &peer, 139).unwrap());
+                assert!(sweep(&dir, &peer, 100).is_err());
+                assert!(!sweep(&dir, &peer, 140).unwrap());
+                assert!(!dir.join(SLOT).exists());
+                assert!(dir.join(LOCK).exists());
+                assert!(reserve_at(&dir, &challenge, &key, length(), 140).is_err());
+                assert!(reserve_at(&dir, &second, &key, length(), 141).is_ok());
+            }
+
+            #[test]
+            fn unknown_corrupt_foreign_and_busy_reservations_fail_without_cleanup() {
+                let base = crate::owner_file_access::private_test_dir();
+                let dir = base.path().join("reservation");
+                initialize(&dir).unwrap();
+                let key = Keypair::generate_ed25519();
+                let peer = key.public().to_peer_id();
+                let challenge = Challenge::new([1; 32], peer, 100, 140).unwrap();
+                let lock_guard = lock(&dir).unwrap();
+                assert!(reserve_at(&dir, &challenge, &key, length(), 101).is_err());
+                drop(lock_guard);
+                let proof = reserve_at(&dir, &challenge, &key, length(), 101).unwrap();
+                assert!(verify(&challenge, length()+1, &proof, 102).is_err());
+                assert!(verify(&challenge, length(), &proof, 100).is_err());
+                assert!(verify(&challenge, length(), &proof, 140).is_err());
+                let other = Challenge::new([1; 32], peer, 100, 140).unwrap();
+                assert!(verify(&other, length(), &proof, 102).is_err());
+                let foreign = Keypair::generate_ed25519().public().to_peer_id();
+                assert!(sweep(&dir, &foreign, 140).is_err());
+                let unrelated = dir.join("workload.dhdr");
+                crate::owner_file_access::publish_new_private(&unrelated, b"preserve").unwrap();
+                assert!(sweep(&dir, &peer, 140).is_err());
+                assert_eq!(std::fs::read(&unrelated).unwrap(), b"preserve");
+                std::fs::remove_file(unrelated).unwrap();
+                let path = dir.join(SLOT);
+                let mut damaged = std::fs::read(&path).unwrap();
+                *damaged.last_mut().unwrap() ^= 1;
+                std::fs::write(&path, &damaged).unwrap();
+                assert!(sweep(&dir, &peer, 140).is_err());
+                assert_eq!(std::fs::read(path).unwrap(), damaged);
+            }
+        }
+    }
+
     pub(crate) fn decode<const N: usize>(value: &std::ffi::OsStr) -> Result<[u8; N], &'static str> {
         let mut bytes = [0; N];
         hex::decode_to_slice(value.to_str().ok_or("invalid hex argument")?, &mut bytes)
