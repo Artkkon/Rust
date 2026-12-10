@@ -240,3 +240,62 @@ fn issue_rechecks_evidence_and_draft_before_publishing(){
     assert!(lab.request.issue(&custody,&lab.signer).is_err());
     assert_eq!(std::fs::read_dir(lab.request.state.join("issued")).unwrap().count(),0);
 }
+
+#[test]
+fn candidate_verification_rechecks_current_authorization_without_writes() {
+    use crate::replica_readiness::repair_candidate::Challenge;
+    let mut lab = Lab::new(2);
+    let key = libp2p::identity::Keypair::generate_ed25519();
+    let peer = key.public().to_peer_id();
+    let mut args = lab.case.args.clone();
+    args[7] = peer.to_string().into();
+    let plan = super::super::load_repair_plan(args[..8].iter().cloned()).unwrap();
+    let i = args.iter().position(|v| v == "--expect-plan").unwrap();
+    args[i+1] = plan.pin().to_string().into();
+    lab.request.inputs = DraftInputs::parse(&mut args.iter().cloned()).unwrap();
+    let draft = lab.request.check().unwrap();
+    lab.request.saved = lab.case.dir.path().join("candidate-draft.txt");
+    lab.request.draft_pin = *blake3::hash(draft.text.as_bytes()).as_bytes();
+    publish_new_private(&lab.request.saved, draft.text.as_bytes()).unwrap();
+    let now = crate::replica_lab::clock().unwrap();
+    let state = lab.request.current(&draft).unwrap();
+    let approval = lab.sample(&draft, &state, now);
+    drop(state);
+    let file = lab.case.dir.path().join("candidate-approval.dhpa");
+    publish_new_private(&file, &approval).unwrap();
+    let hash = *blake3::hash(&approval).as_bytes();
+    let challenge = Challenge::new(hash, peer, now, now + VALID_SECONDS).unwrap();
+    let proof = challenge.sign(&key, now).unwrap();
+    args.extend([
+        "--draft".into(), lab.request.saved.clone().into(),
+        "--expect-draft".into(), hex::encode(lab.request.draft_pin).into(),
+        "--device-state".into(), lab.request.state.clone().into(),
+        "--expect-auth-epoch".into(), "1".into(),
+        "--expect-state".into(), hex::encode(lab.request.state_pin).into(),
+        "--expect-device".into(), hex::encode(lab.request.device).into(),
+        "--authorization".into(), file.clone().into(),
+        "--challenge".into(), hex::encode(challenge.bytes()).into(),
+        "--expect-challenge".into(), hex::encode(challenge.hash()).into(),
+        "--candidate-signature".into(), hex::encode(proof).into(),
+    ]);
+    let before = snapshot(lab.case.dir.path());
+    candidate(args.clone().into_iter(), false).unwrap();
+    candidate(args.clone().into_iter(), false).unwrap();
+    let mut bad = args.clone();
+    let i = bad.iter().position(|v| v == "--expect-challenge").unwrap();
+    bad[i+1] = hex::encode([0; 32]).into();
+    assert!(candidate(bad.into_iter(), false).is_err());
+    let other = Challenge::new(hash, peer, now, now + VALID_SECONDS).unwrap();
+    let mut bad = args.clone();
+    let i = bad.iter().position(|v| v == "--challenge").unwrap();
+    bad[i+1] = hex::encode(other.bytes()).into();
+    bad[i+3] = hex::encode(other.hash()).into();
+    assert!(candidate(bad.into_iter(), false).is_err());
+    assert_eq!(snapshot(lab.case.dir.path()), before);
+
+    let state = lab.request.current(&draft).unwrap();
+    state.revoke(&lab.owner, lab.request.device, &lab.phrase, &lab.pass).unwrap();
+    let after_revoke = snapshot(lab.case.dir.path());
+    assert!(candidate(args.into_iter(), false).is_err());
+    assert_eq!(snapshot(lab.case.dir.path()), after_revoke);
+}
