@@ -272,14 +272,16 @@ pub(super) fn run_verify_saved(mut args:impl Iterator<Item=OsString>)->Result<()
     Ok(())
 }
 
-/// Read-only initial-epoch replacement draft. A nominated unavailable
+/// Read-only initial-epoch replacement plan. A nominated unavailable
 /// peer is not a proven failure; a candidate is not an admitted host.
 /// Neither this value nor a historical DHRC grants any live permissions.
-struct RepairDraft {
+struct RepairPlan {
     source:PeerId,
     remove:PeerId,
     candidate:PeerId,
-    predecessor:[u8;32],
+    predecessor:VerifiedMembership,
+    ticket_hash:[u8;32],
+    policy:Policy,
     record:[u8;32],
     next_epoch:u32,
     members:Vec<crate::replica_membership::Member>,
@@ -287,7 +289,7 @@ struct RepairDraft {
 
 fn repair_draft(ticket:&MultiTicket,receipt:&[u8],operation:&[u8],grant:&[u8],
     record:&[u8],record_pin:&[u8;32],roster_pin:&[u8;32],remove:PeerId,candidate:PeerId)
-    ->Result<RepairDraft,&'static str>{
+    ->Result<RepairPlan,&'static str>{
     let t=ticket.fields();
     let (membership,genesis)=ticket.verified()?;
     if membership.hash()!=roster_pin || &t.approval.record_hash!=record_pin{
@@ -313,17 +315,21 @@ fn repair_draft(ticket:&MultiTicket,receipt:&[u8],operation:&[u8],grant:&[u8],
         return Err("repair source history differs from approval");
     }
     replica_receipt::verify(&scope,receipt)?;
-    let next_epoch=membership.context().replica_epoch.checked_add(1)
-        .filter(|e|*e<=0x7fff_ffff).ok_or("repair epoch exhausted")?;
+    let next_epoch=repair::next_epoch(membership.context().replica_epoch)?;
     // Preserve every other member and permission bit. Candidate Store is
     // a proposed future role only, not a grant or admission decision.
     let mut members:Vec<_>=membership.members().iter().filter(|m|m.peer!=remove).cloned().collect();
     members.push(crate::replica_membership::Member{peer:candidate,store:true,catch_up:false});
     members.sort_unstable_by_key(|m|m.peer.to_bytes());
-    Ok(RepairDraft{source,remove,candidate,predecessor:*roster_pin,record:*record_pin,next_epoch,members})
+    Ok(RepairPlan{source,remove,candidate,predecessor:membership,
+        ticket_hash:*blake3::hash(ticket.text().as_bytes()).as_bytes(),policy:t.policy,
+        record:*record_pin,next_epoch,members})
 }
 
-pub(super) fn run_repair_plan(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+mod repair;
+pub(super) use repair::run_repair_draft;
+
+fn load_repair_plan(mut args:impl Iterator<Item=OsString>)->Result<RepairPlan,&'static str>{
     use crate::demo_payload_transport::hex_field;
     let usage="demo-dhrp-repair-plan <private-source-replica-dir> <ticket-hash> <membership-hash> <private-dhdr> <record-hash> <record-length> <nominated-unavailable-peer> <candidate-peer>";
     let root=PathBuf::from(args.next().ok_or(usage)?);
@@ -351,21 +357,27 @@ pub(super) fn run_repair_plan(mut args:impl Iterator<Item=OsString>)->Result<(),
     let grant=read_saved(&root.join("grant.dhgt"),crate::replica_grant::MAX_GRANT)?;
     let record=crate::owner_data::read_private_bounded(&file,len)?;
     if record.len()!=len{return Err("repair record length differs from independent pin");}
-    let draft=repair_draft(&ticket,&receipt,&operation,&grant,&record,&record_pin,&roster_pin,remove,candidate)?;
-    println!("UNSIGNED INITIAL REPLICA REPAIR DRAFT — no activation or grants");
-    println!("Pinned predecessor: {}",hex::encode(draft.predecessor));
+    repair_draft(&ticket,&receipt,&operation,&grant,&record,&record_pin,&roster_pin,remove,candidate)
+}
+
+pub(super) fn run_repair_plan(args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    let draft=load_repair_plan(args)?;
+    println!("UNSIGNED INITIAL REPLICA REPAIR PLAN — historical evidence");
+    println!("Pinned predecessor: {}",hex::encode(draft.predecessor.hash()));
     println!("Pinned ciphertext: {}",hex::encode(draft.record));
     println!("Historical source: {}",draft.source);
     println!("Nominated unavailable (not proven failed): {}",draft.remove);
     println!("Unverified candidate: {}",draft.candidate);
     println!("Proposed replica epoch: {}",draft.next_epoch);
     for m in &draft.members{println!("PROPOSED {} store={} catch_up={}",m.peer,m.store,m.catch_up);}
+    println!("Repair plan BLAKE3 (retain after reviewing both peers): {}",draft.pin());
     println!("No proof of live source availability, candidate admission, current distributed membership or readiness.");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    mod repair_diagnostics;
     use super::*;
     use crate::{dhdr_format, replica_grant, replica_membership::{self, Context, Member},
         replica_operation::Transfer};

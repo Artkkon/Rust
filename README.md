@@ -355,9 +355,23 @@ Owner: `dh-owner demo-dhrp-multi-verify <private-batch-dir> <private-dhdr> <reco
 
 Unit tests exercise saved complete and incomplete receipt sets, independent pins, swapped receipts and operations, missing tickets and read-only behavior. No dependencies added; compilation and physical verification pending.
 
-### Unsigned initial replica repair draft
+### Review the historical replica repair plan
 
 Owner: `dh-owner demo-dhrp-repair-plan <private-source-replica-dir> <ticket-hash> <membership-hash> <private-dhdr> <record-hash> <record-length> <nominated-unavailable-peer> <candidate-peer>`. The original retained source target directory must contain its approval, DHOP, DHGT and DHRC. Use independently retained original ticket, membership and ciphertext pins, and the original or verified returned ciphertext. Verify the exact historical source operation/grant and receipt, then draft a single replacement under the initial two-to-five-member Standard laboratory roster. The source must remain in the roster, the nominated unavailable peer must be a different member, and the candidate must be outside the roster and distinct from the original source transfer sender. The draft preserves count and all retained permissions. It prints an unsigned proposed next-epoch member list only. No signing, writes, network calls, membership activation, grants, revocation, key release, live source or candidate validation. A timeout is not proof of failure; this command accepts explicit operator nominations, not authenticated monitoring. No execution or automatic repair is enabled. Later stages must separately establish current membership and payload state, admission, live source availability, candidate readiness and safe activation. Tests cover two and five members, exact evidence, bad pins and contradictory peer choices.
+
+### Verify an owner-local replica replacement draft
+
+After reviewing both nominated PeerIds and all proposed roles in `demo-dhrp-repair-plan`, retain its **Repair plan BLAKE3** in trusted owner state. This digest binds the exact pinned source ticket, historical source, outgoing and incoming peers, proposed epoch and canonical member permissions. Anyone can compute a digest. Trust comes from the owner's independent review and retention of that exact value.
+
+```text
+dh-owner demo-dhrp-repair-draft <private-source-replica-dir> <ticket-hash> <original-membership-hash> <private-dhdr> <record-hash> <record-length> <nominated-unavailable-peer> <candidate-peer> --expect-plan <reviewed-plan-hash> --membership <private-batch/membership.dhrm> --membership-journal <private-transition-dir> --expect-current-membership <current-roster-hash> --descriptor <owner.dhti> --expect-fingerprint <owner-fingerprint> --freshness <private-key-freshness-dir> --expect-checkpoint-hash <current-key-checkpoint-hash> [--verify <private-draft-file>]
+```
+
+Use the owner's established directories and independently retained current pins. Keep the inputs quiescent during review. The membership transition directory must already exist and belong to this roster. For an initial roster with no transitions it is empty. The command rechecks the signed DHRM, scoped DHGT, DHOP, DHRC and exact encrypted DHDR, replays the local DHMT membership history, and checks the signed DHTI descriptor and current DHKR key checkpoint against the workload, key epoch and envelope digest. A newer local membership head or key epoch invalidates the historical plan. The tenant reference is the descriptor fingerprint, which binds the Tenant ID. The global Tenant ID stays out of the draft.
+
+The default output is the complete unsigned `DHRP-REPAIR-DRAFT-1` review text on stdout. To retain it, capture the exact bytes in an owner-private regular file (ASCII, LF including the final newline, no BOM). Windows PowerShell redirection may transcode native output. With `--verify`, the command reconstructs the draft from the same evidence and current pins and compares the entire file byte for byte. Both modes are read-only.
+
+The draft covers one operator-nominated replacement in the initial Standard roster of two to five storage members. The candidate must have a canonical, non-weak Ed25519 PeerId compatible with storage receipts and receives only a proposed Store role. Operator nomination and an offline key check cannot establish a live outage, candidate possession of the key, capacity, physical independence or readiness. Freshness depends on the owner's pins and local journal snapshots. The diagnostic has no network, signing, key release, decryption, activation or failover step.
 
 ### Experimental owner data staging
 

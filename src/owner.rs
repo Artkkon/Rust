@@ -237,6 +237,7 @@ fn run() -> Result<(), &'static str> {
         Some("demo-dhrp-multi-send") => return demo_payload_owner::run_multi(args),
         Some("demo-dhrp-multi-verify") => return replica_batch::run_verify_saved(args),
         Some("demo-dhrp-repair-plan") => return replica_batch::run_repair_plan(args),
+        Some("demo-dhrp-repair-draft") => return replica_batch::run_repair_draft(args),
         Some("demo-dhrf-fetch") => return demo_payload_owner::run_fetch(args),
         Some("demo-dhrf-multi-fetch") => return demo_payload_owner::run_multi_fetch(args),
         Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),
