@@ -100,6 +100,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
             Some("export-node-identity") => Some(identity_backup::run_export(&mut args)),
             Some("attest-replica-readiness") => Some(attest_replica_readiness(&mut args)),
             Some("demo-dhrp-repair-candidate-consent") => Some(attest_repair_candidate(&mut args)),
+            Some("demo-dhrp-repair-reservation") => Some(repair_reservation(&mut args)),
             Some("node-readiness-public-key") => Some(node_readiness_public_key(&mut args)),
             Some("verify-node-identity-backup") => Some(identity_backup::run_verify(&mut args)),
             Some("restore-node-identity-backup") => Some(identity_backup::run_restore(&mut args)),
@@ -263,6 +264,63 @@ fn attest_repair_candidate(mut args: impl Iterator<Item = std::ffi::OsString>)
         println!("Local write probe only; no persistent reservation.");
     }
     println!("Identity consent only; no storage or execution authority.");
+    Ok(())
+}
+
+
+#[cfg(any(windows, target_os = "linux"))]
+fn repair_reservation(mut args: impl Iterator<Item = std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+{
+    use replica_readiness::repair_candidate::{decode, Challenge, LEN, reservation};
+    let usage = "demo-dhrp-repair-reservation init|reserve|sweep <existing-lab-instance> --expect-peer-id <trusted-peer> [<challenge-hex> --expect-challenge <hash> --record-length <bytes>]";
+    let mode = args.next().ok_or(usage)?;
+    let (instance, expected) = replica_lab_identity::take_pin(&mut args)?;
+    let input = match mode.to_str() {
+        Some("init" | "sweep") => None,
+        Some("reserve") => {
+            let encoded = decode::<LEN>(&args.next().ok_or(usage)?)?;
+            if args.next().as_deref() != Some(OsStr::new("--expect-challenge")) {
+                return Err(usage.into());
+            }
+            let pin = decode::<32>(&args.next().ok_or(usage)?)?;
+            if args.next().as_deref() != Some(OsStr::new("--record-length")) {
+                return Err(usage.into());
+            }
+            let length = args.next().and_then(|v| v.into_string().ok())
+                .ok_or(usage)?.parse::<u32>()?;
+            let challenge = Challenge::parse(encoded, replica_lab::clock()?)?;
+            if challenge.hash() != pin || challenge.peer()? != expected {
+                return Err("reservation challenge differs from independent pin or node".into());
+            }
+            Some((challenge, length))
+        }
+        _ => return Err(usage.into()),
+    };
+    if args.next().is_some() { return Err(usage.into()); }
+
+    let (key, _identity_lock) = replica_lab_identity::load(&instance, &expected)?;
+    let directory = host_offer_store::node_state_directory()?
+        .join(format!("node-{instance}")).join("repair-reservation");
+    match mode.to_str() {
+        Some("init") => {
+            reservation::initialize(&directory)?;
+            println!("Initialized dedicated private reservation directory.");
+        }
+        Some("sweep") => {
+            let live = reservation::sweep(&directory, &expected, replica_lab::clock()?)?;
+            println!("{}", if live { "Live reservation retained." } else { "Reservation slot empty." });
+        }
+        Some("reserve") => {
+            let (challenge, length) = input.ok_or(usage)?;
+            let proof = reservation::reserve(&directory, &challenge, &key, length)?;
+            let consent = challenge.sign(&key, replica_lab::clock()?)?;
+            println!("Candidate consent signature: {}", hex::encode(consent));
+            println!("Candidate reservation proof: {}", hex::encode(proof));
+            println!("Local placeholder allocation only; no storage or execution authority.");
+        }
+        _ => return Err(usage.into()),
+    }
     Ok(())
 }
 
