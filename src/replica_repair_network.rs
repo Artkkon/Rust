@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_repair_rejects_truncated_then_stages_and_retries() {
+    async fn loopback_repair_rejects_wrong_pin_truncation_and_trailing_bytes_then_retries() {
         let base = crate::owner_file_access::private_test_dir();
         let dir = base.path().join("reservation");
         reservation::initialize(&dir).unwrap();
@@ -235,7 +235,7 @@ mod tests {
         let scope = Scope::new(ticket, source, [2;32], pin).unwrap();
         assert!(scope.peers(candidate, source).is_err());
         let mut first = None;
-        for truncate in [true, false, false] {
+        for mode in [0u8, 1, 2, 3, 3] {
             let listener = Listener::bind(&candidate_key, 0).await.unwrap();
             let port = listener.port;
             let scope_ref = &scope;
@@ -249,12 +249,22 @@ mod tests {
             };
             let client = async {
                 transport::dial(&source_key, port, candidate).await?.exchange_protocol(PROTOCOL, |mut s, remote, local| async move {
-                    if truncate {
+                    if mode < 3 {
                         s.write_all(BEGIN).await?;
-                        s.write_all(&scope_ref.pin).await?;
+                        let mut pin = scope_ref.pin;
+                        if mode == 0 { pin[0] ^= 1; }
+                        s.write_all(&pin).await?;
                         s.flush().await?;
-                        magic(&mut s, READY).await?;
-                        s.write_all(&data_ref[..data_ref.len()-1]).await?;
+                        if mode != 0 {
+                            magic(&mut s, READY).await?;
+                            if mode == 1 {
+                                s.write_all(&data_ref[..data_ref.len()-1]).await?;
+                            } else {
+                                s.write_all(data_ref).await?;
+                                s.write_all(END).await?;
+                                s.write_all(&[1]).await?;
+                            }
+                        }
                         s.close().await?;
                         return Ok([0;staging::RECEIPT_LEN]);
                     }
@@ -262,7 +272,7 @@ mod tests {
                 }).await
             };
             let (a,b) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server,client) }).await.unwrap();
-            if truncate {
+            if mode < 3 {
                 assert!(a.is_err());
                 assert!(dir.join("reservation.dhps").exists());
                 assert!(!dir.join("staged.dhpt").exists());
