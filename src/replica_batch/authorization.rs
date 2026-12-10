@@ -180,3 +180,43 @@ pub(crate) fn run(mut args:impl Iterator<Item=OsString>,create:bool)->Result<(),
     }
     Ok(())
 }
+
+/// Issue or verify a pre-transfer challenge only after revalidating DHPA
+/// against the current owner pins. No change to either journal.
+pub(crate) fn candidate(mut args: impl Iterator<Item = OsString>, create: bool)
+    -> Result<(), &'static str>
+{
+    use crate::replica_readiness::repair_candidate::{decode, Challenge, LEN};
+    let request = Request::parse(&mut args)?;
+    let file = PathBuf::from(field(&mut args, "--authorization")?);
+    let response = if create {
+        None
+    } else {
+        Some((
+            decode::<LEN>(&field(&mut args, "--challenge")?)?,
+            digest(&mut args, "--expect-challenge")?,
+            decode::<64>(&field(&mut args, "--candidate-signature")?)?,
+        ))
+    };
+    if args.next().is_some() { return Err("unexpected candidate challenge arguments"); }
+    let bytes = read_saved(&file, HEADER + MAX_DRAFT + SIGS)?;
+    let draft = request.check()?;
+    let state = request.current(&draft)?;
+    let now = crate::replica_lab::clock()?;
+    verify(&draft, &state, request.device, &bytes, now)?;
+    // Framing and time were verified above; use exact signed DHPA bytes.
+    let issued = u64::from_be_bytes(bytes[38..46].try_into().unwrap());
+    let deadline = issued.checked_add(VALID_SECONDS).ok_or("authorization deadline overflow")?;
+    let authorization = *blake3::hash(&bytes).as_bytes();
+    if let Some((encoded, pin, signature)) = response {
+        let challenge = Challenge::parse(encoded, now)?;
+        challenge.check_context(&pin, &authorization, &draft.plan.candidate, issued, deadline, now)?;
+        challenge.verify(&signature, now)?;
+        println!("Candidate consent verified. No storage, admission or membership change.");
+    } else {
+        let challenge = Challenge::new(authorization, draft.plan.candidate, now, deadline)?;
+        println!("Candidate challenge: {}", hex::encode(challenge.bytes()));
+        println!("Retain independently: challenge BLAKE3 {}", hex::encode(challenge.hash()));
+    }
+    Ok(())
+}
