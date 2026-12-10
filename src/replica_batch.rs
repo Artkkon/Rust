@@ -283,6 +283,7 @@ struct RepairPlan {
     ticket_hash:[u8;32],
     policy:Policy,
     record:[u8;32],
+    record_len:u32,
     next_epoch:u32,
     members:Vec<crate::replica_membership::Member>,
 }
@@ -323,7 +324,7 @@ fn repair_draft(ticket:&MultiTicket,receipt:&[u8],operation:&[u8],grant:&[u8],
     members.sort_unstable_by_key(|m|m.peer.to_bytes());
     Ok(RepairPlan{source,remove,candidate,predecessor:membership,
         ticket_hash:*blake3::hash(ticket.text().as_bytes()).as_bytes(),policy:t.policy,
-        record:*record_pin,next_epoch,members})
+        record:*record_pin,record_len:t.approval.record_len,next_epoch,members})
 }
 
 mod repair;
