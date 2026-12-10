@@ -198,6 +198,15 @@ pub(crate) fn candidate(mut args: impl Iterator<Item = OsString>, create: bool)
             decode::<64>(&field(&mut args, "--candidate-signature")?)?,
         ))
     };
+    let capacity = match args.next() {
+        None => None,
+        Some(flag) if !create && flag == OsStr::new("--capacity-proof") => {
+            Some(decode::<{ crate::replica_readiness::repair_candidate::CAPACITY_LEN }>(
+                &args.next().ok_or("missing capacity proof")?,
+            )?)
+        }
+        Some(_) => return Err("unexpected candidate challenge arguments"),
+    };
     if args.next().is_some() { return Err("unexpected candidate challenge arguments"); }
     let bytes = read_saved(&file, HEADER + MAX_DRAFT + SIGS)?;
     let draft = request.check()?;
@@ -212,11 +221,18 @@ pub(crate) fn candidate(mut args: impl Iterator<Item = OsString>, create: bool)
         let challenge = Challenge::parse(encoded, now)?;
         challenge.check_context(&pin, &authorization, &draft.plan.candidate, issued, deadline, now)?;
         challenge.verify(&signature, now)?;
+        if let Some(proof) = capacity {
+            crate::replica_readiness::repair_candidate::verify_capacity(
+                &challenge, draft.plan.record_len, &proof, now,
+            )?;
+            println!("Candidate capacity claim verified for {} ciphertext bytes. No persistent reservation.", draft.plan.record_len);
+        }
         println!("Candidate consent verified. No storage, admission or membership change.");
     } else {
         let challenge = Challenge::new(authorization, draft.plan.candidate, now, deadline)?;
         println!("Candidate challenge: {}", hex::encode(challenge.bytes()));
         println!("Retain independently: challenge BLAKE3 {}", hex::encode(challenge.hash()));
+        println!("Required ciphertext bytes: {}", draft.plan.record_len);
     }
     Ok(())
 }
