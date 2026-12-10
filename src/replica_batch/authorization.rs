@@ -233,12 +233,18 @@ pub(crate) fn candidate(mut args: impl Iterator<Item = OsString>, create: bool)
             crate::replica_readiness::repair_candidate::verify_capacity(
                 &challenge, draft.plan.record_len, &proof, now,
             )?;
-            println!("Candidate capacity claim verified for {} ciphertext bytes. Capacity claim alone does not establish a reservation.", draft.plan.record_len);
+
         }
         if let Some(proof) = reservation {
             crate::replica_readiness::repair_candidate::reservation::verify(
                 &challenge, draft.plan.record_len, &proof, now,
             )?;
+
+        }
+        if capacity.is_some() {
+            println!("Candidate capacity claim verified for {} ciphertext bytes. Capacity claim alone does not establish a reservation.", draft.plan.record_len);
+        }
+        if reservation.is_some() {
             println!("Candidate reservation claim verified for {} ciphertext bytes. No storage or activation authority.", draft.plan.record_len);
         }
         println!("Candidate consent verified. No storage, admission or membership change.");
