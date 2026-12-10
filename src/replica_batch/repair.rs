@@ -149,10 +149,26 @@ impl DraftInputs {
 pub(super) fn check_state_location(&self, state:&std::path::Path) -> Result<(), &'static str> {
     let resolve = |path:&std::path::Path| std::fs::canonicalize(path).map_err(|_| "cannot resolve private repair paths");
     let state=resolve(state)?;
-    let source=self.evidence.first().ok_or(USAGE)?;
-    for path in [std::path::Path::new(source), &self.review.journal, &self.review.freshness] {
-        let input=resolve(path)?;
-        if input.starts_with(&state) || state.starts_with(&input) {
+    let source = resolve(std::path::Path::new(self.evidence.first().ok_or(USAGE)?))?;
+    let record = resolve(std::path::Path::new(self.evidence.get(3).ok_or(USAGE)?))?;
+    let membership = resolve(&self.review.membership)?;
+    let descriptor = resolve(&self.review.descriptor)?;
+    let journal = resolve(&self.review.journal)?;
+    let freshness = resolve(&self.review.freshness)?;
+    // The source is one of the target directories in a dedicated batch.
+    // Keep authorization publication outside the entire batch, not merely
+    // outside the selected source: another retained replica may be a sibling.
+    let batch = source.parent().ok_or("repair source has no batch parent")?;
+    for input in [
+        batch,
+        source.as_path(),
+        record.as_path(),
+        membership.as_path(),
+        descriptor.as_path(),
+        journal.as_path(),
+        freshness.as_path(),
+    ] {
+        if input.starts_with(&state) || state.starts_with(input) {
             return Err("device state overlaps repair evidence or journal");
         }
     }
@@ -208,4 +224,40 @@ pub(super) fn diagnose(
             .map_err(|_| "cannot display repair draft")?;
     }
     Ok(())
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod location_tests {
+    use super::*;
+    use crate::owner_file_access::init_private_directory;
+    use crate::replica_batch::tests::repair_diagnostics::{snapshot, Case};
+
+    #[test]
+    fn device_state_must_be_disjoint_from_entire_batch_and_pinned_evidence() {
+        let owner =
+            hex::decode(include_str!("../../tests/fixtures/dhti-v2.hex").trim()).unwrap();
+        let case = Case::with_owner(2, &owner, None, [1; 32]);
+        let root = case.dir.path();
+        let inputs = DraftInputs::parse(&mut case.args.iter().cloned()).unwrap();
+        inputs.check().unwrap();
+        let outside = root.join("independent-device-state");
+        init_private_directory(&outside).unwrap();
+        let before = snapshot(root);
+
+        assert!(inputs.check_state_location(&outside).is_ok());
+        for path in [
+            root.to_path_buf(),
+            root.join("batch"),
+            root.join("batch/replica-01"),
+            root.join("batch/replica-02"),
+            root.join("membership-log"),
+            root.join("freshness"),
+        ] {
+            assert_eq!(
+                inputs.check_state_location(&path),
+                Err("device state overlaps repair evidence or journal")
+            );
+        }
+        assert_eq!(snapshot(root), before);
+    }
 }
