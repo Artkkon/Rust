@@ -278,9 +278,22 @@ fn candidate_verification_rechecks_current_authorization_without_writes() {
         "--expect-challenge".into(), hex::encode(challenge.hash()).into(),
         "--candidate-signature".into(), hex::encode(proof).into(),
     ]);
+    let probe_dir = lab.case.dir.path().join("candidate-probe");
+    crate::owner_file_access::init_private_directory(&probe_dir).unwrap();
+    let capacity = crate::replica_readiness::repair_candidate::probe_and_sign(
+        &challenge, &key, &probe_dir, draft.plan.record_len,
+    ).unwrap();
     let before = snapshot(lab.case.dir.path());
     candidate(args.clone().into_iter(), false).unwrap();
     candidate(args.clone().into_iter(), false).unwrap();
+    let mut with_capacity = args.clone();
+    with_capacity.extend(["--capacity-proof".into(), hex::encode(capacity).into()]);
+    candidate(with_capacity.clone().into_iter(), false).unwrap();
+    let mut damaged = capacity;
+    damaged[38] ^= 1;
+    let last = with_capacity.len() - 1;
+    with_capacity[last] = hex::encode(damaged).into();
+    assert!(candidate(with_capacity.into_iter(), false).is_err());
     let mut bad = args.clone();
     let i = bad.iter().position(|v| v == "--expect-challenge").unwrap();
     bad[i+1] = hex::encode([0; 32]).into();
