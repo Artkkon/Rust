@@ -256,3 +256,51 @@ pub(crate) fn candidate(mut args: impl Iterator<Item = OsString>, create: bool)
     }
     Ok(())
 }
+
+/// Manual ciphertext handoff: only the owner reconstructs current DHPA and
+/// independently communicates the resulting ticket pin. No tenant secrets or
+/// private DHPA are disclosed to the candidate.
+pub(crate) fn transfer(mut args: impl Iterator<Item = OsString>, create: bool)
+    -> Result<(), &'static str>
+{
+    use crate::replica_readiness::repair_candidate::{decode, Challenge, LEN, reservation, reservation::staging};
+    let request = Request::parse(&mut args)?;
+    let file = PathBuf::from(field(&mut args, "--authorization")?);
+    let encoded = decode::<LEN>(&field(&mut args, "--challenge")?)?;
+    let pin = digest(&mut args, "--expect-challenge")?;
+    let consent = decode::<64>(&field(&mut args, "--candidate-signature")?)?;
+    let reserve = decode::<{ reservation::PROOF_LEN }>(&field(&mut args, "--reservation-proof")?)?;
+    let response = if create { None } else {
+        Some((
+            digest(&mut args, "--expect-ticket")?,
+            decode::<{ staging::RECEIPT_LEN }>(&field(&mut args, "--staging-receipt")?)?,
+        ))
+    };
+    if args.next().is_some() { return Err("unexpected repair staging arguments"); }
+
+    let bytes = read_saved(&file, HEADER + MAX_DRAFT + SIGS)?;
+    let draft = request.check()?;
+    let state = request.current(&draft)?;
+    let now = crate::replica_lab::clock()?;
+    verify(&draft, &state, request.device, &bytes, now)?;
+    let issued = u64::from_be_bytes(bytes[38..46].try_into().unwrap());
+    let deadline = issued.checked_add(VALID_SECONDS).ok_or("authorization deadline overflow")?;
+    let authorization = *blake3::hash(&bytes).as_bytes();
+    let challenge = Challenge::parse(encoded, now)?;
+    challenge.check_context(&pin, &authorization, &draft.plan.candidate, issued, deadline, now)?;
+    challenge.verify(&consent, now)?;
+    let ticket = staging::Ticket::new(
+        &challenge, &reserve, draft.plan.record, draft.plan.record_len, now,
+    )?;
+    if let Some((ticket_pin, receipt)) = response {
+        if ticket.hash() != ticket_pin { return Err("staging ticket differs from independently retained pin"); }
+        staging::verify_receipt(&ticket, &receipt, crate::replica_lab::clock()?)?;
+        println!("Candidate staging receipt verified. No membership transition applied.");
+    } else {
+        // Recheck the deadline before returning a ticket.
+        staging::Ticket::parse(*ticket.bytes(), &ticket.hash(), crate::replica_lab::clock()?)?;
+        println!("Repair staging ticket: {}", hex::encode(ticket.bytes()));
+        println!("Retain independently: staging ticket BLAKE3 {}", hex::encode(ticket.hash()));
+    }
+    Ok(())
+}
