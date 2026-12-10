@@ -283,8 +283,26 @@ fn candidate_verification_rechecks_current_authorization_without_writes() {
     let capacity = crate::replica_readiness::repair_candidate::probe_and_sign(
         &challenge, &key, &probe_dir, draft.plan.record_len,
     ).unwrap();
+    let reservation_dir = lab.case.dir.path().join("candidate-reservation");
+    use crate::replica_readiness::repair_candidate::reservation;
+    reservation::initialize(&reservation_dir).unwrap();
+    let reservation = reservation::reserve(&reservation_dir, &challenge, &key, draft.plan.record_len).unwrap();
     let before = snapshot(lab.case.dir.path());
     candidate(args.clone().into_iter(), false).unwrap();
+    let mut with_reservation = args.clone();
+    with_reservation.extend(["--reservation-proof".into(), hex::encode(reservation).into()]);
+    candidate(with_reservation.clone().into_iter(), false).unwrap();
+    let mut both = with_reservation.clone();
+    both.extend(["--capacity-proof".into(), hex::encode(capacity).into()]);
+    candidate(both.into_iter(), false).unwrap();
+    let mut duplicate = with_reservation.clone();
+    duplicate.extend(["--reservation-proof".into(), hex::encode(reservation).into()]);
+    assert!(candidate(duplicate.into_iter(), false).is_err());
+    let mut damaged_reservation = reservation;
+    damaged_reservation[38] ^= 1;
+    let last = with_reservation.len() - 1;
+    with_reservation[last] = hex::encode(damaged_reservation).into();
+    assert!(candidate(with_reservation.into_iter(), false).is_err());
     candidate(args.clone().into_iter(), false).unwrap();
     let mut with_capacity = args.clone();
     with_capacity.extend(["--capacity-proof".into(), hex::encode(capacity).into()]);
@@ -309,6 +327,7 @@ fn candidate_verification_rechecks_current_authorization_without_writes() {
     let state = lab.request.current(&draft).unwrap();
     state.revoke(&lab.owner, lab.request.device, &lab.phrase, &lab.pass).unwrap();
     let after_revoke = snapshot(lab.case.dir.path());
+    args.extend(["--reservation-proof".into(), hex::encode(reservation).into()]);
     assert!(candidate(args.into_iter(), false).is_err());
     assert_eq!(snapshot(lab.case.dir.path()), after_revoke);
 }
