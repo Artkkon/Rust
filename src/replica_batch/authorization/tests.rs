@@ -287,7 +287,32 @@ fn candidate_verification_rechecks_current_authorization_without_writes() {
     use crate::replica_readiness::repair_candidate::reservation;
     reservation::initialize(&reservation_dir).unwrap();
     let reservation = reservation::reserve(&reservation_dir, &challenge, &key, draft.plan.record_len).unwrap();
+    use crate::replica_readiness::repair_candidate::reservation::staging;
+    let ticket = staging::Ticket::new(
+        &challenge, &reservation, draft.plan.record, draft.plan.record_len,
+        crate::replica_lab::clock().unwrap(),
+    ).unwrap();
+    let mut transfer_args = args.clone();
+    transfer_args.extend(["--reservation-proof".into(), hex::encode(reservation).into()]);
+    let before_transfer = snapshot(lab.case.dir.path());
+    transfer(transfer_args.clone().into_iter(), true).unwrap();
+    assert_eq!(snapshot(lab.case.dir.path()), before_transfer);
+    let receipt = staging::stage(
+        &reservation_dir, &ticket, &key, &lab.case.dir.path().join("record.dhdr"),
+    ).unwrap();
+    let mut verify_transfer = transfer_args.clone();
+    verify_transfer.extend([
+        "--expect-ticket".into(), hex::encode(ticket.hash()).into(),
+        "--staging-receipt".into(), hex::encode(receipt).into(),
+    ]);
     let before = snapshot(lab.case.dir.path());
+    transfer(verify_transfer.clone().into_iter(), false).unwrap();
+    let mut bad = verify_transfer.clone();
+    let last = bad.len() - 1;
+    let mut wrong_receipt = receipt;
+    wrong_receipt[0] ^= 1;
+    bad[last] = hex::encode(wrong_receipt).into();
+    assert!(transfer(bad.into_iter(), false).is_err());
     candidate(args.clone().into_iter(), false).unwrap();
     let mut with_reservation = args.clone();
     with_reservation.extend(["--reservation-proof".into(), hex::encode(reservation).into()]);
@@ -329,5 +354,6 @@ fn candidate_verification_rechecks_current_authorization_without_writes() {
     let after_revoke = snapshot(lab.case.dir.path());
     args.extend(["--reservation-proof".into(), hex::encode(reservation).into()]);
     assert!(candidate(args.into_iter(), false).is_err());
+    assert!(transfer(verify_transfer.into_iter(), false).is_err());
     assert_eq!(snapshot(lab.case.dir.path()), after_revoke);
 }
