@@ -184,6 +184,27 @@ pub(super) fn export_latest(root:&Path, genesis:&Head, membership:&VerifiedMembe
     Ok(())
 }
 
+/// Laboratory network repair source snapshot. The caller must first check
+/// the exact owner-pinned handoff and original multi-ticket, protected local
+/// identity and intended recipient. This does not grant remote fetch access.
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn repair_snapshot(root:&Path, ticket:&crate::replica_lab::MultiTicket)
+    -> Result<Vec<u8>, &'static str>
+{
+    let a = ticket.fields().approval;
+    let (membership, genesis) = ticket.verified()?;
+    let _lock = lock(root, &genesis)?;
+    let loaded = load_locked(root, &genesis, &membership, &a.operation_hash, true)?;
+    let payload = loaded.payload.ok_or("no verified repair source payload")?;
+    if loaded.head.sequence() != a.sequence || payload.sender != a.sender
+        || payload.permission != a.permission || payload.grant_hash != a.grant_hash
+        || payload.bytes.len() != a.record_len as usize
+        || blake3::hash(&payload.bytes).as_bytes() != &a.record_hash {
+        return Err("repair source journal differs from original approved transfer");
+    }
+    Ok(payload.bytes)
+}
+
 /// Return an owned snapshot at the independently pinned current head. Keep
 /// the same lock through replay, scope validation and the final expiry check.
 pub(super) fn fetch_authorized(root: &Path, genesis: &Head, membership: &VerifiedMembership,
