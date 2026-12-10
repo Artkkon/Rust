@@ -313,6 +313,17 @@ impl TenantRecoveryBundleV2 {
         }
         Ok(seed)
     }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn sign_repair_device_event(
+        &self, phrase: &RecoveryPhrase, passphrase: &RecoveryPassphrase,
+        event: &crate::repair_device_state::Event,
+    ) -> Result<[u8;64], &'static str> {
+        let message = event.message(self)?;
+        let seed = self.checked_seed(phrase, passphrase)?;
+        let root = derive_root_signing_key(seed.as_bytes(), self.tenant_slot)?;
+        Ok(root.sign(&message).to_bytes())
+    }
 }
 
 /// Workload authority signing handle. The key stays private to this type and

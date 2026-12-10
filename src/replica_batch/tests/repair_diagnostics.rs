@@ -12,24 +12,29 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-struct Case {
-    dir: PrivateTestDir,
+pub(in crate::replica_batch) struct Case {
+    pub(in crate::replica_batch) dir: PrivateTestDir,
     batch: Fixture,
-    args: Vec<OsString>,
+    pub(in crate::replica_batch) args: Vec<OsString>,
     candidate: PeerId,
     checkpoint: KeyCheckpoint,
 }
 
 impl Case {
     fn new(count: usize) -> Self {
-        let dir = private_test_dir();
-        let root = dir.path();
         let owner =
             hex::decode(include_str!("../../../tests/fixtures/dhti-v2.hex").trim()).unwrap();
-        let descriptor = TenantRecoveryBundleV2::from_bytes(&owner).unwrap();
-        publish_new_private(&root.join("owner.dhti"), &owner).unwrap();
+        Self::with_owner(count, &owner, None, [1;32])
+    }
+
+    pub(in crate::replica_batch) fn with_owner(count:usize, owner:&[u8], authority:Option<SigningKey>, workload:[u8;32]) -> Self {
+        let dir = private_test_dir();
+        let root = dir.path();
+        let descriptor = TenantRecoveryBundleV2::from_bytes(owner).unwrap();
+        publish_new_private(&root.join("owner.dhti"), owner).unwrap();
         let mut batch = Fixture::new(count);
-        let ctx = batch.membership.context();
+        if let Some(key)=authority {batch.key=key;}
+        let ctx = Context { workload, ..batch.membership.context() };
         let id = WorkloadId::from_bytes(ctx.workload);
         let mut members = batch.membership.members().to_vec();
         members
@@ -134,7 +139,7 @@ impl Case {
 
 // Compare the entire owner fixture including receipts, both journals, empty
 // directories and the original ciphertext on every success and rejection.
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub(in crate::replica_batch) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut files = BTreeMap::new();
     for entry in std::fs::read_dir(root).unwrap() {
         let path = entry.unwrap().path();

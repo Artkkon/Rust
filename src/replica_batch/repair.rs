@@ -57,7 +57,7 @@ struct Review {
 }
 
 impl Review {
-    fn draft(&self, plan: &RepairPlan) -> Result<String, &'static str> {
+    fn draft(&self, plan: &RepairPlan, owner: &crate::tenant_identity_recovery::TenantRecoveryBundleV2) -> Result<String, &'static str> {
         if plan.pin().as_bytes() != &self.plan {
             return Err("replacement differs from independently reviewed repair plan");
         }
@@ -78,7 +78,6 @@ impl Review {
             return Err("weak candidate key");
         }
 
-        let owner = crate::owner_vault::load_descriptor(&self.descriptor, &self.fingerprint)?;
         let ctx = plan.predecessor.context();
         let checkpoint = KeyCheckpoint::require_current(
             &self.freshness,
@@ -134,21 +133,58 @@ pub(crate) fn run_repair_draft(args: impl Iterator<Item = OsString>) -> Result<(
     diagnose(args, std::io::stdout().lock())
 }
 
+pub(super) struct DraftInputs {
+    evidence: Vec<OsString>,
+    review: Review,
+}
+
+pub(super) struct CheckedDraft {
+    pub(super) owner: crate::tenant_identity_recovery::TenantRecoveryBundleV2,
+    pub(super) plan: RepairPlan,
+    pub(super) text: String,
+}
+
+impl DraftInputs {
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn check_state_location(&self, state:&std::path::Path) -> Result<(), &'static str> {
+    let resolve = |path:&std::path::Path| std::fs::canonicalize(path).map_err(|_| "cannot resolve private repair paths");
+    let state=resolve(state)?;
+    let source=self.evidence.first().ok_or(USAGE)?;
+    for path in [std::path::Path::new(source), &self.review.journal, &self.review.freshness] {
+        let input=resolve(path)?;
+        if input.starts_with(&state) || state.starts_with(&input) {
+            return Err("device state overlaps repair evidence or journal");
+        }
+    }
+    Ok(())
+}
+pub(super) fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Self, &'static str> {
+    let evidence: Vec<_> = args.by_ref().take(PLAN_ARGS).collect();
+    let review = Review {
+        plan: digest(args, "--expect-plan")?,
+        membership: field(args, "--membership")?.into(),
+        journal: field(args, "--membership-journal")?.into(),
+        current_membership: digest(args, "--expect-current-membership")?,
+        descriptor: field(args, "--descriptor")?.into(),
+        fingerprint: digest(args, "--expect-fingerprint")?,
+        freshness: field(args, "--freshness")?.into(),
+        checkpoint: digest(args, "--expect-checkpoint-hash")?,
+    };
+    Ok(Self { evidence, review })
+}
+pub(super) fn check(&self) -> Result<CheckedDraft, &'static str> {
+    let plan = load_repair_plan(self.evidence.iter().cloned())?;
+    let owner = crate::owner_vault::load_descriptor(&self.review.descriptor, &self.review.fingerprint)?;
+    let text = self.review.draft(&plan, &owner)?;
+    Ok(CheckedDraft {owner, plan, text})
+}
+}
+
 pub(super) fn diagnose(
     mut args: impl Iterator<Item = OsString>,
     mut output: impl std::io::Write,
 ) -> Result<(), &'static str> {
-    let evidence: Vec<_> = args.by_ref().take(PLAN_ARGS).collect();
-    let review = Review {
-        plan: digest(&mut args, "--expect-plan")?,
-        membership: field(&mut args, "--membership")?.into(),
-        journal: field(&mut args, "--membership-journal")?.into(),
-        current_membership: digest(&mut args, "--expect-current-membership")?,
-        descriptor: field(&mut args, "--descriptor")?.into(),
-        fingerprint: digest(&mut args, "--expect-fingerprint")?,
-        freshness: field(&mut args, "--freshness")?.into(),
-        checkpoint: digest(&mut args, "--expect-checkpoint-hash")?,
-    };
+    let inputs = DraftInputs::parse(&mut args)?;
     let mut args = args.peekable();
     let verify = if args.peek().is_some() {
         Some(PathBuf::from(field(&mut args, "--verify")?))
@@ -158,7 +194,7 @@ pub(super) fn diagnose(
     if args.next().is_some() {
         return Err(USAGE);
     }
-    let draft = review.draft(&load_repair_plan(evidence.into_iter())?)?;
+    let draft = inputs.check()?.text;
     if let Some(path) = verify {
         if read_saved(&path, MAX_DRAFT)? != draft.as_bytes() {
             return Err("saved repair draft differs from verified reconstruction");

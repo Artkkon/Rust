@@ -70,6 +70,11 @@ fn seal(owner: &TenantRecoveryBundleV2, key: &SigningKey,
 /// Checks local custody and root enrollment only, not current revocation
 /// state, operation scope, or permission to operate on a workload.
 fn open(owner: &TenantRecoveryBundleV2, expected: &[u8;32], record: &[u8]) -> Result<(), &'static str> {
+    with_enrolled_key(owner, expected, record, |_, _| Ok(()))
+}
+
+fn with_enrolled_key<T>(owner: &TenantRecoveryBundleV2, expected: &[u8;32], record: &[u8],
+    operation: impl FnOnce(&SigningKey, DeviceAuthorization) -> Result<T,&'static str>) -> Result<T, &'static str> {
     owner.verify_integrity()?;
     if record.len() <= HEADER || record.len() > MAX_RECORD || !record.starts_with(MAGIC)
         || &record[6..22] != owner.fingerprint() || &record[22..54] != expected {
@@ -87,7 +92,19 @@ fn open(owner: &TenantRecoveryBundleV2, expected: &[u8;32], record: &[u8]) -> Re
     if &key.verifying_key().to_bytes() != expected { return Err("device seed does not match trusted public key"); }
     let authorization: DeviceAuthorization = serde_json::from_slice(&plaintext[32..])
         .map_err(|_| "invalid decrypted device authorization")?;
-    verify_authorization(owner, &key, &authorization)
+    drop(plaintext);
+    drop(seed);
+    verify_authorization(owner, &key, &authorization)?;
+    operation(&key, authorization)
+}
+
+pub(crate) fn sign_repair(intent: &crate::replica_batch::authorization::Intent<'_>, file: &Path)
+    -> Result<([u8;64], [u8;64]), &'static str> {
+    use ed25519_dalek::Signer;
+    with_enrolled_key(intent.owner(), intent.device(), &read_record(file)?, |key, enrollment| {
+        let cert = enrollment.enrollment_signature()?;
+        Ok((cert, key.sign(&intent.message(&cert)).to_bytes()))
+    })
 }
 
 fn read_record(path: &Path) -> Result<Vec<u8>, &'static str> {
@@ -98,7 +115,7 @@ fn read_record(path: &Path) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn publish(owner: &TenantRecoveryBundleV2, path: &Path, phrase: &RecoveryPhrase,
+pub(super) fn publish(owner: &TenantRecoveryBundleV2, path: &Path, phrase: &RecoveryPhrase,
     passphrase: &RecoveryPassphrase) -> Result<[u8;32], &'static str> {
     crate::ensure_destination_is_new(path)?;
     crate::owner_file_access::check_private_parent(path)?;

@@ -6,6 +6,10 @@ mod user_dpapi;
 mod user_secret_service;
 #[cfg(any(windows, target_os = "linux"))]
 mod owner_device;
+#[cfg(any(windows, target_os = "linux"))]
+mod repair_device_state;
+#[cfg(any(windows, target_os = "linux"))]
+mod process_lock;
 mod owner_vault;
 mod owner_key_registry;
 mod owner_rotation;
@@ -238,6 +242,12 @@ fn run() -> Result<(), &'static str> {
         Some("demo-dhrp-multi-verify") => return replica_batch::run_verify_saved(args),
         Some("demo-dhrp-repair-plan") => return replica_batch::run_repair_plan(args),
         Some("demo-dhrp-repair-draft") => return replica_batch::run_repair_draft(args),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-device-state") => return repair_device_state::run(args),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-authorize") => return replica_batch::authorization::run(args, true),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-verify-authorization") => return replica_batch::authorization::run(args, false),
         Some("demo-dhrf-fetch") => return demo_payload_owner::run_fetch(args),
         Some("demo-dhrf-multi-fetch") => return demo_payload_owner::run_multi_fetch(args),
         Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),

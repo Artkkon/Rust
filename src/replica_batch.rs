@@ -327,6 +327,8 @@ fn repair_draft(ticket:&MultiTicket,receipt:&[u8],operation:&[u8],grant:&[u8],
 }
 
 mod repair;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod authorization;
 pub(super) use repair::run_repair_draft;
 
 fn load_repair_plan(mut args:impl Iterator<Item=OsString>)->Result<RepairPlan,&'static str>{
@@ -377,7 +379,7 @@ pub(super) fn run_repair_plan(args:impl Iterator<Item=OsString>)->Result<(),&'st
 
 #[cfg(test)]
 mod tests {
-    mod repair_diagnostics;
+    pub(super) mod repair_diagnostics;
     use super::*;
     use crate::{dhdr_format, replica_grant, replica_membership::{self, Context, Member},
         replica_operation::Transfer};

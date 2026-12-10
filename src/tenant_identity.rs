@@ -107,6 +107,10 @@ impl DeviceAuthorization {
         &self.device_signing_public_key
     }
 
+    pub(crate) fn enrollment_signature(&self) -> Result<[u8;64], &'static str> {
+        self.root_signature.as_slice().try_into().map_err(|_| "invalid enrollment signature length")
+    }
+
     /// Verify enrollment against a previously verified owner descriptor.
     /// This confirms root enrollment only; revocation freshness and
     /// workload-scoped permissions are enforced by later protocol stages.
