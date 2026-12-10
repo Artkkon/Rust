@@ -689,6 +689,65 @@ fencing, restart integration and activation remain separate work.
 Windows/Linux compilation and physical verification of this stage remain
 pending.
 
+### Direct repair network handoff (one-shot LAN laboratory)
+
+The owner runs the same `demo-dhrp-repair-transfer-ticket` command as above.
+In addition to DHPT and its independent pin, the command prints the retained
+source PeerId, original source multi-ticket hash and a domain-separated
+network handoff BLAKE3 pin. This commits to the exact DHPT (including the
+candidate, reservation and ciphertext), original source ticket and retained
+source identity. Both operators must obtain and compare these values from
+the trusted owner out of band. The hash is not an owner signature or a
+self-authenticating network grant. Do not accept a pin from a remote session.
+
+Use existing protected laboratory identities only. On the candidate:
+
+```text
+rust demo-dhrp-repair-network receive <candidate-instance> --expect-peer-id <candidate-peer> --source-peer <source-peer> --source-ticket-hash <original-source-ticket-hash> --ticket <DHPT-hex> --expect-ticket <independent-DHPT-hash> --expect-network <independent-network-hash> --port <port> [--lan-ip <candidate-private-ip> --source-ip <source-private-ip>]
+```
+
+On the retained source:
+
+```text
+rust demo-dhrp-repair-network send <source-instance> --expect-peer-id <source-peer> --source-peer <source-peer> --source-ticket-hash <original-source-ticket-hash> --ticket <DHPT-hex> --expect-ticket <independent-DHPT-hash> --expect-network <independent-network-hash> --port <port> --journal <private-original-source-journal> [--candidate-ip <candidate-private-ip>]
+```
+
+The source prompts for its original multi-replica ticket and independent
+ticket hash, checks them against the handoff, replays the locked journal
+at the exact original committed head and reads the matching ciphertext.
+No export or journal modification is performed. The source checks the
+candidate's Noise PeerId before sending data. The candidate accepts one
+connection from the approved source IP and Noise PeerId, checks the exact
+network pin and live reserved slot before READY, accepts only the bounded
+DHDR length, explicit END and EOF, and rechecks the approved data and live
+reservation before publication. The existing immutable staging and signed
+receipt recovery path is reused. The source verifies the DHPR response
+and EOF. Replaying a successful live handoff returns the existing receipt,
+not another allocation. If response delivery fails, recover the original
+receipt with the local staging recovery command. A failed transfer before
+publication must not release the reserved slot.
+
+The default is loopback; opt-in LAN uses literal RFC1918 IPv4 addresses
+and a single explicit nonzero port. No public listener or daemon RPC is
+registered. Both commands require independent local approval, matching
+clock and a live challenge; use the existing protected identity and
+reservation locks. The source exchange has a 40-second outer timeout and
+the receiver a 60-second outer timeout; challenge expiry may be earlier.
+Blocking filesystem operations are not interrupted by those timeouts.
+No resume of partial bytes is supported: retry the exact live handoff
+or reconcile a committed stage, never automatically extend authorization.
+The extra space requirement of staging still applies.
+
+Owner verification uses `demo-dhrp-repair-verify-staging` unchanged.
+DHPR proves only the candidate's signed statement about the staged DHPT,
+not the transport path, live retention or a distributed commit. The
+owner need not relay the ciphertext during this manual network exchange,
+but ticket preparation still requires the verified ciphertext locally.
+Remote independently signed authorization, revocation delivery during an
+active exchange, fresh post-storage proof, activation and production
+routing are not implemented. No new dependencies are added. Compilation,
+loopback tests and physical LAN validation of this revision are pending.
+
 ### Experimental owner data staging
 
 `stage-rotation-data` uses the arguments of `verify-prepared-rotation`, followed in order by `--data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>`. The exact source and prepared package hashes must be independently trusted. Only DHDR v1 records are accepted; the legacy SealedWorkload format is not supported or converted. The local payload commands above can create DHDR payload records; there is still no deployment/import CLI. This stage re-encrypts one bounded record (maximum 16 MiB plaintext) in the owner process, validates the result, exclusively publishes a new ciphertext file and prints its hash. The current key, registry, source ciphertext and replica state are never modified. No activation, deployment, full dataset migration, or automatic freshness is implemented. Plaintext exists in owner process memory during staging; no claim of complete memory isolation is made.
