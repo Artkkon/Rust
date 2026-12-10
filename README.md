@@ -499,6 +499,52 @@ and current state. Do not use a consent signature as evidence that the node
 is online at a particular network address. No new dependencies are added;
 compilation and physical verification of this stage remain pending.
 
+### Candidate capacity and private write probe (laboratory)
+
+The owner challenge command also prints the verified DHDR ciphertext length.
+The candidate may extend the consent command with:
+
+```text
+--probe-directory <existing-empty-private-directory> --record-length <required-ciphertext-bytes>
+```
+
+Choose a dedicated empty directory on the intended storage volume, not an
+identity, journal or workload directory. The node checks its existing
+protected identity and challenge pin before probing. The directory must pass
+the normal platform private-path checks. Free bytes available to the caller
+are queried on that filesystem (Linux fstatvfs, Windows GetDiskFreeSpaceExW).
+The probe requires at least twice the requested length initially; it writes
+random bytes of the exact requested length using the existing exclusive
+synced publisher, reads them back, checks remaining space and removes only
+its newly published file. Length is bounded by the existing DHDR v1 limit
+(approximately 16 MiB). No tenant data, key or grant is used. Do not run
+concurrent writers in the probe directory. If interrupted or cleanup fails,
+inspect any leftover probe or pending files manually; no automatic deletion
+of existing files is performed.
+
+On success the candidate prints the usual consent signature and a separate
+DHCP capacity proof. Append the following to the owner's candidate
+verification command:
+
+```text
+--capacity-proof <candidate-capacity-proof-hex>
+```
+
+The owner rechecks current DHPA, challenge and consent as before, and verifies
+the signed claim against the exact ciphertext length from the verified
+historical transfer evidence, challenge hash, observation time and candidate
+identity. A supplied invalid proof fails closed. Omitting it verifies consent
+only. Old consent formats remain unchanged.
+
+This is a signed local observation, not remote proof of honest hardware or
+storage behavior, and not a persistent reservation. Space can be consumed
+after the probe; the actual transfer must recheck capacity. No persistent
+allocation or automatic expiry cleanup, transfer, admission, activation,
+key release or durability guarantee is implemented here. Future reservation
+must be bound to the transfer's authorization, atomically accounted for and
+safely released or reconciled after expiry and restart. Windows/Linux
+compilation and physical validation of this stage remain pending.
+
 ### Experimental owner data staging
 
 `stage-rotation-data` uses the arguments of `verify-prepared-rotation`, followed in order by `--data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>`. The exact source and prepared package hashes must be independently trusted. Only DHDR v1 records are accepted; the legacy SealedWorkload format is not supported or converted. The local payload commands above can create DHDR payload records; there is still no deployment/import CLI. This stage re-encrypts one bounded record (maximum 16 MiB plaintext) in the owner process, validates the result, exclusively publishes a new ciphertext file and prints its hash. The current key, registry, source ciphertext and replica state are never modified. No activation, deployment, full dataset migration, or automatic freshness is implemented. Plaintext exists in owner process memory during staging; no claim of complete memory isolation is made.
