@@ -253,7 +253,7 @@ fn candidate_verification_rechecks_current_authorization_without_writes() {
     let i = args.iter().position(|v| v == "--expect-plan").unwrap();
     args[i+1] = plan.pin().to_string().into();
     lab.request.inputs = DraftInputs::parse(&mut args.iter().cloned()).unwrap();
-    let draft = lab.request.check().unwrap();
+    let draft = lab.request.inputs.check().unwrap();
     lab.request.saved = lab.case.dir.path().join("candidate-draft.txt");
     lab.request.draft_pin = *blake3::hash(draft.text.as_bytes()).as_bytes();
     publish_new_private(&lab.request.saved, draft.text.as_bytes()).unwrap();
