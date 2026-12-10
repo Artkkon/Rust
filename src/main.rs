@@ -221,7 +221,7 @@ fn attest_repair_candidate(mut args: impl Iterator<Item = std::ffi::OsString>)
     -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 {
     use replica_readiness::repair_candidate::{decode, Challenge, LEN};
-    let usage = "demo-dhrp-repair-candidate-consent <existing-lab-instance> --expect-peer-id <trusted-peer> <challenge-hex> --expect-challenge <hash>";
+    let usage = "demo-dhrp-repair-candidate-consent <existing-lab-instance> --expect-peer-id <trusted-peer> <challenge-hex> --expect-challenge <hash> [--probe-directory <empty-private-dir> --record-length <bytes>]";
     let instance = args.next().and_then(|v| v.into_string().ok()).ok_or(usage)?;
     if args.next().as_deref() != Some(OsStr::new("--expect-peer-id")) {
         return Err(usage.into());
@@ -233,15 +233,35 @@ fn attest_repair_candidate(mut args: impl Iterator<Item = std::ffi::OsString>)
         return Err(usage.into());
     }
     let pin = decode::<32>(&args.next().ok_or(usage)?)?;
-    if args.next().is_some() { return Err(usage.into()); }
+    let probe = match args.next() {
+        None => None,
+        Some(flag) if flag == OsStr::new("--probe-directory") => {
+            let directory = std::path::PathBuf::from(args.next().ok_or(usage)?);
+            if args.next().as_deref() != Some(OsStr::new("--record-length")) {
+                return Err(usage.into());
+            }
+            let length = args.next().and_then(|v| v.into_string().ok())
+                .ok_or(usage)?.parse::<u32>()?;
+            if args.next().is_some() { return Err(usage.into()); }
+            Some((directory, length))
+        }
+        Some(_) => return Err(usage.into()),
+    };
     let challenge = Challenge::parse(encoded, replica_lab::clock()?)?;
     if challenge.hash() != pin || challenge.peer()? != expected {
         return Err("challenge differs from independently trusted pin or node".into());
     }
     // Existing protected laboratory identity only; no generation or fallback.
     let (key, _lock) = replica_lab_identity::load(&instance, &expected)?;
+    let capacity = if let Some((directory, length)) = probe {
+        Some(replica_readiness::repair_candidate::probe_and_sign(&challenge, &key, &directory, length)?)
+    } else { None };
     let signature = challenge.sign(&key, replica_lab::clock()?)?;
     println!("Candidate consent signature: {}", hex::encode(signature));
+    if let Some(proof) = capacity {
+        println!("Candidate capacity proof: {}", hex::encode(proof));
+        println!("Local write probe only; no persistent reservation.");
+    }
     println!("Identity consent only; no storage or execution authority.");
     Ok(())
 }
