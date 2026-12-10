@@ -442,6 +442,63 @@ transaction and automatic repair are not implemented. Windows and Linux
 compilation, full test results and real Linux device custody remain to be
 verified for this WIP revision.
 
+### Pre-transfer candidate consent for replica repair (laboratory)
+
+This step is deliberately separate from post-storage DHRQ/DHRA readiness.
+It verifies possession of the nominated existing node's Ed25519 key and a
+signed statement of consent for one reviewed DHPA; it does not demonstrate
+available disk space, reservation, admission, live transport, storage,
+retention or independent physical operation.
+
+Owner: use the same arguments as `demo-dhrp-repair-verify-authorization`
+(including `--authorization <private-DHPA-file>`):
+
+```text
+dh-owner demo-dhrp-repair-challenge <verify-authorization-arguments>
+```
+
+This revalidates the draft, current pins, device revocation state and DHPA,
+then prints the fixed-length DHPC challenge hex and its BLAKE3 hash.
+Retain that exact hash independently. The challenge contains an opaque
+commitment to the exact DHPA bytes, candidate Ed25519 public key, random
+nonce, issuance time and deadline; it does not contain the tenant ID,
+ciphertext, DEK, recovery phrase or a storage grant.
+
+Candidate: independently confirm the challenge hash and the expected
+protected laboratory PeerId, then explicitly run:
+
+```text
+rust demo-dhrp-repair-candidate-consent <existing-lab-instance> --expect-peer-id <trusted-peer> <challenge-hex> --expect-challenge <trusted-challenge-hash>
+```
+
+The existing laboratory identity loader is reused (DPAPI on Windows,
+bound systemd credentials on Linux); no new identity or raw fallback is
+created by this command. The laboratory lock is held during signing
+(and its persistent marker may be provisioned). The output is a
+domain-separated Ed25519 signature as hex. Do not share the owner's
+private DHPA or draft merely to get this signature. This manual diagnostic
+requires a trusted out-of-band exchange of the challenge and pins.
+
+Owner: revalidate the same authorization and exact challenge and verify
+the candidate's response:
+
+```text
+dh-owner demo-dhrp-repair-verify-candidate <verify-authorization-arguments> --challenge <challenge-hex> --expect-challenge <independent-hash> --candidate-signature <signature-hex>
+```
+
+The challenge is valid for at most 60 seconds and never beyond the DHPA's
+300-second deadline. Both parties require a trusted, sufficiently
+synchronized local clock. If expired, obtain a new current challenge
+(and a new authorization if required). A response to an old nonce cannot
+answer a different challenge. Repeating verification of the same
+unexpired proof is read-only and does not consume any permission.
+There is no network listener, automatic negotiation, capacity reservation,
+transfer, grant issuance, key release, membership transition or failover.
+A future activation transaction must separately enforce one-time consumption
+and current state. Do not use a consent signature as evidence that the node
+is online at a particular network address. No new dependencies are added;
+compilation and physical verification of this stage remain pending.
+
 ### Experimental owner data staging
 
 `stage-rotation-data` uses the arguments of `verify-prepared-rotation`, followed in order by `--data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>`. The exact source and prepared package hashes must be independently trusted. Only DHDR v1 records are accepted; the legacy SealedWorkload format is not supported or converted. The local payload commands above can create DHDR payload records; there is still no deployment/import CLI. This stage re-encrypts one bounded record (maximum 16 MiB plaintext) in the owner process, validates the result, exclusively publishes a new ciphertext file and prints its hash. The current key, registry, source ciphertext and replica state are never modified. No activation, deployment, full dataset migration, or automatic freshness is implemented. Plaintext exists in owner process memory during staging; no claim of complete memory isolation is made.
