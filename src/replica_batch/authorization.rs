@@ -301,6 +301,11 @@ pub(crate) fn transfer(mut args: impl Iterator<Item = OsString>, create: bool)
         staging::Ticket::parse(*ticket.bytes(), &ticket.hash(), crate::replica_lab::clock()?)?;
         println!("Repair staging ticket: {}", hex::encode(ticket.bytes()));
         println!("Retain independently: staging ticket BLAKE3 {}", hex::encode(ticket.hash()));
+        println!("Retained source PeerId: {}", draft.plan.source);
+        println!("Retained source original ticket BLAKE3: {}", hex::encode(draft.plan.ticket_hash));
+        println!("Retain independently: network handoff BLAKE3 {}", hex::encode(
+            ticket.network_pin(&draft.plan.source, &draft.plan.ticket_hash)?
+        ));
     }
     Ok(())
 }
