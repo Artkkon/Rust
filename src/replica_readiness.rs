@@ -1035,9 +1035,9 @@ pub(crate) mod repair_candidate {
                 const A: &[u8; 6] = b"DHRZ\0\x01";
                 const DOMAIN: &[u8] = b"DecentralHost/ReplicaRepair/fresh-staging-read/v1\0";
                 const TTL: u64 = 60;
-                const Q_LEN: usize = 6 + 32 * 4 + 16;
+                pub(crate) const Q_LEN: usize = 6 + 32 * 4 + 16;
                 const A_BODY: usize = 6 + 32 + 8;
-                const A_LEN: usize = A_BODY + 64;
+                pub(crate) const A_LEN: usize = A_BODY + 64;
                 const USAGE: &str = "expected --ticket <DHPT> --expect-ticket <hash> --receipt <DHPR> --expect-peer-id <peer> [--challenge <DHRY> --expect-challenge <hash> --response <DHRZ>]";
 
                 struct Request([u8; Q_LEN]);
@@ -1101,6 +1101,18 @@ pub(crate) mod repair_candidate {
                         ticket.challenge.key()?.verify_strict(&[DOMAIN, &response[..A_BODY]].concat(), &sig)
                             .map_err(|_| "invalid fresh readiness signature")
                     }
+                }
+
+                /// Return the verified observation and original deadline to the
+                /// owner-only transition preparation path. No renewal or grant.
+                pub(crate) fn verify_bound(ticket: &Ticket, receipt: &[u8; RECEIPT_LEN],
+                    challenge: [u8; Q_LEN], pin: &[u8; 32], response: &[u8; A_LEN], now: u64)
+                    -> Result<(u64,u64), &'static str>
+                {
+                    let request = Request::parse(challenge, pin, now)?;
+                    request.verify(ticket, receipt, response, now)?;
+                    Ok((u64::from_be_bytes(response[38..46].try_into().unwrap()),
+                        u64::from_be_bytes(challenge[142..150].try_into().unwrap())))
                 }
 
                 fn attest(directory: &Path, key: &Keypair, request: &Request, stage_pin: &[u8; 32], clock: impl Fn() -> Result<u64, &'static str>) -> Result<[u8; A_LEN], &'static str> {

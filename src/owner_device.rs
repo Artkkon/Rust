@@ -107,6 +107,15 @@ pub(crate) fn sign_repair(intent: &crate::replica_batch::authorization::Intent<'
     })
 }
 
+pub(crate) fn sign_transition_intent(intent: &crate::replica_batch::authorization::transition_intent::TransitionIntent<'_>, file: &Path)
+    -> Result<([u8;64], [u8;64]), &'static str> {
+    use ed25519_dalek::Signer;
+    with_enrolled_key(intent.owner(), intent.device(), &read_record(file)?, |key, enrollment| {
+        let cert = enrollment.enrollment_signature()?;
+        Ok((cert, key.sign(&intent.message(&cert)).to_bytes()))
+    })
+}
+
 fn read_record(path: &Path) -> Result<Vec<u8>, &'static str> {
     let file = crate::owner_file_access::open_regular(path, true)?;
     let mut bytes = Vec::new();

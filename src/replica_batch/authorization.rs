@@ -149,6 +149,8 @@ impl Request {
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod transition_intent;
+
 fn field(args:&mut impl Iterator<Item=OsString>, name:&str)->Result<OsString,&'static str>{
     if args.next().as_deref()!=Some(OsStr::new(name)){return Err(USAGE);}
     args.next().ok_or(USAGE)

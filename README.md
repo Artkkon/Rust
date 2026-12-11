@@ -779,6 +779,48 @@ membership, current owner authority, quorum, fencing or activation. The
 separate activation transaction must revalidate current authorization and
 consume an activation-specific intent. No old DHPA can be revived here.
 
+### Owner-local prepare-transition intent (laboratory)
+
+`demo-dhrp-repair-prepare-transition` and
+`demo-dhrp-repair-verify-transition-intent` take the same review, draft and
+current device-state arguments as `demo-dhrp-repair-authorize`, through
+`--expect-device`. Then supply these fields in order:
+
+```text
+--preparation <private-DHPA> --expect-preparation <independent-DHPA-hash>
+--ticket <DHPT-hex> --expect-ticket <independent-DHPT-hash>
+--receipt <DHPR-hex> --candidate-signature <original-DHPC-signature-hex>
+--challenge <DHRY-hex> --expect-challenge <independent-DHRY-hash>
+--response <DHRZ-hex>
+```
+
+Finish the prepare command with `--device-file <existing-device-custody>`;
+finish verification with `--intent <private-DHPI> --expect-intent <independent-DHPI-hash>`.
+Preparation requires a trusted interactive owner terminal and recovery
+credentials. Have all inputs ready before starting the fresh 60-second
+challenge. This is a new domain-separated DHPI v1 authorization signed by
+both the enrolled device and current predecessor replication authority.
+The canonical draft binds the exact proposed member list, roles and epochs.
+The historical DHPA is verified at the DHPR observation time, with original
+consent, exact candidate, record hash/length and reservation checked. Its
+expiry is never extended. For this conservative initial implementation the
+historical and current DHRV epoch, head and device must match exactly;
+changed revocation or checkpoint state fails closed. All trusted pins must
+come from independently retained owner evidence, not reconstructed trust
+from received bytes. Fresh DHRY/DHRZ is checked at the current time. DHPI
+binds the entire evidence chain, draft, tenant, predecessor, next epoch,
+current DHRV state, enrollment, random operation ID and deadline. It expires
+at the original DHRY deadline (never a new window). Signatures and evidence
+are rechecked before exclusive private publication in `device-state/issued`
+and readback; expiry during publication can leave retained but unusable
+evidence. Verification is read-only and repeatable while live. There is no
+single-use consumption, DHMT emission, membership append, grant, admission,
+TEE proof, consensus, fencing, activation or execution. A future transition
+transaction must recheck current authority and atomically consume its own
+operation; a DHPI alone does not permit that transition. Use quiescent owner
+membership/key journals, trusted clocks and uncompromised local custody.
+No automatic recovery from changed DHRV history is implemented.
+
 ### Experimental owner data staging
 
 `stage-rotation-data` uses the arguments of `verify-prepared-rotation`, followed in order by `--data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>`. The exact source and prepared package hashes must be independently trusted. Only DHDR v1 records are accepted; the legacy SealedWorkload format is not supported or converted. The local payload commands above can create DHDR payload records; there is still no deployment/import CLI. This stage re-encrypts one bounded record (maximum 16 MiB plaintext) in the owner process, validates the result, exclusively publishes a new ciphertext file and prints its hash. The current key, registry, source ciphertext and replica state are never modified. No activation, deployment, full dataset migration, or automatic freshness is implemented. Plaintext exists in owner process memory during staging; no claim of complete memory isolation is made.

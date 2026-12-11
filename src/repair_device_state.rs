@@ -124,6 +124,15 @@ impl State {
         Ok(path)
     }
 
+    pub(crate) fn publish_transition_intent(&self,id:&[u8;32],bytes:&[u8])->Result<PathBuf,&'static str>{
+        let path=self.root.join("issued").join(format!("{}.dhpi",hex::encode(id)));
+        publish_new_private(&path,bytes)?;
+        if crate::owner_data::read_private_bounded(&path,bytes.len())?.as_slice()!=bytes {
+            return Err("published transition intent differs; reconcile retained evidence");
+        }
+        Ok(path)
+    }
+
     pub(crate) fn revoke(self,owner:&Owner,device:[u8;32],phrase:&RecoveryPhrase,pass:&RecoveryPassphrase)->Result<[u8;32],&'static str>{
         self.require_active(owner,&device)?;
         Event{epoch:self.epoch.checked_add(1).ok_or("authorization epoch exhausted")?,previous:self.head,value:device}
