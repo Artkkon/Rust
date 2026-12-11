@@ -126,9 +126,30 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
             assert!(proposal::verify(&draft,&state,&checked,public,&archive,&bad,1003).is_err());
         }
         let predecessor=draft.plan.predecessor.hash();
+        let package_pin=*blake3::hash(&package).as_bytes();
         assert!(state.require_transition_proposal(predecessor,&package).is_err());
+        assert!(state.require_unused_transition_proposal(predecessor).is_ok());
+        assert!(proposal::audit(&draft,&state,public,&package,&package_pin,1060).is_err());
         let saved=state.publish_transition_proposal(predecessor,&package).unwrap();
         assert!(state.require_transition_proposal(predecessor,&package).is_ok());
+        assert!(state.require_unused_transition_proposal(predecessor).is_err());
+        let audit=proposal::audit(&draft,&state,public,&package,&package_pin,1060).unwrap();
+        assert_eq!((audit.id,audit.intent_issued,audit.deadline),([8;32],1002,1060));
+        assert!(proposal::audit(&draft,&state,public,&package,&package_pin,1059).is_err());
+        assert!(proposal::audit(&draft,&state,public,&package,&package_pin,1001).is_err());
+        assert!(proposal::audit(&draft,&state,public,&package,&[0;32],1060).is_err());
+        // All parsing uses the embedded archive; changing its size, content,
+        // the signed intent or either proposal signature must fail closed.
+        for index in [0,6,6+38,6+46,6+SIZE,6+SIZE+32,6+SIZE+64,
+            package.len()-129,package.len()-128,package.len()-1] {
+            let mut bad=package.clone();bad[index]^=1;
+            assert!(proposal::audit(&draft,&state,public,&bad,&package_pin,1060).is_err());
+            assert!(proposal::audit(&draft,&state,public,&bad,blake3::hash(&bad).as_bytes(),1060).is_err());
+        }
+        for len in [0,6,6+SIZE,package.len()-1] {
+            let bad=&package[..len];
+            assert!(proposal::audit(&draft,&state,public,bad,blake3::hash(bad).as_bytes(),1060).is_err());
+        }
         assert!(state.publish_transition_proposal(predecessor,&package).is_err());
         // A newly signed intent with a different ID cannot bypass the slot.
         let competing=TransitionIntent::new(&draft,&state,&checked,public,[9;32],1003,1003).unwrap();
@@ -141,8 +162,15 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
         assert!(state.require_transition_proposal(predecessor,&alternate).is_err());
         assert_eq!(read_saved(&saved,proposal::MAX_BYTES).unwrap(),package);
         drop(state);
+        let before_audit=snapshot(case.dir.path());
         let state=State::load(&state_dir,&owner,1,&state_pin).unwrap();
         assert!(state.require_transition_proposal(predecessor,&package).is_ok());
+        assert!(state.require_unused_transition_proposal(predecessor).is_err());
+        assert!(proposal::audit(&draft,&state,public,&alternate,blake3::hash(&alternate).as_bytes(),1060).is_err());
+        assert!(proposal::audit(&draft,&state,public,&package,&package_pin,2000).is_ok());
+        drop(state);
+        assert_eq!(snapshot(case.dir.path()),before_audit);
+        let state=State::load(&state_dir,&owner,1,&state_pin).unwrap();
         assert!(state.publish_transition_proposal(predecessor,&alternate).is_err());
         let other=SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
         let next=state.revoke(&owner,other,&phrase,&pass).unwrap();
@@ -151,5 +179,6 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
         assert!(evidence.check(&draft,&state,public,1003).is_err());
         assert!(verify_intent(&draft,&state,&checked,public,&signed,1003).is_err());
         assert!(proposal::verify(&draft,&state,&checked,public,&archive,&package,1003).is_err());
+        assert!(proposal::audit(&draft,&state,public,&package,&package_pin,2000).is_err());
     }
 }

@@ -140,6 +140,19 @@ impl State {
         self.root.join("issued").join(format!("replacement-{}.dhpq",hex::encode(predecessor)))
     }
 
+    // Early diagnostic only, under the owner state lock. Do not remove any
+    // existing entry (including a link or unexpected object); publication
+    // still uses the atomic no-replacement primitive as the final guard.
+    pub(crate) fn require_unused_transition_proposal(&self,predecessor:&[u8;32])->Result<(),&'static str>{
+        let path=self.proposal_path(predecessor);
+        let _parent=check_private_parent(&path)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_)=>Err("transition proposal already retained for predecessor; preserve evidence"),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+            Err(_)=>Err("cannot inspect predecessor proposal slot; preserve evidence"),
+        }
+    }
+
     pub(crate) fn publish_transition_proposal(&self,predecessor:&[u8;32],bytes:&[u8])->Result<PathBuf,&'static str>{
         let path=self.proposal_path(predecessor);
         publish_new_private(&path,bytes)?;

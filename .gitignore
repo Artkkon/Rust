@@ -87,5 +87,6 @@ dhrp-lab.lock
 # Owner-private repair authorizations and device revocation evidence
 *.dhpa
 *.dhpi
+*.dhpq
 *.dhrv
 repair-device-state.lock

@@ -95,3 +95,70 @@ pub(super) fn verify(draft: &CheckedDraft, state: &State, checked: &CheckedEvide
         &next_key, &message, &Signature::from_bytes(bytes[end+64..].try_into().unwrap()))?;
     Ok(id)
 }
+
+// A historical audit returns diagnostics, never a live CheckedEvidence or a
+// capability usable by a transition, grant or signing path.
+pub(super) struct HistoricalAudit {
+    pub(super) id: [u8;32],
+    pub(super) intent_issued: u64,
+    pub(super) deadline: u64,
+}
+
+fn take<const N:usize>(rest:&mut &[u8])->Result<[u8;N],&'static str> {
+    let bytes=*rest;
+    let value=bytes.get(..N).ok_or("truncated proposal archive")?;
+    *rest=&bytes[N..];
+    value.try_into().map_err(|_|"invalid proposal archive field")
+}
+
+fn decode_archive(archive:&[u8])->Result<(&[u8],Evidence),&'static str> {
+    if archive.len()>MAX_ARCHIVE {return Err("proposal archive exceeds limit");}
+    let mut rest=archive;
+    let len=u32::from_be_bytes(take::<4>(&mut rest)?) as usize;
+    if !(HEADER+SIGS..=HEADER+MAX_DRAFT+SIGS).contains(&len) {
+        return Err("invalid archived preparation length");
+    }
+    let prep=rest.get(..len).ok_or("truncated archived preparation")?;
+    rest=&rest[len..];
+    // The audit uses check_bytes exclusively: no external preparation path
+    // is read, written or reconstructed from attacker-controlled metadata.
+    let evidence=Evidence {
+        preparation:PathBuf::new(),
+        preparation_pin:take(&mut rest)?,
+        ticket:take(&mut rest)?,
+        ticket_pin:take(&mut rest)?,
+        receipt:take(&mut rest)?,
+        consent:take(&mut rest)?,
+        challenge:take(&mut rest)?,
+        challenge_pin:take(&mut rest)?,
+        response:take(&mut rest)?,
+    };
+    if !rest.is_empty(){return Err("trailing proposal archive bytes");}
+    Ok((prep,evidence))
+}
+
+/// Check retained evidence against independent current owner/draft pins and
+/// the exact independently pinned proposal. Reconstruct the checks at the
+/// signed DHPI issue time, not an externally supplied or renewed deadline.
+/// This does not establish a trusted timestamp for DHPQ itself, nor current
+/// candidate readiness, nor authority after a revocation/context change.
+pub(super) fn audit(draft:&CheckedDraft,state:&State,device:[u8;32],
+    bytes:&[u8],pin:&[u8;32],now:u64)->Result<HistoricalAudit,&'static str>
+{
+    if bytes.len()<=PREFIX+128 || bytes.len()>MAX_BYTES || !bytes.starts_with(MAGIC) {
+        return Err("invalid historical transition proposal framing");
+    }
+    if blake3::hash(bytes).as_bytes()!=pin {
+        return Err("transition proposal differs from independent pin");
+    }
+    let intent=&bytes[6..6+SIZE];
+    let issued=u64::from_be_bytes(intent[38..46].try_into().unwrap());
+    if issued==0 || issued>now {return Err("invalid historical intent issue time");}
+    let archive=&bytes[PREFIX..bytes.len()-128];
+    let (prep,evidence)=decode_archive(archive)?;
+    let checked=evidence.check_bytes(draft,state,device,prep,issued)?;
+    if now<checked.deadline {return Err("proposal still live; use live verification");}
+    let id=verify(draft,state,&checked,device,archive,bytes,issued)?;
+    state.require_transition_proposal(draft.plan.predecessor.hash(),bytes)?;
+    Ok(HistoricalAudit{id,intent_issued:issued,deadline:checked.deadline})
+}

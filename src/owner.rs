@@ -268,6 +268,8 @@ fn run() -> Result<(), &'static str> {
         Some("demo-dhrp-repair-prepare-proposal") => return replica_batch::authorization::transition_intent::run_proposal(args, true),
         #[cfg(any(windows, target_os = "linux"))]
         Some("demo-dhrp-repair-verify-proposal") => return replica_batch::authorization::transition_intent::run_proposal(args, false),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-audit-proposal") => return replica_batch::authorization::transition_intent::audit_proposal(args),
         Some("demo-dhrf-fetch") => return demo_payload_owner::run_fetch(args),
         Some("demo-dhrf-multi-fetch") => return demo_payload_owner::run_multi_fetch(args),
         Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),

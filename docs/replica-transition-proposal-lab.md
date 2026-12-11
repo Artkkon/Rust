@@ -25,5 +25,26 @@ The local guard does not prevent same-account rollback, copies of the owner
 state, independent competing devices/directories, or distributed split-brain.
 The current journal is rechecked, not locked by this owner-local guard. No
 activation, grant, TEE admission, writer fencing, consensus, journal append,
-or pin advancement. Historical reconciliation and commit/fencing remain future
-work. The record contains private owner metadata; do not send it to peers.
+or pin advancement. The record contains private owner metadata; do not send
+it to peers or commit it to source control.
+
+## Historical audit (expired proposal only)
+
+`demo-dhrp-repair-audit-proposal <pinned draft and device-state arguments>
+--proposal <private-DHPQ> --expect-proposal <independent BLAKE3>` requires the
+same independently pinned current draft, predecessor, checkpoint and device
+revocation state. It reads the exact retained decision under the existing
+state lock and checks all embedded evidence and both proposal signatures
+at the signed DHPI issue time. It does not open an external DHPA file, ask
+for recovery words, access a node, renew the deadline or return a live
+capability. It rejects a still-live proposal and any inconsistent or future
+intent time. Live verification is unchanged and rejects expired evidence.
+
+The intent issue time is a signed claim, not a trusted external timestamp;
+DHPQ v1 has no independent publication time proof. This audit cannot assert
+that the package was actually signed before expiry, nor prove current
+candidate readiness. It conservatively fails if the independent current
+context has changed; archival reconciliation across revoked devices or
+advanced membership/key checkpoints is not yet implemented. Commit/fencing
+remain future work. The early slot check avoids needless recovery prompts;
+exclusive publication and the state lock remain the actual local conflict guard.

@@ -164,6 +164,24 @@ pub(crate) fn run_proposal(args:impl Iterator<Item=OsString>,create:bool)->Resul
     run_mode(args,create,true)
 }
 
+// Read-only historical reconciliation. This command has no recovery prompt,
+// no signing handle and no route to live verification or journal mutation.
+pub(crate) fn audit_proposal(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str> {
+    let request=Request::parse(&mut args)?;
+    let file=PathBuf::from(field(&mut args,"--proposal")?);
+    let pin=digest(&mut args,"--expect-proposal")?;
+    if args.next().is_some(){return Err("unexpected historical proposal arguments");}
+    let draft=request.check()?;
+    let state=request.current(&draft)?;
+    let bytes=read_saved(&file,proposal::MAX_BYTES)?;
+    let audit=proposal::audit(&draft,&state,request.device,&bytes,&pin,crate::replica_lab::clock()?)?;
+    println!("Verified historical transition proposal for intent {}",hex::encode(audit.id));
+    println!("Signed intent issue {}, original deadline {} (expired)",audit.intent_issued,audit.deadline);
+    println!("Historical signatures and retained record only; no live authorization or trusted timestamp.");
+    println!("No membership transition, grant, fencing, admission or activation.");
+    Ok(())
+}
+
 fn run_mode(mut args:impl Iterator<Item=OsString>,create:bool,propose:bool)->Result<(),&'static str> {
     let request=Request::parse(&mut args)?;
     let evidence=Evidence::parse(&mut args)?;
@@ -174,7 +192,11 @@ fn run_mode(mut args:impl Iterator<Item=OsString>,create:bool,propose:bool)->Res
     if create {
         // Do not hold the revocation lock over interactive input. Recheck
         // all evidence and current pins after recovery, before signing.
-        {let state=request.current(&draft)?; evidence.check(&draft,&state,request.device,crate::replica_lab::clock()?)?;}
+        {
+            let state=request.current(&draft)?;
+            if propose {state.require_unused_transition_proposal(draft.plan.predecessor.hash())?;}
+            evidence.check(&draft,&state,request.device,crate::replica_lab::clock()?)?;
+        }
         if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
             return Err("trusted terminal required for owner recovery");
         }
@@ -190,6 +212,9 @@ fn run_mode(mut args:impl Iterator<Item=OsString>,create:bool,propose:bool)->Res
             (old,next)};
         let draft=request.check()?;
         let state=request.current(&draft)?;
+        // Recheck the slot after recovery while holding the existing lock.
+        // Exclusive publication remains the final no-overwrite boundary.
+        if propose {state.require_unused_transition_proposal(draft.plan.predecessor.hash())?;}
         if &signer.public_key()!=draft.plan.predecessor.authority() {return Err("recovered transition signer differs from predecessor");}
         let checked=evidence.check(&draft,&state,request.device,crate::replica_lab::clock()?)?;
         let mut id=[0;32];
