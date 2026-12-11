@@ -256,6 +256,10 @@ fn run() -> Result<(), &'static str> {
         Some("demo-dhrp-repair-transfer-ticket") => return replica_batch::authorization::transfer(args, true),
         #[cfg(any(windows, target_os = "linux"))]
         Some("demo-dhrp-repair-verify-staging") => return replica_batch::authorization::transfer(args, false),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-fresh-challenge") => return replica_readiness::repair_candidate::reservation::staging::fresh::owner(args, true),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-fresh-verify") => return replica_readiness::repair_candidate::reservation::staging::fresh::owner(args, false),
         Some("demo-dhrf-fetch") => return demo_payload_owner::run_fetch(args),
         Some("demo-dhrf-multi-fetch") => return demo_payload_owner::run_multi_fetch(args),
         Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),

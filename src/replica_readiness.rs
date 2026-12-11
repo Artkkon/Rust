@@ -1025,6 +1025,194 @@ pub(crate) mod repair_candidate {
                 Ok(receipt)
             }
 
+            /// Fresh read-only attestation of an already staged repair. This
+            /// deliberately cannot renew DHPA, issue grants or change membership.
+            pub(crate) mod fresh {
+                use super::*;
+                use std::ffi::{OsStr, OsString};
+
+                const Q: &[u8; 6] = b"DHRY\0\x01";
+                const A: &[u8; 6] = b"DHRZ\0\x01";
+                const DOMAIN: &[u8] = b"DecentralHost/ReplicaRepair/fresh-staging-read/v1\0";
+                const TTL: u64 = 60;
+                const Q_LEN: usize = 6 + 32 * 4 + 16;
+                const A_BODY: usize = 6 + 32 + 8;
+                const A_LEN: usize = A_BODY + 64;
+                const USAGE: &str = "expected --ticket <DHPT> --expect-ticket <hash> --receipt <DHPR> --expect-peer-id <peer> [--challenge <DHRY> --expect-challenge <hash> --response <DHRZ>]";
+
+                struct Request([u8; Q_LEN]);
+
+                impl Request {
+                    fn new(ticket: &Ticket, receipt: &[u8; RECEIPT_LEN], now: u64) -> Result<Self, &'static str> {
+                        let mut nonce = [0; 32];
+                        OsRng.try_fill_bytes(&mut nonce).map_err(|_| "fresh readiness entropy unavailable")?;
+                        let mut bytes = [0; Q_LEN];
+                        bytes[..6].copy_from_slice(Q);
+                        bytes[6..38].copy_from_slice(&ticket.hash());
+                        bytes[38..70].copy_from_slice(blake3::hash(receipt).as_bytes());
+                        bytes[70..102].copy_from_slice(ticket.challenge.key()?.as_bytes());
+                        bytes[102..134].copy_from_slice(&nonce);
+                        bytes[134..142].copy_from_slice(&now.to_be_bytes());
+                        bytes[142..150].copy_from_slice(&now.checked_add(TTL).ok_or("readiness deadline overflow")?.to_be_bytes());
+                        let request = Self::parse(bytes, blake3::hash(&bytes).as_bytes(), now)?;
+                        request.check(ticket, receipt, now)?;
+                        Ok(request)
+                    }
+                    fn hash(&self) -> [u8; 32] { *blake3::hash(&self.0).as_bytes() }
+                    fn issued(&self) -> u64 { u64::from_be_bytes(self.0[134..142].try_into().unwrap()) }
+                    fn live(&self, now: u64) -> Result<(), &'static str> {
+                        let issued = self.issued();
+                        let deadline = u64::from_be_bytes(self.0[142..150].try_into().unwrap());
+                        if issued == 0 || deadline.checked_sub(issued) != Some(TTL) || now < issued || now >= deadline {
+                            return Err("expired or invalid fresh readiness challenge");
+                        }
+                        Ok(())
+                    }
+                    fn parse(bytes: [u8; Q_LEN], pin: &[u8; 32], now: u64) -> Result<Self, &'static str> {
+                        if !bytes.starts_with(Q) || blake3::hash(&bytes).as_bytes() != pin
+                            || bytes[6..38] == [0; 32] || bytes[38..70] == [0; 32] || bytes[102..134] == [0; 32] {
+                            return Err("invalid fresh readiness challenge or independent pin");
+                        }
+                        let key = VerifyingKey::from_bytes(bytes[70..102].try_into().unwrap()).map_err(|_| "invalid readiness key")?;
+                        if key.is_weak() { return Err("weak readiness key"); }
+                        let request = Self(bytes);
+                        request.live(now)?;
+                        Ok(request)
+                    }
+                    fn check(&self, ticket: &Ticket, receipt: &[u8; RECEIPT_LEN], now: u64) -> Result<(), &'static str> {
+                        self.live(now)?;
+                        let observed = u64::from_be_bytes(receipt[38..46].try_into().unwrap());
+                        verify_receipt(ticket, receipt, observed)?;
+                        if self.issued() < observed || self.0[6..38] != ticket.hash()
+                            || self.0[38..70] != *blake3::hash(receipt).as_bytes()
+                            || self.0[70..102] != *ticket.challenge.key()?.as_bytes() {
+                            return Err("fresh readiness challenge differs from historical staging evidence");
+                        }
+                        Ok(())
+                    }
+                    fn verify(&self, ticket: &Ticket, receipt: &[u8; RECEIPT_LEN], response: &[u8; A_LEN], now: u64) -> Result<(), &'static str> {
+                        self.check(ticket, receipt, now)?;
+                        let observed = u64::from_be_bytes(response[38..46].try_into().unwrap());
+                        self.live(observed)?;
+                        if !response.starts_with(A) || response[6..38] != self.hash() || observed > now {
+                            return Err("fresh readiness response differs from challenge or time");
+                        }
+                        let sig = Signature::from_bytes(response[A_BODY..].try_into().unwrap());
+                        ticket.challenge.key()?.verify_strict(&[DOMAIN, &response[..A_BODY]].concat(), &sig)
+                            .map_err(|_| "invalid fresh readiness signature")
+                    }
+                }
+
+                fn attest(directory: &Path, key: &Keypair, request: &Request, stage_pin: &[u8; 32], clock: impl Fn() -> Result<u64, &'static str>) -> Result<[u8; A_LEN], &'static str> {
+                    request.live(clock()?)?;
+                    if &request.0[6..38] != stage_pin.as_slice() { return Err("fresh readiness differs from independent staging pin"); }
+                    let _lock = lock(directory)?;
+                    let (slot, staged) = layout(directory)?;
+                    if slot || !staged { return Err("staging not fully reconciled; preserve evidence"); }
+                    // Read and authenticate the complete immutable bundle under the lock.
+                    let (ticket, receipt) = read_staged(directory, &key.public().to_peer_id())?;
+                    let now = clock()?;
+                    request.check(&ticket, &receipt, now)?;
+                    let mut response = [0; A_LEN];
+                    response[..6].copy_from_slice(A);
+                    response[6..38].copy_from_slice(&request.hash());
+                    response[38..46].copy_from_slice(&now.to_be_bytes());
+                    let sig = key.sign(&[DOMAIN, &response[..A_BODY]].concat()).map_err(|_| "cannot sign fresh readiness")?;
+                    if sig.len() != 64 { return Err("invalid fresh readiness signature length"); }
+                    response[A_BODY..].copy_from_slice(&sig);
+                    request.verify(&ticket, &receipt, &response, clock()?)?;
+                    Ok(response)
+                }
+
+                fn field(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<OsString, &'static str> {
+                    if args.next().as_deref() != Some(OsStr::new(name)) { return Err(USAGE); }
+                    args.next().ok_or(USAGE)
+                }
+
+                pub(crate) fn owner(mut args: impl Iterator<Item = OsString>, create: bool) -> Result<(), &'static str> {
+                    let encoded = decode::<TICKET_LEN>(&field(&mut args, "--ticket")?)?;
+                    let pin = decode::<32>(&field(&mut args, "--expect-ticket")?)?;
+                    let receipt = decode::<RECEIPT_LEN>(&field(&mut args, "--receipt")?)?;
+                    let peer: PeerId = field(&mut args, "--expect-peer-id")?.to_str().ok_or(USAGE)?.parse().map_err(|_| "invalid expected PeerId")?;
+                    let observed = u64::from_be_bytes(receipt[38..46].try_into().unwrap());
+                    let ticket = Ticket::parse(encoded, &pin, observed)?;
+                    verify_receipt(&ticket, &receipt, observed)?;
+                    if ticket.peer()? != peer { return Err("historical staging targets a different candidate"); }
+                    let now = crate::replica_lab::clock()?;
+                    if create {
+                        if args.next().is_some() { return Err(USAGE); }
+                        let request = Request::new(&ticket, &receipt, now)?;
+                        println!("Fresh staging challenge: {}", hex::encode(request.0));
+                        println!("Retain independently: fresh staging challenge BLAKE3 {}", hex::encode(request.hash()));
+                    } else {
+                        let challenge = decode::<Q_LEN>(&field(&mut args, "--challenge")?)?;
+                        let challenge_pin = decode::<32>(&field(&mut args, "--expect-challenge")?)?;
+                        let response = decode::<A_LEN>(&field(&mut args, "--response")?)?;
+                        if args.next().is_some() { return Err(USAGE); }
+                        Request::parse(challenge, &challenge_pin, now)?.verify(&ticket, &receipt, &response, now)?;
+                        println!("Fresh staging read signature verified. No authorization or membership transition.");
+                    }
+                    Ok(())
+                }
+
+                pub(crate) fn node(directory: &Path, key: &Keypair, mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+                    let stage_pin = decode::<32>(&field(&mut args, "--expect-ticket")?)?;
+                    let challenge = decode::<Q_LEN>(&field(&mut args, "--challenge")?)?;
+                    let pin = decode::<32>(&field(&mut args, "--expect-challenge")?)?;
+                    if args.next().is_some() { return Err(USAGE); }
+                    let request = Request::parse(challenge, &pin, crate::replica_lab::clock()?)?;
+                    let response = attest(directory, key, &request, &stage_pin, crate::replica_lab::clock)?;
+                    println!("Fresh staging read response: {}", hex::encode(response));
+                    println!("Signed local read claim only; no authorization, admission or activation.");
+                    Ok(())
+                }
+
+                #[cfg(test)]
+                mod tests {
+                    use super::*;
+                    #[test]
+                    fn fresh_read_after_expiry_rejects_replay_tampering_and_wrong_context() {
+                        let base = crate::owner_file_access::private_test_dir();
+                        let dir = base.path().join("reservation");
+                        initialize(&dir).unwrap();
+                        let key = Keypair::generate_ed25519();
+                        let peer = key.public().to_peer_id();
+                        let challenge = Challenge::new([1; 32], peer, 100, 140).unwrap();
+                        let mut data = vec![0u8; crate::dhdr_format::HEADER_LEN + 16];
+                        data[..6].copy_from_slice(crate::dhdr_format::MAGIC);
+                        data[6..38].fill(1);
+                        data[38..46].copy_from_slice(&1u64.to_be_bytes());
+                        data[47..79].fill(2);
+                        data[79] = 1;
+                        data[88..120].fill(3);
+                        data[120..152].fill(4);
+                        let proof = reserve_at(&dir, &challenge, &key, data.len() as u32, 101).unwrap();
+                        let ticket = Ticket::new(&challenge, &proof, *blake3::hash(&data).as_bytes(), data.len() as u32, 102).unwrap();
+                        let receipt = stage_at(&dir, &ticket, &key, &data, 103).unwrap();
+                        let before = std::fs::read(dir.join(STAGED)).unwrap();
+                        let request = Request::new(&ticket, &receipt, 1000).unwrap();
+                        let response = attest(&dir, &key, &request, &ticket.hash(), || Ok(1001)).unwrap();
+                        assert!(request.verify(&ticket, &receipt, &response, 1001).is_ok());
+                        assert!(request.verify(&ticket, &receipt, &response, 1060).is_err());
+                        let another = Request::new(&ticket, &receipt, 1000).unwrap();
+                        assert!(another.verify(&ticket, &receipt, &response, 1001).is_err());
+                        assert!(request.verify(&ticket, &receipt, &response, 1000).is_err());
+                        let mut bad = response;
+                        bad[A_LEN-1] ^= 1;
+                        assert!(request.verify(&ticket, &receipt, &bad, 1001).is_err());
+                        assert!(Request::parse(request.0, &[0;32], 1001).is_err());
+                        assert!(attest(&dir, &key, &request, &[0;32], || Ok(1001)).is_err());
+                        assert!(attest(&dir, &Keypair::generate_ed25519(), &request, &ticket.hash(), || Ok(1001)).is_err());
+                        assert_eq!(std::fs::read(dir.join(STAGED)).unwrap(), before);
+                        let mut corrupt = before;
+                        *corrupt.last_mut().unwrap() ^= 1;
+                        std::fs::write(dir.join(STAGED), &corrupt).unwrap();
+                        assert!(attest(&dir, &key, &request, &ticket.hash(), || Ok(1001)).is_err());
+                        assert_eq!(std::fs::read(dir.join(STAGED)).unwrap(), corrupt);
+                    }
+                }
+            }
+
             #[cfg(test)]
             mod tests {
                 use super::*;

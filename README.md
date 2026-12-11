@@ -748,6 +748,37 @@ active exchange, fresh post-storage proof, activation and production
 routing are not implemented. No new dependencies are added. Compilation,
 loopback tests and physical LAN validation of this revision are pending.
 
+### Fresh read-only staging attestation (laboratory)
+
+The historical DHPT/DHPR pair and independently retained staging pin are
+required. The expected candidate PeerId must also be independently trusted.
+This new request has its own format (DHRY), random nonce, receipt hash,
+DHPT hash, candidate key, issue time and 60-second deadline. It does not
+extend or renew DHPA or grant storage/activation permissions.
+
+```text
+dh-owner demo-dhrp-repair-fresh-challenge --ticket <DHPT-hex> --expect-ticket <independent-DHPT-hash> --receipt <DHPR-hex> --expect-peer-id <candidate-peer>
+rust demo-dhrp-repair-fresh-read <existing-lab-instance> --expect-peer-id <candidate-peer> --expect-ticket <independent-DHPT-hash> --challenge <DHRY-hex> --expect-challenge <independent-DHRY-hash>
+dh-owner demo-dhrp-repair-fresh-verify --ticket <DHPT-hex> --expect-ticket <independent-DHPT-hash> --receipt <DHPR-hex> --expect-peer-id <candidate-peer> --challenge <DHRY-hex> --expect-challenge <independent-DHRY-hash> --response <DHRZ-hex>
+```
+
+The node takes its existing protected identity and reservation locks, accepts
+only a reconciled canonical stage, verifies the complete saved ticket, receipt
+and exact ciphertext again, and signs a fresh domain-separated DHRZ response
+binding the request hash and observation time. No stage or placeholder is
+created, removed or modified. A wrong pin, different candidate or receipt,
+expired challenge, corrupted stage or unknown entry fails closed. The owner
+checks the historical pair at its original observation time and validates the
+new nonce, context, deadline and signature at the current time. A response to
+one request cannot answer another. Identical live verification is read-only,
+not single-use consumption. Independently trusted request and stage pins,
+trusted clocks, uncompromised local custody and cooperating processes are
+assumed. This is a node-signed local observation, not a proof of honest
+storage, independent remote retrievability, admission, current distributed
+membership, current owner authority, quorum, fencing or activation. The
+separate activation transaction must revalidate current authorization and
+consume an activation-specific intent. No old DHPA can be revived here.
+
 ### Experimental owner data staging
 
 `stage-rotation-data` uses the arguments of `verify-prepared-rotation`, followed in order by `--data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>`. The exact source and prepared package hashes must be independently trusted. Only DHDR v1 records are accepted; the legacy SealedWorkload format is not supported or converted. The local payload commands above can create DHDR payload records; there is still no deployment/import CLI. This stage re-encrypts one bounded record (maximum 16 MiB plaintext) in the owner process, validates the result, exclusively publishes a new ciphertext file and prints its hash. The current key, registry, source ciphertext and replica state are never modified. No activation, deployment, full dataset migration, or automatic freshness is implemented. Plaintext exists in owner process memory during staging; no claim of complete memory isolation is made.

@@ -104,6 +104,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
             Some("demo-dhrp-repair-candidate-consent") => Some(attest_repair_candidate(&mut args)),
             Some("demo-dhrp-repair-reservation") => Some(repair_reservation(&mut args)),
             Some("demo-dhrp-repair-stage") => Some(repair_stage(&mut args)),
+            Some("demo-dhrp-repair-fresh-read") => Some(repair_fresh_read(&mut args)),
             Some("demo-dhrp-repair-network") => Some(replica_repair_network::run(&mut args)),
             Some("node-readiness-public-key") => Some(node_readiness_public_key(&mut args)),
             Some("verify-node-identity-backup") => Some(identity_backup::run_verify(&mut args)),
@@ -369,6 +370,18 @@ fn repair_stage(mut args: impl Iterator<Item = std::ffi::OsString>)
     };
     println!("Candidate staged ciphertext receipt: {}", hex::encode(receipt));
     println!("Staging evidence only; no membership, execution or current authorization claim.");
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn repair_fresh_read(mut args: impl Iterator<Item = std::ffi::OsString>)
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+{
+    let (instance, expected) = replica_lab_identity::take_pin(&mut args)?;
+    let (key, _identity_lock) = replica_lab_identity::load(&instance, &expected)?;
+    let directory = host_offer_store::node_state_directory()?
+        .join(format!("node-{instance}")).join("repair-reservation");
+    replica_readiness::repair_candidate::reservation::staging::fresh::node(&directory, &key, args)?;
     Ok(())
 }
 
