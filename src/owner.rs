@@ -274,6 +274,8 @@ fn run() -> Result<(), &'static str> {
         Some("demo-dhrp-repair-audit-proposal") => return replica_batch::authorization::transition_intent::audit_proposal(args),
         #[cfg(any(windows, target_os = "linux"))]
         Some("demo-dhrp-repair-authorize-ballot") => return replica_batch::authorization::transition_intent::authorize_ballot(args),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("demo-dhrp-repair-verify-quorum") => return replica_repair_vote::lab::verify_quorum(args),
         Some("demo-dhrf-fetch") => return demo_payload_owner::run_fetch(args),
         Some("demo-dhrf-multi-fetch") => return demo_payload_owner::run_multi_fetch(args),
         Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),

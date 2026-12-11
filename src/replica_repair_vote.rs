@@ -1,11 +1,13 @@
 //! Experimental one-decision ballot primitive, not a consensus protocol.
-//! No node CLI, network handler, DHMT append, grant or fencing integration.
+//! Offline laboratory CLI only; no network, DHMT append, grant or fencing integration.
 //! The caller must independently authenticate the current roster AND request
 //! pin, authorize voting, and establish freshness at the operation boundary.
 use crate::replica_membership::{self, Context, Member, VerifiedMembership};
 use ed25519_dalek::{Signature, VerifyingKey};
 use libp2p::{identity::{ed25519, Keypair, PublicKey}, PeerId};
 use std::{collections::BTreeSet, io::Read, path::{Path,PathBuf}};
+
+pub(crate) mod lab;
 
 const REQUEST: &[u8;6]=b"DHVB\0\x01";
 const VOTE: &[u8;6]=b"DHVV\0\x01";
