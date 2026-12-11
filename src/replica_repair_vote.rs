@@ -1,5 +1,5 @@
 //! Experimental one-decision ballot primitive, not a consensus protocol.
-//! No CLI, network handler, DHMT append, grant or fencing integration.
+//! No node CLI, network handler, DHMT append, grant or fencing integration.
 //! The caller must independently authenticate the current roster AND request
 //! pin, authorize voting, and establish freshness at the operation boundary.
 use crate::replica_membership::{self, Context, Member, VerifiedMembership};
@@ -9,6 +9,11 @@ use std::{collections::BTreeSet, io::Read, path::{Path,PathBuf}};
 
 const REQUEST: &[u8;6]=b"DHVB\0\x01";
 const VOTE: &[u8;6]=b"DHVV\0\x01";
+const AUTH: &[u8;6]=b"DHVA\0\x01";
+const AUTH_DOMAIN: &[u8]=b"DecentralHost/ReplicaRepair/authorize-ballot-only/v1\0";
+const AUTH_BODY:usize=6+32+32+8+8;
+const AUTH_LEN:usize=AUTH_BODY+64;
+const AUTH_TTL:u64=60;
 const REQUEST_DOMAIN: &[u8]=b"DecentralHost/ReplicaRepair/ballot-only/v1\0";
 const VOTE_DOMAIN: &[u8]=b"DecentralHost/ReplicaRepair/vote-only/v1\0";
 // Matches ReplicationAuthorizationSigner::sign_authorization. The owner
@@ -63,7 +68,7 @@ fn next_epoch(ctx:Context)->Result<u32,&'static str>{
 
 // The body carries only public membership metadata and commitments, never
 // the private DHPQ archive, tenant descriptor, seed, DEK or device signature.
-// Issuing a signed request from DHPQ requires a separate future live gate.
+// The owner export gate checks the retained DHPQ and a new fresh proof.
 pub(super) fn request_body(old:&VerifiedMembership,proposal:[u8;32],roster:[u8;32],
     remove:PeerId,candidate:PeerId,next_authority:[u8;32])->Result<Vec<u8>,&'static str>
 {
@@ -110,6 +115,41 @@ fn owner_transcript(ctx:Context,body:&[u8])->Vec<u8>{
     bytes
 }
 
+pub(super) fn authorization_body(request:&[u8;32],evidence:&[u8;32],issued:u64,deadline:u64)
+    ->Result<Vec<u8>,&'static str>{
+    if *request==[0;32] || *evidence==[0;32] || issued==0 ||
+        !matches!(deadline.checked_sub(issued),Some(1..=AUTH_TTL)){
+        return Err("invalid ballot authorization interval or commitment");
+    }
+    let mut body=AUTH.to_vec();
+    body.extend(request);
+    body.extend(evidence);
+    body.extend(issued.to_be_bytes());
+    body.extend(deadline.to_be_bytes());
+    Ok(body)
+}
+
+pub(super) fn authorization_message(body:&[u8])->Vec<u8>{
+    [AUTH_DOMAIN,body].concat()
+}
+
+// A live authorization is tied to the exact verified scope. It cannot be
+// constructed from the historical audit or used for another ballot.
+pub(super) struct LiveBallot<'a>{
+    scope:&'a Scope,
+    issued:u64,
+    deadline:u64,
+}
+
+impl LiveBallot<'_>{
+    fn check(&self,now:u64)->Result<(),&'static str>{
+        if now<self.issued || now>=self.deadline{
+            return Err("expired or future ballot authorization");
+        }
+        Ok(())
+    }
+}
+
 /// Immutable reviewed scope. This is not a live authorization. Pins must
 /// come from independently trusted state, never from an untrusted request.
 pub(super) struct Scope{
@@ -117,6 +157,7 @@ pub(super) struct Scope{
     next:u32,
     predecessor:[u8;32],
     request:[u8;32],
+    authority:[u8;32],
     voters:BTreeSet<[u8;32]>,
 }
 
@@ -136,7 +177,31 @@ impl Scope{
         strict_key(old.authority())?.verify_strict(&owner_transcript(context,&body),
             &Signature::from_bytes(bytes[REQUEST_BODY..].try_into().unwrap()))
             .map_err(|_|"invalid owner ballot signature")?;
-        Ok(Self{context,next:next_epoch(context)?,predecessor:*old.hash(),request:*pin,voters:voters(old)?})
+        Ok(Self{context,next:next_epoch(context)?,predecessor:*old.hash(),request:*pin,authority:*old.authority(),voters:voters(old)?})
+    }
+
+    /// Verify the separate live owner authorization. The owner attests
+    /// the fresh proof; the evidence hash is not an independent node proof.
+    /// The caller still needs authenticated, independently current pins.
+    pub(super) fn authorize(&self,bytes:&[u8],now:u64)->Result<LiveBallot<'_>,&'static str>{
+        if bytes.len()!=AUTH_LEN || !bytes.starts_with(AUTH) || bytes[6..38]!=self.request{
+            return Err("ballot authorization differs from exact request");
+        }
+        let evidence=bytes[38..70].try_into().unwrap();
+        let issued=u64::from_be_bytes(bytes[70..78].try_into().unwrap());
+        let deadline=u64::from_be_bytes(bytes[78..86].try_into().unwrap());
+        let body=authorization_body(&self.request,&evidence,issued,deadline)?;
+        if bytes[..AUTH_BODY]!=body{return Err("noncanonical ballot authorization");}
+        let mut transcript=SCOPED_DOMAIN.to_vec();
+        transcript.extend(self.context.workload);
+        transcript.extend(self.context.replica_epoch.to_be_bytes());
+        transcript.extend(authorization_message(&body));
+        strict_key(&self.authority)?.verify_strict(&transcript,
+            &Signature::from_bytes(bytes[AUTH_BODY..].try_into().unwrap()))
+            .map_err(|_|"invalid ballot authorization signature")?;
+        let live=LiveBallot{scope:self,issued,deadline};
+        live.check(now)?;
+        Ok(live)
     }
 
     fn vote_body(&self,key:&[u8;32])->Result<Vec<u8>,&'static str>{
@@ -229,7 +294,21 @@ impl VoteStore{
     /// The caller must establish independently current authority and protected
     /// identity custody. A signed vote is not returned before exclusive
     /// publication and readback. A repeat can only recover the same bytes.
-    pub(super) fn cast(&self,scope:&Scope,key:&Keypair)->Result<Vec<u8>,&'static str>{
+    pub(super) fn cast_live(&self,live:&LiveBallot<'_>,key:&Keypair)->Result<Vec<u8>,&'static str>{
+        self.cast_at(live,key,crate::replica_lab::clock)
+    }
+
+    fn cast_at(&self,live:&LiveBallot<'_>,key:&Keypair,clock:impl Fn()->Result<u64,&'static str>)
+        ->Result<Vec<u8>,&'static str>{
+        live.check(clock()?)?;
+        let saved=self.cast(live.scope,key)?;
+        // Do not return a newly persisted (or replayed) vote after expiry.
+        // Preserve the decision even on an ambiguous/late result.
+        live.check(clock()?)?;
+        Ok(saved)
+    }
+
+    fn cast(&self,scope:&Scope,key:&Keypair)->Result<Vec<u8>,&'static str>{
         if peer_key(&key.public().to_peer_id())?!=self.voter{return Err("vote signer differs from bound identity");}
         let body=scope.vote_body(&self.voter)?;
         let path=self.slot(scope);
@@ -330,6 +409,59 @@ mod tests{
         assert!(scope.vote_body(&peer_key(&candidate.public().to_peer_id()).unwrap()).is_err());
         let small=old(&keys[..2],&owner,ctx);
         assert!(Scope::verify(&small,&bytes,pin.as_bytes()).is_err());
+    }
+
+    fn auth(scope:&Scope,owner:&SigningKey,evidence:[u8;32],issued:u64,deadline:u64)->Vec<u8>{
+        let mut body=authorization_body(&scope.request,&evidence,issued,deadline).unwrap();
+        let mut transcript=SCOPED_DOMAIN.to_vec();
+        transcript.extend(scope.context.workload);
+        transcript.extend(scope.context.replica_epoch.to_be_bytes());
+        transcript.extend(authorization_message(&body));
+        body.extend(owner.sign(&transcript).to_bytes());
+        body
+    }
+
+    #[test]
+    fn live_authorization_is_separate_and_expiry_never_unlocks_vote(){
+        let keys:Vec<_>=(0..5).map(|_|Keypair::generate_ed25519()).collect();
+        let owner=SigningKey::generate(&mut rand::rngs::OsRng);
+        let ctx=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
+        let roster=old(&keys,&owner,ctx);
+        let candidate=Keypair::generate_ed25519().public().to_peer_id();
+        let bytes=request(&roster,&owner,[2;32],candidate);
+        let scope=Scope::verify(&roster,&bytes,blake3::hash(&bytes).as_bytes()).unwrap();
+        let alternative=request(&roster,&owner,[3;32],candidate);
+        let other=Scope::verify(&roster,&alternative,blake3::hash(&alternative).as_bytes()).unwrap();
+        let first=auth(&scope,&owner,[4;32],100,160);
+        assert!(scope.authorize(&bytes,100).is_err());
+        assert!(scope.authorize(&first,99).is_err());
+        assert!(scope.authorize(&first,160).is_err());
+        assert!(other.authorize(&first,100).is_err());
+        for i in [0,6,38,70,78,86,AUTH_LEN-1]{
+            let mut bad=first.clone();bad[i]^=1;
+            assert!(scope.authorize(&bad,100).is_err());
+        }
+        assert!(authorization_body(&scope.request,&[4;32],100,161).is_err());
+        let live=scope.authorize(&first,100).unwrap();
+        let root=crate::owner_file_access::private_test_dir();
+        let dir=root.path().join("votes");
+        let p=keys[0].public().to_peer_id();
+        VoteStore::initialize(&dir,&p).unwrap();
+        let store=VoteStore::open(&dir,&p).unwrap();
+        assert!(store.cast_at(&live,&keys[0],||Ok(160)).is_err());
+        assert!(store.recover(&scope).is_err());
+        let clock=std::cell::Cell::new(159);
+        assert!(store.cast_at(&live,&keys[0],||{
+            let now=clock.get();clock.set(160);Ok(now)
+        }).is_err());
+        let saved=store.recover(&scope).unwrap();
+        let renewed=auth(&scope,&owner,[5;32],200,260);
+        let live=scope.authorize(&renewed,200).unwrap();
+        assert_eq!(store.cast_at(&live,&keys[0],||Ok(200)).unwrap(),saved);
+        let conflict=auth(&other,&owner,[6;32],200,260);
+        let live=other.authorize(&conflict,200).unwrap();
+        assert!(store.cast_at(&live,&keys[0],||Ok(200)).is_err());
+        assert_eq!(store.recover(&scope).unwrap(),saved);
     }
 
     #[test]

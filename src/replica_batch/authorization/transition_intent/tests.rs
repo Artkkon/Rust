@@ -148,6 +148,39 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
         assert!(state.require_unused_transition_proposal(predecessor).is_err());
         let audit=proposal::audit(&draft,&state,public,&package,&package_pin,1060).unwrap();
         assert_eq!((audit.id,audit.intent_issued,audit.deadline),([8;32],1002,1060));
+        // A retained expired DHPQ alone is not sufficient. A new read of
+        // the exact same staged ticket/receipt permits only a new ballot auth.
+        assert!(proposal::ballot_inputs(&draft,&state,public,&package,&package_pin,
+            evidence.challenge,evidence.challenge_pin,evidence.response,1060).is_err());
+        let mut q=evidence.challenge;
+        q[102..134].fill(5);
+        q[134..142].copy_from_slice(&2000u64.to_be_bytes());
+        q[142..150].copy_from_slice(&2060u64.to_be_bytes());
+        let qpin=*blake3::hash(&q).as_bytes();
+        let mut response=b"DHRZ\0\x01".to_vec();
+        response.extend(qpin);
+        response.extend(2001u64.to_be_bytes());
+        let response=proof(&candidate,&response,b"DecentralHost/ReplicaRepair/fresh-staging-read/v1\0").try_into().unwrap();
+        let ballot=proposal::ballot_inputs(&draft,&state,public,&package,&package_pin,q,qpin,response,2002);
+        if count==5 {
+            use crate::replica_repair_vote as vote;
+            let (mut body,checked)=ballot.unwrap();
+            assert_eq!(checked.deadline,2060);
+            let expected_ctx=crate::replica_membership::Context{replica_epoch:2,..draft.plan.predecessor.context()};
+            let roster=crate::replica_membership::body(&expected_ctx,&draft.plan.members).unwrap();
+            assert_eq!(body,vote::request_body(&draft.plan.predecessor,package_pin,
+                *blake3::hash(&roster).as_bytes(),draft.plan.remove,draft.plan.candidate,next_signer.public_key()).unwrap());
+            body.extend(signer.sign_authorization(&vote::owner_message(&body)).to_bytes());
+            let pin=*blake3::hash(&body).as_bytes();
+            let scope=vote::Scope::verify(&draft.plan.predecessor,&body,&pin).unwrap();
+            let mut auth=vote::authorization_body(&pin,&checked.hash,2002,checked.deadline).unwrap();
+            auth.extend(signer.sign_authorization(&vote::authorization_message(&auth)).to_bytes());
+            assert!(scope.authorize(&auth,2002).is_ok());
+            assert!(scope.authorize(&auth,2060).is_err());
+        } else {assert!(ballot.is_err());}
+        assert!(proposal::ballot_inputs(&draft,&state,public,&package,&package_pin,q,qpin,response,2060).is_err());
+        let mut bad=response;bad[109]^=1;
+        assert!(proposal::ballot_inputs(&draft,&state,public,&package,&package_pin,q,qpin,bad,2002).is_err());
         assert!(proposal::audit(&draft,&state,public,&package,&package_pin,1059).is_err());
         assert!(proposal::audit(&draft,&state,public,&package,&package_pin,1001).is_err());
         assert!(proposal::audit(&draft,&state,public,&package,&[0;32],1060).is_err());

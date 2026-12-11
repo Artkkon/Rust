@@ -162,3 +162,26 @@ pub(super) fn audit(draft:&CheckedDraft,state:&State,device:[u8;32],
     state.require_transition_proposal(draft.plan.predecessor.hash(),bytes)?;
     Ok(HistoricalAudit{id,intent_issued:issued,deadline:checked.deadline})
 }
+
+// Require an independently pinned retained expired DHPQ and a NEW live
+// DHRY/DHRZ for its exact archived ticket and receipt. The stable DHVB body
+// is independent of the new freshness window and cannot change the roster.
+pub(super) fn ballot_inputs(draft:&CheckedDraft,state:&State,device:[u8;32],
+    bytes:&[u8],pin:&[u8;32],challenge:[u8;fresh::Q_LEN],challenge_pin:[u8;32],
+    response:[u8;fresh::A_LEN],now:u64)->Result<(Vec<u8>,CheckedEvidence),&'static str>{
+    let historical=audit(draft,state,device,bytes,pin,now)?;
+    let (prep,mut evidence)=decode_archive(&bytes[PREFIX..bytes.len()-128])?;
+    if challenge_pin==evidence.challenge_pin ||
+        u64::from_be_bytes(challenge[134..142].try_into().unwrap())<historical.deadline{
+        return Err("ballot requires a new challenge after the archived deadline");
+    }
+    evidence.challenge=challenge;
+    evidence.challenge_pin=challenge_pin;
+    evidence.response=response;
+    let checked=evidence.check_bytes(draft,state,device,prep,now)?;
+    let next=bytes[6+SIZE..6+SIZE+32].try_into().unwrap();
+    let roster=bytes[6+SIZE+32..PREFIX].try_into().unwrap();
+    let body=crate::replica_repair_vote::request_body(&draft.plan.predecessor,*pin,
+        roster,draft.plan.remove,draft.plan.candidate,next)?;
+    Ok((body,checked))
+}

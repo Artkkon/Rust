@@ -89,6 +89,7 @@ dhrp-lab.lock
 *.dhpi
 *.dhpq
 *.dhvb
+*.dhva
 *.dhvv
 repair-votes.lock
 *.dhrv

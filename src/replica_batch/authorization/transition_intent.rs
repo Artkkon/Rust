@@ -182,6 +182,74 @@ pub(crate) fn audit_proposal(mut args:impl Iterator<Item=OsString>)->Result<(),&
     Ok(())
 }
 
+// Separate owner-confirmed ballot authorization; never renew the DHPQ.
+// Only public DHVB/DHVA are emitted, not the private archive or intent.
+pub(crate) fn authorize_ballot(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    use crate::replica_repair_vote as vote;
+    let request=Request::parse(&mut args)?;
+    let file=PathBuf::from(field(&mut args,"--proposal")?);
+    let pin=digest(&mut args,"--expect-proposal")?;
+    let challenge=decode(&field(&mut args,"--challenge")?)?;
+    let challenge_pin=digest(&mut args,"--expect-challenge")?;
+    let response=decode(&field(&mut args,"--response")?)?;
+    let device_file=PathBuf::from(field(&mut args,"--device-file")?);
+    if args.next().is_some(){return Err("unexpected ballot authorization arguments");}
+    let draft=request.check()?;
+    {
+        let state=request.current(&draft)?;
+        let bytes=read_saved(&file,proposal::MAX_BYTES)?;
+        proposal::ballot_inputs(&draft,&state,request.device,&bytes,&pin,
+            challenge,challenge_pin,response,crate::replica_lab::clock()?)?;
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal(){
+        return Err("trusted terminal required for owner recovery");
+    }
+    eprintln!("Authorize BALLOT ONLY {} -> {}, epoch {}, proposal {}",
+        draft.plan.remove,draft.plan.candidate,draft.plan.next_epoch,hex::encode(pin));
+    let ctx=draft.plan.predecessor.context();
+    let signer={
+        let (phrase,pass)=crate::recovery_input()?;
+        draft.owner.derive_replication_authority(&phrase,&pass,WorkloadId::from_bytes(ctx.workload),ctx.replica_epoch)?
+    };
+    let draft=request.check()?;
+    let state=request.current(&draft)?;
+    let bytes=read_saved(&file,proposal::MAX_BYTES)?;
+    if &signer.public_key()!=draft.plan.predecessor.authority(){return Err("ballot signer differs from predecessor");}
+    let (mut ballot,checked)=proposal::ballot_inputs(&draft,&state,request.device,&bytes,&pin,
+        challenge,challenge_pin,response,crate::replica_lab::clock()?)?;
+    let mut id=[0;32];
+    OsRng.try_fill_bytes(&mut id).map_err(|_|"ballot authorization entropy unavailable")?;
+    let now=crate::replica_lab::clock()?;
+    // Require fresh enrolled device custody too. This transient DHPI is
+    // not published, does not consume another proposal slot and grants
+    // no transition rights. Its hash commits to the fresh authorization.
+    let intent=TransitionIntent::new(&draft,&state,&checked,request.device,id,now,now)?;
+    let (cert,device_sig)=crate::owner_device::sign_transition_intent(&intent,&device_file)?;
+    let mut signed=intent.body(&cert);
+    signed.extend(device_sig);
+    signed.extend(signer.sign_authorization(&intent.message(&cert)).to_bytes());
+    ballot.extend(signer.sign_authorization(&vote::owner_message(&ballot)).to_bytes());
+    let ballot_pin=*blake3::hash(&ballot).as_bytes();
+    let latest=request.check()?;
+    let (body,checked)=proposal::ballot_inputs(&latest,&state,request.device,&bytes,&pin,
+        challenge,challenge_pin,response,crate::replica_lab::clock()?)?;
+    if ballot.get(..body.len())!=Some(body.as_slice()){
+        return Err("ballot differs from current reviewed context");
+    }
+    let now=crate::replica_lab::clock()?;
+    verify_intent(&latest,&state,&checked,request.device,&signed,now)?;
+    let scope=vote::Scope::verify(&latest.plan.predecessor,&ballot,&ballot_pin)?;
+    let mut auth=vote::authorization_body(&ballot_pin,blake3::hash(&signed).as_bytes(),now,checked.deadline)?;
+    auth.extend(signer.sign_authorization(&vote::authorization_message(&auth)).to_bytes());
+    scope.authorize(&auth,crate::replica_lab::clock()?)?;
+    println!("Repair ballot DHVB: {}",hex::encode(&ballot));
+    println!("Retain independently: ballot BLAKE3 {}",hex::encode(ballot_pin));
+    println!("Live ballot authorization DHVA: {}",hex::encode(auth));
+    println!("Original new challenge deadline: {}",checked.deadline);
+    println!("Ballot only. No vote, membership transition, grant, fencing, admission or activation.");
+    Ok(())
+}
+
 fn run_mode(mut args:impl Iterator<Item=OsString>,create:bool,propose:bool)->Result<(),&'static str> {
     let request=Request::parse(&mut args)?;
     let evidence=Evidence::parse(&mut args)?;
