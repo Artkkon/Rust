@@ -45,7 +45,7 @@ impl Member {
     }
 }
 
-fn body(context: &Context, members: &[Member]) -> Result<Vec<u8>, &'static str> {
+pub(super) fn body(context: &Context, members: &[Member]) -> Result<Vec<u8>, &'static str> {
     context.validate()?;
     if members.is_empty() || members.len() > MAX_MEMBERS {
         return Err("invalid replica membership count");

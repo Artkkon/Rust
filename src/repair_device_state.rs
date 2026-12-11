@@ -133,6 +133,27 @@ impl State {
         Ok(path)
     }
 
+    // A single canonical decision per predecessor in this private state.
+    // The existing ProcessLock is held across exclusive publication. A
+    // different intent ID cannot create a competing decision here.
+    fn proposal_path(&self,predecessor:&[u8;32])->PathBuf {
+        self.root.join("issued").join(format!("replacement-{}.dhpq",hex::encode(predecessor)))
+    }
+
+    pub(crate) fn publish_transition_proposal(&self,predecessor:&[u8;32],bytes:&[u8])->Result<PathBuf,&'static str>{
+        let path=self.proposal_path(predecessor);
+        publish_new_private(&path,bytes)?;
+        self.require_transition_proposal(predecessor,bytes)?;
+        Ok(path)
+    }
+
+    pub(crate) fn require_transition_proposal(&self,predecessor:&[u8;32],bytes:&[u8])->Result<(),&'static str>{
+        if crate::owner_data::read_private_bounded(&self.proposal_path(predecessor),bytes.len())?.as_slice()!=bytes {
+            return Err("proposal differs from retained predecessor decision; preserve evidence");
+        }
+        Ok(())
+    }
+
     pub(crate) fn revoke(self,owner:&Owner,device:[u8;32],phrase:&RecoveryPhrase,pass:&RecoveryPassphrase)->Result<[u8;32],&'static str>{
         self.require_active(owner,&device)?;
         Event{epoch:self.epoch.checked_add(1).ok_or("authorization epoch exhausted")?,previous:self.head,value:device}

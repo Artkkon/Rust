@@ -154,11 +154,21 @@ fn verify_intent(draft:&CheckedDraft,state:&State,evidence:&CheckedEvidence,
     Ok(id)
 }
 
-pub(crate) fn run(mut args:impl Iterator<Item=OsString>,create:bool)->Result<(),&'static str> {
+mod proposal;
+
+pub(crate) fn run(args:impl Iterator<Item=OsString>,create:bool)->Result<(),&'static str> {
+    run_mode(args,create,false)
+}
+
+pub(crate) fn run_proposal(args:impl Iterator<Item=OsString>,create:bool)->Result<(),&'static str> {
+    run_mode(args,create,true)
+}
+
+fn run_mode(mut args:impl Iterator<Item=OsString>,create:bool,propose:bool)->Result<(),&'static str> {
     let request=Request::parse(&mut args)?;
     let evidence=Evidence::parse(&mut args)?;
-    let file=PathBuf::from(field(&mut args,if create{"--device-file"}else{"--intent"})?);
-    let pin=if create {None} else {Some(digest(&mut args,"--expect-intent")?)};
+    let file=PathBuf::from(field(&mut args,if create{"--device-file"}else if propose{"--proposal"}else{"--intent"})?);
+    let pin=if create {None} else {Some(digest(&mut args,if propose{"--expect-proposal"}else{"--expect-intent"})?)};
     if args.next().is_some() {return Err("unexpected transition intent arguments");}
     let draft=request.check()?;
     if create {
@@ -168,11 +178,16 @@ pub(crate) fn run(mut args:impl Iterator<Item=OsString>,create:bool)->Result<(),
         if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
             return Err("trusted terminal required for owner recovery");
         }
-        eprintln!("Authorize transition PREPARATION ONLY {} -> {}, epoch {}, draft {}",
-            draft.plan.remove,draft.plan.candidate,draft.plan.next_epoch,hex::encode(request.draft_pin));
+        eprintln!("Authorize transition {} ONLY {} -> {}, epoch {}, draft {}",
+            if propose{"PROPOSAL"}else{"PREPARATION"},draft.plan.remove,draft.plan.candidate,draft.plan.next_epoch,hex::encode(request.draft_pin));
         let ctx=draft.plan.predecessor.context();
-        let signer={let (phrase,pass)=crate::recovery_input()?;
-            draft.owner.derive_replication_authority(&phrase,&pass,WorkloadId::from_bytes(ctx.workload),ctx.replica_epoch)?};
+        // Both keys are recovered in the same trusted terminal operation.
+        // Never start a second recovery prompt under the original deadline.
+        let (signer,next_signer)={let (phrase,pass)=crate::recovery_input()?;
+            let old=draft.owner.derive_replication_authority(&phrase,&pass,WorkloadId::from_bytes(ctx.workload),ctx.replica_epoch)?;
+            let next=if propose {Some(draft.owner.derive_replication_authority(&phrase,&pass,
+                WorkloadId::from_bytes(ctx.workload),draft.plan.next_epoch)?)} else {None};
+            (old,next)};
         let draft=request.check()?;
         let state=request.current(&draft)?;
         if &signer.public_key()!=draft.plan.predecessor.authority() {return Err("recovered transition signer differs from predecessor");}
@@ -188,6 +203,22 @@ pub(crate) fn run(mut args:impl Iterator<Item=OsString>,create:bool)->Result<(),
         let latest=request.check()?;
         let checked=evidence.check(&latest,&state,request.device,crate::replica_lab::clock()?)?;
         verify_intent(&latest,&state,&checked,request.device,&bytes,crate::replica_lab::clock()?)?;
+        if let Some(next)=next_signer {
+            let archive=proposal::archive(&evidence)?;
+            let package=proposal::issue(&latest,&state,&checked,request.device,&bytes,&archive,
+                &signer,&next,crate::replica_lab::clock()?)?;
+            // Recheck the independent context immediately before publication.
+            let current=request.check()?;
+            let checked=evidence.check(&current,&state,request.device,crate::replica_lab::clock()?)?;
+            proposal::verify(&current,&state,&checked,request.device,&archive,&package,crate::replica_lab::clock()?)?;
+            let predecessor=current.plan.predecessor.hash();
+            let saved=state.publish_transition_proposal(predecessor,&package)?;
+            println!("Saved transition-proposal-only record {}",saved.display());
+            println!("Retain independently: transition proposal BLAKE3 {}",blake3::hash(&package));
+            proposal::verify(&current,&state,&checked,request.device,&archive,&package,crate::replica_lab::clock()?)?;
+            println!("No membership transition, grant, fencing, admission or activation.");
+            return Ok(());
+        }
         let saved=state.publish_transition_intent(&id,&bytes)?;
         println!("Saved prepare-transition-only intent {}",saved.display());
         println!("Retain independently: transition intent BLAKE3 {}",blake3::hash(&bytes));
@@ -196,13 +227,20 @@ pub(crate) fn run(mut args:impl Iterator<Item=OsString>,create:bool)->Result<(),
         verify_intent(&latest,&state,&checked,request.device,&bytes,crate::replica_lab::clock()?)?;
     } else {
         let state=request.current(&draft)?;
-        let bytes=read_saved(&file,SIZE)?;
-        if blake3::hash(&bytes).as_bytes()!=&pin.ok_or("missing independent intent pin")? {
-            return Err("transition intent differs from independent pin");
+        let bytes=read_saved(&file,if propose{proposal::MAX_BYTES}else{SIZE})?;
+        if blake3::hash(&bytes).as_bytes()!=&pin.ok_or("missing independent intent or proposal pin")? {
+            return Err("transition intent or proposal differs from independent pin");
         }
         let checked=evidence.check(&draft,&state,request.device,crate::replica_lab::clock()?)?;
-        let id=verify_intent(&draft,&state,&checked,request.device,&bytes,crate::replica_lab::clock()?)?;
-        println!("Verified prepare-transition-only intent {}",hex::encode(id));
+        if propose {
+            let archive=proposal::archive(&evidence)?;
+            state.require_transition_proposal(draft.plan.predecessor.hash(),&bytes)?;
+            let id=proposal::verify(&draft,&state,&checked,request.device,&archive,&bytes,crate::replica_lab::clock()?)?;
+            println!("Verified transition-proposal-only record for intent {}",hex::encode(id));
+        } else {
+            let id=verify_intent(&draft,&state,&checked,request.device,&bytes,crate::replica_lab::clock()?)?;
+            println!("Verified prepare-transition-only intent {}",hex::encode(id));
+        }
     }
     println!("No membership transition, grant, fencing, admission or activation.");
     Ok(())

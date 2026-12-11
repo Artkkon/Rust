@@ -109,11 +109,47 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
         drop(state);
         assert_eq!(snapshot(case.dir.path()),before);
         let state=State::load(&state_dir,&owner,1,&state_pin).unwrap();
+        // Proposal publication consumes this predecessor locally without
+        // producing an extractable DHRM or DHMT signature.
+        let archive=proposal::archive(&evidence).unwrap();
+        let next_signer=owner.derive_replication_authority(&phrase,&pass,workload,2).unwrap();
+        let package=proposal::issue(&draft,&state,&checked,public,&signed,&archive,&signer,&next_signer,1003).unwrap();
+        assert_eq!(proposal::verify(&draft,&state,&checked,public,&archive,&package,1003),Ok([8;32]));
+        assert!(proposal::verify(&draft,&state,&checked,public,&archive,&package,1060).is_err());
+        assert!(proposal::issue(&draft,&state,&checked,public,&signed,&archive,&signer,&signer,1003).is_err());
+        assert!(crate::replica_transition::verify(&draft.plan.predecessor,&package).is_err());
+        let next_ctx=crate::replica_membership::Context{replica_epoch:2,..draft.plan.predecessor.context()};
+        assert!(crate::replica_membership::VerifiedMembership::verify(&package,next_ctx,
+            blake3::hash(&package).as_bytes(),&next_signer.public_key()).is_err());
+        for index in [0,6,6+SIZE,6+SIZE+32,6+SIZE+64,package.len()-129,package.len()-128,package.len()-1] {
+            let mut bad=package.clone();bad[index]^=1;
+            assert!(proposal::verify(&draft,&state,&checked,public,&archive,&bad,1003).is_err());
+        }
+        let predecessor=draft.plan.predecessor.hash();
+        assert!(state.require_transition_proposal(predecessor,&package).is_err());
+        let saved=state.publish_transition_proposal(predecessor,&package).unwrap();
+        assert!(state.require_transition_proposal(predecessor,&package).is_ok());
+        assert!(state.publish_transition_proposal(predecessor,&package).is_err());
+        // A newly signed intent with a different ID cannot bypass the slot.
+        let competing=TransitionIntent::new(&draft,&state,&checked,public,[9;32],1003,1003).unwrap();
+        let mut alternate=competing.body(&cert);
+        let msg=competing.message(&cert);
+        alternate.extend(device.sign(&msg).to_bytes());
+        alternate.extend(signer.sign_authorization(&msg).to_bytes());
+        let alternate=proposal::issue(&draft,&state,&checked,public,&alternate,&archive,&signer,&next_signer,1003).unwrap();
+        assert!(state.publish_transition_proposal(predecessor,&alternate).is_err());
+        assert!(state.require_transition_proposal(predecessor,&alternate).is_err());
+        assert_eq!(read_saved(&saved,proposal::MAX_BYTES).unwrap(),package);
+        drop(state);
+        let state=State::load(&state_dir,&owner,1,&state_pin).unwrap();
+        assert!(state.require_transition_proposal(predecessor,&package).is_ok());
+        assert!(state.publish_transition_proposal(predecessor,&alternate).is_err());
         let other=SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
         let next=state.revoke(&owner,other,&phrase,&pass).unwrap();
         let state=State::load(&state_dir,&owner,2,&next).unwrap();
         state.require_active(&owner,&public).unwrap();
         assert!(evidence.check(&draft,&state,public,1003).is_err());
         assert!(verify_intent(&draft,&state,&checked,public,&signed,1003).is_err());
+        assert!(proposal::verify(&draft,&state,&checked,public,&archive,&package,1003).is_err());
     }
 }

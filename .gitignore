@@ -83,3 +83,9 @@ replica-journal.lock
 
 # Dedicated laboratory identity lock
 dhrp-lab.lock
+
+# Owner-private repair authorizations and device revocation evidence
+*.dhpa
+*.dhpi
+*.dhrv
+repair-device-state.lock
