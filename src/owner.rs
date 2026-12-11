@@ -26,6 +26,8 @@ mod replica_readiness;
 mod replica_grant;
 mod replica_membership;
 mod replica_transition;
+#[cfg(any(windows, target_os = "linux"))]
+mod replica_repair_vote;
 mod replica_operation;
 mod replica_session;
 mod replica_receipt;

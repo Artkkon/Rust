@@ -127,6 +127,19 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
         }
         let predecessor=draft.plan.predecessor.hash();
         let package_pin=*blake3::hash(&package).as_bytes();
+        // Exercise the new public request framing against an actual signed
+        // DHPQ in the five-member fixture. No owner-private archive is exported.
+        if count==5 {
+            use crate::replica_repair_vote::{self as vote, Scope};
+            let ctx=crate::replica_membership::Context{replica_epoch:draft.plan.next_epoch,..draft.plan.predecessor.context()};
+            let roster=crate::replica_membership::body(&ctx,&draft.plan.members).unwrap();
+            let body=vote::request_body(&draft.plan.predecessor,package_pin,
+                *blake3::hash(&roster).as_bytes(),draft.plan.remove,draft.plan.candidate,
+                next_signer.public_key()).unwrap();
+            let mut request=body.clone();
+            request.extend(signer.sign_authorization(&vote::owner_message(&body)).to_bytes());
+            assert!(Scope::verify(&draft.plan.predecessor,&request,blake3::hash(&request).as_bytes()).is_ok());
+        }
         assert!(state.require_transition_proposal(predecessor,&package).is_err());
         assert!(state.require_unused_transition_proposal(predecessor).is_ok());
         assert!(proposal::audit(&draft,&state,public,&package,&package_pin,1060).is_err());

@@ -88,5 +88,8 @@ dhrp-lab.lock
 *.dhpa
 *.dhpi
 *.dhpq
+*.dhvb
+*.dhvv
+repair-votes.lock
 *.dhrv
 repair-device-state.lock
