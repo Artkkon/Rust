@@ -1,4 +1,6 @@
 //! Local ABCI lifecycle model. The only path from pending to durable is Commit.
+#[path = "check_tx.rs"]
+mod check_tx;
 #[path = "init_chain.rs"]
 mod init_chain;
 #[path = "proposals.rs"]

@@ -340,7 +340,7 @@ automatic restoration or live handshake is implemented by the planner.
 
 The [session](../tests/abci_state/session.rs) owns a newly provisioned
 or independently reopened DHAC store. Calls are serialized. These are
-Rust methods on synthetic inputs. The read-only subset and InitChain have
+Rust methods on synthetic inputs. The read-only subset, InitChain and CheckTx have
 separate socket tests. There is no running CometBFT instance.
 
 - Info returns the last published height and AppHash, including while
@@ -489,3 +489,31 @@ CometBFT v0.38.27 Go validator ordering and message serialization. They
 test a local socket pair, not a live consensus connection. Fresh generated
 genesis files are not automatically compatible. A future configuration
 loader must independently verify the expected profile before accepting it.
+
+## CheckTx on the laboratory mempool connection
+
+The [CheckTx handler](../tests/abci_state/check_tx.rs) accepts one
+bounded frame at a time. Request tags 8 and 2 select CheckTx and Flush.
+Response tags 9 and 3 carry their replies. The shared 4096-byte frame
+limit still applies. Flush drains buffered responses in request order.
+There is no persistent listener, concurrent dispatch or local queue.
+
+Both NEW (0, omitted on the wire) and RECHECK (1) call the same read-only
+admission method. A well-framed invalid transaction returns code 1 with
+no diagnostic fields. Success returns code 0. No result reserves a slot.
+While a block is pending, admission still uses the last published slots
+and the following height. After Commit, rechecking a consumed slot fails.
+
+An unknown mode, noncanonical envelope, unexpected method, incomplete
+frame, unavailable session or I/O error fails the exchange. Discard the
+connection on error. A failed reply cannot change application state.
+This strict subset targets the pinned Go encoder. It does not claim
+compatibility with arbitrary protobuf encodings.
+
+Run `cargo test --locked --offline --test abci_state check_tx_tests`.
+The [tests](../tests/abci_state/check_tx_tests.rs) compare SHA-256
+digests of four complete frames against independently signed Go fixtures.
+The fixtures use synthetic slot X, first height 1, last height 11,
+operation 6 for REPLACE and 9 for CANCEL. Go crypto/ed25519 signs each
+role and CometBFT v0.38.27 abci.WriteMessage serializes both modes.
+A separate loopback test sends several requests followed by Flush.
