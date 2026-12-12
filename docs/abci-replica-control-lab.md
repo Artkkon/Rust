@@ -631,8 +631,30 @@ This mode does not start validators or activate replicas.
 Until Commit, Info and CheckTx still see the previous checkpoint.
 Commit publishes once. A successful process exit requires the expected
 next head on disk. A lost reply or another socket error can occur after
-publication. Preserve the directory and use check-at with independently
-known heads before retrying.
+publication. Preserve the directory and reconcile before deciding what to do.
+
+### Inspect an uncertain Commit
+
+After the server exits, pass the same two independent pins used at startup.
+
+```text
+demo-dhax-checkpoint reconcile <pins> <genesis> <directory> <height> <block> <apphash> <next-height> <next-block> <next-apphash>
+```
+
+The command holds the writer lock while verifying one image against the
+two alternatives. It never writes the checkpoint or resubmits a block.
+Both matches exit successfully. Read the label before acting.
+
+- `matches-next` means the pinned successor is on disk. Do not replay it.
+- `matches-prior` means the previous image is on disk. Check independent
+  engine history before any retry. A restored older file can also match.
+- A nonzero exit leaves the outcome unresolved. Preserve the files and
+  investigate lock contention, mismatched pins or damage.
+
+Only the matched head is verified. This cannot prove history, quorum
+or the absence of rollback. Use check-at when exactly one head is valid.
+
+Run `cargo test --locked --offline --test abci_auth --test abci_state dhac_reconcile`.
 
 Run the admission and one-block CLI tests together with
 `cargo test --locked --offline --test abci_auth --test abci_state -- abci_admission abci_server`.

@@ -224,3 +224,27 @@ fn dhac_sequence_invalid_suffix_never_publishes_valid_prefix() {
     assert_eq!(reopened.advance(candidate, &[&valid]).unwrap(), candidate);
     assert_eq!(open(&root, candidate).unwrap().head(), candidate);
 }
+
+#[test]
+fn dhac_reconcile_genesis_lock_and_exact_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let store = fresh(&root);
+    let prior = store.head();
+    let next = store.preview_next([11; 32], &[]).unwrap();
+    let inspect = || {
+        Store::reconcile(
+            &root,
+            &validators(),
+            &[(pins(X), LABELS), (pins(Y), LABELS)],
+            prior,
+            next,
+        )
+    };
+    assert_eq!(inspect().unwrap(), prior);
+    let store = open(&root, prior).unwrap();
+    assert!(inspect().is_err());
+    store.advance(next, &[]).unwrap();
+    assert!(open(&root, prior).is_err());
+    assert_eq!(inspect().unwrap(), next);
+}

@@ -19,6 +19,15 @@ pub struct Head {
     pub app_hash: Id,
 }
 
+impl Head {
+    pub(super) fn follows(self, prior: Self) -> bool {
+        prior.height.checked_add(1) == Some(self.height)
+            && self.height <= i64::MAX as u64
+            && self.block != [0; 32]
+            && self.block != prior.block
+    }
+}
+
 pub struct Store<'a> {
     root: PathBuf,
     _lock: File,
@@ -110,13 +119,39 @@ impl<'a> Store<'a> {
         entries: &[(Pins<'a>, Labels)],
         expected: Head,
     ) -> io::Result<Self> {
+        Self::open_matching(root, validators, entries, expected, None)
+    }
+
+    /// Identify the current image only. Never return a writable handle
+    /// validated against an alternative head or replay the transaction.
+    pub fn reconcile(
+        root: &Path,
+        validators: &[Id; 5],
+        entries: &[(Pins<'a>, Labels)],
+        prior: Head,
+        next: Head,
+    ) -> io::Result<Head> {
+        require((prior.height == 0) == (prior.block == [0; 32]) && next.follows(prior))?;
+        Self::open_matching(root, validators, entries, prior, Some(next))?.verified_head()
+    }
+
+    fn open_matching(
+        root: &Path,
+        validators: &[Id; 5],
+        entries: &[(Pins<'a>, Labels)],
+        prior: Head,
+        next: Option<Head>,
+    ) -> io::Result<Self> {
         let machine = Machine::new(validators, entries).map_err(|_| invalid())?;
         let mut store = Self::locked(root, machine, false)?;
+        let bytes = read(root, PREFIX + HEADER + entries.len() * RECORD)?;
+        // The block ID only selects a candidate. Full reconstruction and
+        // byte equality below remain mandatory for either pinned image.
+        let expected = next.filter(|h| bytes[5..37] == h.block).unwrap_or(prior);
         require(
             expected.height <= i64::MAX as u64
                 && (expected.height == 0) == (expected.block == [0; 32]),
         )?;
-        let bytes = read(root, PREFIX + HEADER + entries.len() * RECORD)?;
         store.block = expected.block;
         store.machine.height = expected.height;
 

@@ -165,3 +165,6 @@ fn malformed_commit_does_not_publish() {
         no_reply(c, &[90, 0, 90, 0]);
     });
 }
+
+#[path = "reconcile.rs"]
+mod dhac_reconcile;

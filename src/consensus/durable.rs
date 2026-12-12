@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-serve|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-serve|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -60,6 +60,20 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let root = Path::new(dir);
 
     match (mode.to_str(), params) {
+        (Some("reconcile"), [_, _, _, _, _, _]) => {
+            let prior = head(&params[..3])?;
+            let next = head(&params[3..])?;
+            let found =
+                Store::reconcile(root, &keys, &entries, prior, next).map_err(|_| STORAGE)?;
+            return Ok(report(
+                if found == prior {
+                    "matches-prior"
+                } else {
+                    "matches-next"
+                },
+                found,
+            ));
+        }
         (Some("abci-serve"), [_, _, _, _, _, _]) => {
             use super::machine::checkpoint::session::{server::Server, Session};
             use std::io::Write;

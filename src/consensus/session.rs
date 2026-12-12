@@ -61,11 +61,7 @@ impl<'a> Session<'a> {
     /// Only the offline, externally pinned runner uses this restriction.
     pub fn pinned(store: Store<'a>, expected: Head) -> Result<Self, Error> {
         let mut app = Self::new(store);
-        if app.durable.height.checked_add(1) != Some(expected.height)
-            || expected.height > i64::MAX as u64
-            || expected.block == [0; 32]
-            || expected.block == app.durable.block
-        {
+        if !expected.follows(app.durable) {
             return Err(Error::Block);
         }
         app.expected = Some(expected);
