@@ -171,13 +171,41 @@ impl<'a> Store<'a> {
         txs: &[&[u8]],
         observe: impl Fn(bool),
     ) -> io::Result<(Self, Vec<u32>)> {
+        let codes = self.stage_block(h, block, txs)?;
+        self.publish(observe)?;
+        Ok((self, codes))
+    }
+
+    fn stage_block(&mut self, h: u64, block: Id, txs: &[&[u8]]) -> io::Result<Vec<u32>> {
         require(block != [0; 32] && block != self.block)?;
         let prior = self.encoded();
         require(read(&self.root, prior.len())? == prior)?;
         let codes = self.machine.execute(h, txs).map_err(|_| invalid())?;
         self.block = block;
-        self.publish(observe)?;
-        Ok((self, codes))
+        Ok(codes)
+    }
+
+    // Offline proposals must be entirely valid. The engine's execution path
+    // above still returns an ordered code for every transaction in a block.
+    fn stage_proposal(&mut self, h: u64, block: Id, txs: &[&[u8]]) -> io::Result<Head> {
+        let codes = self.stage_block(h, block, txs)?;
+        require(codes.iter().all(|&code| code == 0))?;
+        Ok(self.head())
+    }
+
+    /// Consume the handle so a preview can never leak into a later commit.
+    pub fn preview_next(mut self, block: Id, txs: &[&[u8]]) -> io::Result<Head> {
+        let h = self.machine.height().checked_add(1).ok_or_else(invalid)?;
+        self.stage_proposal(h, block, txs)
+    }
+
+    /// Hold the writer lock from verified reopen through publication. A
+    /// rejected operation or conflicting expected head must not advance height.
+    pub fn advance(mut self, expected: Head, txs: &[&[u8]]) -> io::Result<Head> {
+        let candidate = self.stage_proposal(expected.height, expected.block, txs)?;
+        require(candidate == expected)?;
+        self.publish(|_| {})?;
+        Ok(candidate)
     }
 
     fn publish(&self, observe: impl Fn(bool)) -> io::Result<()> {

@@ -105,3 +105,6 @@ fn locked_or_torn_state_cannot_be_reset() {
     invoke(root, "save", 12, CANCEL, false);
     assert_eq!(fs::read(root.join(STATE)).unwrap(), b"DHAC");
 }
+
+#[path = "sequence.rs"]
+mod dhac_sequence;

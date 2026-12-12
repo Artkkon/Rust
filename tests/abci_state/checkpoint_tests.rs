@@ -205,3 +205,22 @@ fn before_publish() {
 fn after_publish() {
     crash(true)
 }
+
+#[test]
+fn dhac_sequence_invalid_suffix_never_publishes_valid_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let store = fresh(&root);
+    let initial = store.head();
+    let valid = tx(X, 6);
+    let candidate = store.preview_next([1; 32], &[&valid]).unwrap();
+    // The second operation fails, but would yield the same state hash if ignored.
+    let duplicate: &[&[u8]] = &[&valid, &valid];
+    assert!(open(&root, initial)
+        .unwrap()
+        .advance(candidate, duplicate)
+        .is_err());
+    let reopened = open(&root, initial).unwrap();
+    assert_eq!(reopened.advance(candidate, &[&valid]).unwrap(), candidate);
+    assert_eq!(open(&root, candidate).unwrap().head(), candidate);
+}

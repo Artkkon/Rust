@@ -339,6 +339,42 @@ the live replica store untouched. Keep the writer lock marker in place.
 Run `cargo test --locked --offline --test abci_auth cli::checkpoint` for
 the separate-process CLI tests.
 
+## Sequential offline checkpoints
+
+Use one private lab directory and the same trusted pins and genesis files
+throughout. The earlier save and check commands still target height one.
+The sequential commands accept these positional arguments.
+
+```text
+demo-dhax-checkpoint init <pins> <genesis> <new-directory>
+demo-dhax-checkpoint check-at <pins> <genesis> <directory> <height> <block> <apphash>
+demo-dhax-checkpoint preview-next <pins> <genesis> <directory> <height> <block> <apphash> <new-block> <payload>
+demo-dhax-checkpoint advance <pins> <genesis> <directory> <height> <block> <apphash> <new-height> <new-block> <new-apphash> <payload>
+```
+
+- Init creates height zero. Retain the printed AppHash separately.
+  The genesis block ID is 64 zeros. Every other block ID is nonzero
+  and must differ from its immediate predecessor. IDs and AppHashes
+  are 64 hexadecimal digits. Heights use canonical unsigned decimal.
+- Supply the independently retained current height, block ID and AppHash
+  on every subsequent call. Check-at validates that head against disk.
+  Replacing both the external reference and the checkpoint with a
+  consistent older pair cannot be detected by this lab.
+- Payload is either the literal `--empty` or one raw transaction file.
+  Preview-next computes the candidate AppHash without publishing.
+  Advance reopens the current head under lock and executes the same
+  inputs again. It requires the exact next height, successful transaction
+  codes and the expected new AppHash before publication. A rejected
+  operation cannot silently become an empty block.
+- The one-slot model is terminal after replacement or cancellation.
+  Empty blocks may continue. These commands do not track all historical
+  block IDs, prove consensus finality or activate live replica changes.
+
+Run `cargo test --locked --offline --test abci_auth --test abci_state dhac_sequence`
+to check the new process and store paths. The CLI tests pin SHA-256
+vectors calculated separately in Go for genesis, an empty first block,
+a replacement at height two and an empty third block.
+
 ## Experimental DHAC v1 local checkpoints
 
 The [checkpoint store](../src/consensus/machine/checkpoint.rs) is a lab
