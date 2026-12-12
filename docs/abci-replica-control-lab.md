@@ -996,7 +996,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | --cancel cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--cancel | --offline-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1031,11 +1031,29 @@ The slot becomes terminal only at Commit.
 The optional probe must be a signed replacement for the same initial
 slot, valid at height three. The supervisor checks admission on a separate
 control machine after two empty blocks. After cancellation it checks
-that each reopened store rejects the same bytes at height three.
+that each reopened store with a committed cancellation rejects the same bytes at height three.
 An invalid control fails the experiment. No engine proposes the probe,
 and neither the control nor the reopened stores commit a third block.
 
-After all five engines report the target commit, the supervisor stops
+For a one-engine failure use `--offline-cancel` instead of `--cancel`.
+All five start with the same validator set. Only nodes 0 through 3 receive
+the cancellation plan. After persisting the first block, these four
+applications hold their Commit acknowledgements for up to 30 seconds.
+The supervisor compares the four heads, waits for node4 to report the
+first commit, terminates that child and waits for its exit. Its server
+must return the same verified first head before the supervisor releases
+the four replies. If the supervisor channel closes or times out, the
+affected session halts with its published first checkpoint intact.
+
+This mode requires the four remaining validators to agree at height two
+without changing voting power. The supervisor reopens node4 against the
+first head and verifies the unchanged slot still accepts that cancellation
+in a height-two preview. It checks the other four against the second head,
+including the optional replacement probe. Node4 stays offline. This test
+does not exercise catch-up or a failure of a separate physical host.
+
+In the fully online modes, after all five engines report the target commit,
+the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
 five heads must agree on height, block ID and AppHash. The application hash
 must also match local execution of the planned blocks. The command reopens
@@ -1055,7 +1073,7 @@ With DH_COMETBFT pointing to a trusted v0.38.27 executable, the focused
 tests build their own synthetic inputs and compute the local test digest.
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline
 ```
 
 ## Node-managed observer at genesis

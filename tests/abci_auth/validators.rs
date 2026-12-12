@@ -211,3 +211,44 @@ fn managed_cancel_blocks_valid_replacement_after_five_reopens() {
     assert_eq!(fs::read(root.join("tx")).unwrap(), cancel);
     assert_eq!(fs::read(root.join("probe")).unwrap(), probe);
 }
+
+#[test]
+#[ignore = "requires DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn managed_offline_cancel_leaves_fifth_at_verified_first_block() {
+    let dir = setup(false);
+    let root = dir.path();
+    labels(root);
+    let pins = crate::fixture();
+    let mut candidate = crate::unsigned(&pins, true);
+    candidate.first = 3;
+    candidate.last = 3;
+    candidate.operation = [31; 32];
+    fs::write(root.join("probe"), crate::signed(candidate)).unwrap();
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let out = launch(
+        root,
+        &exe,
+        &digest(&exe),
+        &["--offline-cancel", "tx", "probe"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("DHAC lab four-cancelled-probe-rejected-node4-at-1 height=2 AppHash="));
+}
+
+#[test]
+fn managed_offline_cancel_requires_cancellation_before_spawn() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let bad = launch(
+        root,
+        Path::new("absent"),
+        &"00".repeat(32),
+        &["--offline-cancel", "tx"],
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid signed cancellation"));
+}

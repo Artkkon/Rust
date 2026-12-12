@@ -37,8 +37,10 @@ enum Phase {
 
 // The disposable lab proposes an empty genesis block, optionally followed
 // by exactly one externally signed operation at height two.
+use std::sync::mpsc::{channel, Receiver, Sender};
 struct Lab {
     operation: Option<Vec<u8>>,
+    pause: Option<(Sender<Head>, Receiver<()>)>,
 }
 
 impl Lab {
@@ -94,8 +96,22 @@ impl<'a> Session<'a> {
         }
         app.lab = Some(Lab {
             operation: operation.map(<[u8]>::to_vec),
+            pause: None,
         });
         Ok(app)
+    }
+
+    /// Disposable fault experiment only. Never pause a normal ABCI session.
+    pub fn pause_first_commit(&mut self) -> Result<(Receiver<Head>, Sender<()>), Error> {
+        let lab = self.lab.as_mut().ok_or(Error::Order)?;
+        if lab.pause.is_some() || lab.operation.is_none() || !matches!(self.phase, Phase::NeedInit)
+        {
+            return Err(Error::Order);
+        }
+        let (notify, head) = channel();
+        let (release, wait) = channel();
+        lab.pause = Some((notify, wait));
+        Ok((head, release))
     }
 
     /// Only the offline, externally pinned runner uses this restriction.
@@ -224,6 +240,15 @@ impl<'a> Session<'a> {
         }
         self.store.publish(observe).map_err(|_| Error::Storage)?;
         self.durable = self.store.head();
+        // Already published. If supervision is lost, stay halted and require reopen.
+        if let Some((notify, wait)) = self.lab.as_mut().and_then(|lab| lab.pause.take()) {
+            notify.send(self.durable).map_err(|_| Error::Order)?;
+            wait.recv_timeout(std::time::Duration::from_secs(30))
+                .map_err(|_| Error::Order)?;
+            if self.store.verified_head().map_err(|_| Error::Storage)? != self.durable {
+                return Err(Error::Storage);
+            }
+        }
         self.phase = Phase::Ready;
         Ok(0)
     }

@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | --cancel cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--cancel | --offline-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -72,20 +72,33 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
         let transaction = |path: &OsString| read_file(Path::new(path), wire::MAX_BYTES);
         let (digest, plan) = match params {
             [digest] => (digest, Plan::Empty),
-            [digest, tx] if tx != "--cancel" => (digest, Plan::Replace(transaction(tx)?)),
-            [digest, flag, tx, rest @ ..] if flag == "--cancel" && rest.len() <= 1 => (
-                digest,
-                Plan::Cancel {
-                    bytes: transaction(tx)?,
-                    probe: rest.first().map(transaction).transpose()?,
-                },
-            ),
+            [digest, tx] if tx != "--cancel" && tx != "--offline-cancel" => {
+                (digest, Plan::Replace(transaction(tx)?))
+            }
+            [digest, flag, tx, rest @ ..]
+                if (flag == "--cancel" || flag == "--offline-cancel") && rest.len() <= 1 =>
+            {
+                (
+                    digest,
+                    Plan::Cancel {
+                        bytes: transaction(tx)?,
+                        offline: flag == "--offline-cancel",
+                        probe: rest.first().map(transaction).transpose()?,
+                    },
+                )
+            }
             _ => return Err(CHECKPOINT_USAGE),
         };
         let labels =
             super::preview::labels(&mut std::str::from_utf8(&config).map_err(|_| INVALID)?.lines())
                 .ok_or(INVALID)?;
         let label = match &plan {
+            Plan::Cancel {
+                offline: true,
+                probe: Some(_),
+                ..
+            } => "four-cancelled-probe-rejected-node4-at-1",
+            Plan::Cancel { offline: true, .. } => "four-cancelled-node4-at-1",
             Plan::Cancel { probe: Some(_), .. } => "five-validators-cancelled-probe-rejected",
             Plan::Cancel { .. } => "five-validators-cancelled",
             _ => "five-validators-reopened",

@@ -80,6 +80,7 @@ pub(super) enum Plan {
     Replace(Vec<u8>),
     Cancel {
         bytes: Vec<u8>,
+        offline: bool,
         probe: Option<Vec<u8>>,
     },
 }
@@ -125,7 +126,7 @@ impl Plan {
                 2,
                 "invalid signed replacement for lab height 2",
             ),
-            Self::Cancel { bytes, probe } => {
+            Self::Cancel { bytes, probe, .. } => {
                 check(
                     bytes,
                     true,
@@ -196,6 +197,9 @@ fn network(
         .collect();
     let genesis = genesis(keys, chain, &initial);
     reference.execute(1, &[]).map_err(|_| fail())?;
+    let first_hash = reference.app_hash();
+    let first_slot = reference.slot(&slot);
+    let offline = matches!(plan, Plan::Cancel { offline: true, .. });
     // The probe is advisory only. Demonstrate that it would be admissible
     // at exactly the same height on an otherwise unchanged control machine.
     if let Some(probe) = plan.probe() {
@@ -231,10 +235,20 @@ fn network(
     } else {
         "height=1"
     };
+    let mut pauses = Vec::new();
     let mut servers = Vec::new();
     for (i, home) in homes.iter().enumerate() {
         let store = Store::create(&home.join("lab"), &keys, &entries)?;
-        let app = Session::validator_lab(store, plan.operation()).map_err(|_| fail())?;
+        // The isolated fifth application is never provisioned for height two.
+        let operation = if offline && i == 4 {
+            None
+        } else {
+            plan.operation()
+        };
+        let mut app = Session::validator_lab(store, operation).map_err(|_| fail())?;
+        if offline && i < 4 {
+            pauses.push(app.pause_first_commit().map_err(|_| fail())?);
+        }
         let server = Server::bind(app, entries.clone())?;
         let abci = server.address()?;
         let addr = ports[i].local_addr()?;
@@ -266,8 +280,10 @@ timeout_commit = "5s"
         )?;
         servers.push(server);
     }
-    let stop = AtomicBool::new(false);
-    let head = thread::scope(|scope| -> io::Result<Head> {
+    let stops: [AtomicBool; 5] = std::array::from_fn(|_| AtomicBool::new(false));
+    let (head, stopped) = thread::scope(|scope| -> io::Result<(Head, Option<Head>)> {
+        // Drop release senders on any early return before scoped workers join.
+        let pauses = pauses;
         let mut nodes = Vec::new();
         let mut workers = Vec::new();
         for ((home, port), server) in homes.iter().zip(ports).zip(servers) {
@@ -275,11 +291,47 @@ timeout_commit = "5s"
             let mut cmd = command(exe, home, "start");
             cmd.stdout(log.try_clone()?).stderr(log);
             drop(port);
-            nodes.push(Engine(cmd.spawn()?, &stop));
-            let cancel = &stop;
+            let cancel = &stops[nodes.len()];
+            nodes.push(Engine(cmd.spawn()?, cancel));
             workers.push(scope.spawn(move || server.serve_validator_lab(cancel)));
         }
         let deadline = Instant::now() + Duration::from_secs(45);
+        let stopped = if offline {
+            let mut first = None;
+            for (published, _) in &pauses {
+                let h = published
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| fail())?;
+                if h.height != 1 || h.app_hash != first_hash || *first.get_or_insert(h) != h {
+                    return Err(fail());
+                }
+            }
+            let first = first.ok_or_else(fail)?;
+            let mut fifth = nodes.pop().ok_or_else(fail)?;
+            while !committed(&homes[4], "height=1")? {
+                if Instant::now() >= deadline || fifth.0.try_wait()?.is_some() {
+                    return Err(fail());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            fifth.0.kill()?;
+            fifth.0.wait()?;
+            drop(fifth);
+            let held = workers
+                .pop()
+                .ok_or_else(fail)?
+                .join()
+                .map_err(|_| fail())??;
+            if held != first {
+                return Err(fail());
+            }
+            for (_, release) in pauses {
+                release.send(()).map_err(|_| fail())?;
+            }
+            Some(first)
+        } else {
+            None
+        };
         loop {
             if Instant::now() >= deadline || workers.iter().any(|w| w.is_finished()) {
                 return Err(fail());
@@ -304,9 +356,20 @@ timeout_commit = "5s"
                 return Err(fail());
             }
         }
-        common.ok_or_else(fail)
+        Ok((common.ok_or_else(fail)?, stopped))
     })?;
-    for home in &homes {
+    if let Some(first) = stopped {
+        let store = Store::reopen(&homes[4].join("lab"), &keys, &entries, first)?;
+        if store.verified_head()? != first
+            || store.view().slot(&slot) != first_slot
+            || !store
+                .view()
+                .accepts_proposal(2, &[plan.operation().ok_or_else(fail)?])
+        {
+            return Err(fail());
+        }
+    }
+    for home in homes.iter().take(if offline { 4 } else { 5 }) {
         let store = Store::reopen(&home.join("lab"), &keys, &entries, head)?;
         if store.verified_head()? != head
             || store.view().slot(&slot) != reference.slot(&slot)

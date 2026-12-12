@@ -359,3 +359,50 @@ fn managed_cancel_only_becomes_terminal_after_commit() {
     assert_eq!(reopened.check_tx(&candidate).unwrap(), 1);
     assert_eq!(reopened.check_tx(&bytes).unwrap(), 1);
 }
+
+#[test]
+fn managed_offline_lost_supervisor_keeps_first_commit_and_halts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let mut app = Session::validator_lab(create(&root), Some(&replacement())).unwrap();
+    let (head, release) = app.pause_first_commit().unwrap();
+    assert!(app.pause_first_commit().is_err());
+    init(&mut app).unwrap();
+    app.finalize_block(1, &[1; 32], &[]).unwrap();
+    drop(release);
+    assert!(app.commit().is_err());
+    let durable = head.try_recv().unwrap();
+    assert_eq!(durable.height, 1);
+    assert!(app.info().is_err());
+    assert!(app.finalize_block(2, &[2; 32], &[&replacement()]).is_err());
+    drop(app);
+    assert_eq!(reopen(&root, durable).info().unwrap().height, 1);
+}
+
+#[test]
+fn managed_offline_pause_is_one_shot_and_lab_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let mut regular = Session::new(create(&root));
+    assert!(regular.pause_first_commit().is_err());
+    let second = dir.path().join("second");
+    let tx = replacement();
+    let mut app = Session::validator_lab(create(&second), Some(&tx)).unwrap();
+    let (head, release) = app.pause_first_commit().unwrap();
+    init(&mut app).unwrap();
+    app.finalize_block(1, &[1; 32], &[]).unwrap();
+    let worker = std::thread::spawn(move || {
+        app.commit().unwrap();
+        app
+    });
+    let first = head
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(first.block, [1; 32]);
+    assert!(!worker.is_finished());
+    release.send(()).unwrap();
+    let mut app = worker.join().unwrap();
+    app.finalize_block(2, &[2; 32], &[&tx]).unwrap();
+    app.commit().unwrap();
+    assert_eq!(app.info().unwrap().height, 2);
+}
