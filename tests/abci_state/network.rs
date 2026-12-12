@@ -16,6 +16,51 @@ fn hex(id: &Id) -> String {
 #[test]
 #[ignore = "requires Go on PATH and DH_COMETBFT pointing to a trusted v0.38.27 binary"]
 fn network_progress() {
+    run(None);
+}
+
+#[test]
+#[ignore = "requires Go on PATH and DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn network_signed_replacement() {
+    let mut request = crate::request(X, 6);
+    request.first = 2;
+    request.last = 2;
+    run(Some(&crate::signed(request)));
+}
+
+fn committed(log: &str, height: &str) -> bool {
+    log.lines()
+        .any(|l| l.contains("committed state") && l.split_whitespace().any(|f| f == height))
+}
+
+// This lab accepts only the pinned engine's small HTTP response for a
+// synthetic CheckTx. Admission alone is never evidence of execution.
+fn submit(addr: std::net::SocketAddr, tx: &[u8], code: u32) {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let timeout = Duration::from_secs(2);
+    let mut socket = std::net::TcpStream::connect_timeout(&addr, timeout).unwrap();
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    socket.set_write_timeout(Some(timeout)).unwrap();
+    let data: String = tx.iter().map(|b| format!("{b:02x}")).collect();
+    write!(
+        socket,
+        "GET /broadcast_tx_sync?tx=0x{data} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    socket.take(8193).read_to_string(&mut response).unwrap();
+    assert!(response.len() <= 8192);
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.lines().next().unwrap().ends_with(" 200 OK"));
+    let hash = hex(&Sha256::digest(tx).into());
+    let expected = format!(
+        r#"{{"jsonrpc":"2.0","id":-1,"result":{{"code":{code},"data":"","log":"","codespace":"","hash":"{hash}"}}}}"#
+    );
+    assert_eq!(body.trim_end(), expected, "unexpected CheckTx RPC response");
+}
+
+fn run(tx: Option<&[u8]>) {
     let exe = engine();
     let dir = tempfile::tempdir().unwrap();
     let (keys, _) = prepare(&exe, dir.path());
@@ -24,9 +69,20 @@ fn network_progress() {
         .collect::<Vec<_>>();
     let entries = vec![(pins(X), LABELS), (pins(Y), LABELS)];
     let mut expected = Machine::new(&keys, &entries).unwrap();
-    for h in 1..=2 {
-        expected.execute(h, &[]).unwrap();
+    expected.execute(1, &[]).unwrap();
+    if let Some(bytes) = tx {
+        assert_eq!(expected.execute(2, &[bytes]).unwrap(), [0]);
+        let slot = expected.slot(&X).unwrap();
+        assert_eq!(slot.status, crate::Status::Replaced([6; 32]));
+        assert_eq!(slot.replica_epoch, 2);
+        assert_eq!(slot.authority, pins(X).next);
+        assert_eq!(expected.slot(&Y).unwrap().status, crate::Status::Open);
+    } else {
+        expected.execute(2, &[]).unwrap();
     }
+    let rpc_port = tx.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let rpc = rpc_port.as_ref().map(|p| p.local_addr().unwrap());
+    let interval = if tx.is_some() { "4s" } else { "1500ms" };
     let app_hash = expected.app_hash();
     let state = expected.canonical_state();
 
@@ -55,12 +111,16 @@ fn network_progress() {
             .join(",");
         let abci = servers[i].address().unwrap();
         let p2p = ports[i].local_addr().unwrap();
+        let endpoint = rpc
+            .filter(|_| i == 0)
+            .map(|a| format!("tcp://{a}"))
+            .unwrap_or_default();
         fs::write(
             home.join("config/config.toml"),
             format!(
                 r#"proxy_app = "tcp://{abci}"
 [rpc]
-laddr = ""
+laddr = "{endpoint}"
 [p2p]
 laddr = "tcp://{p2p}"
 persistent_peers = "{others}"
@@ -69,7 +129,7 @@ addr_book_strict = false
 pex = false
 upnp = false
 [consensus]
-timeout_commit = "1500ms"
+timeout_commit = "{interval}"
 "#
             ),
         )
@@ -81,14 +141,17 @@ timeout_commit = "1500ms"
             .map(|s| scope.spawn(move || s.serve_network()))
             .collect::<Vec<_>>();
         let mut nodes = Vec::new();
+        let mut rpc_port = rpc_port;
         for (home, port) in homes.iter().zip(ports) {
             let file = fs::File::create(home.join("engine.log")).unwrap();
             let mut cmd = command(&exe, home, "start");
             cmd.stdout(file.try_clone().unwrap()).stderr(file);
             drop(port);
+            drop(rpc_port.take());
             nodes.push(Engine(cmd.spawn().unwrap()));
         }
         let deadline = Instant::now() + Duration::from_secs(30);
+        let mut pending = tx;
         let mut common = None;
         let mut seen = [false; 5];
         while !seen.iter().all(|v| *v) {
@@ -100,12 +163,17 @@ timeout_commit = "1500ms"
                         && Instant::now() < deadline,
                     "node{i} stopped or timed out: {log}"
                 );
+                if i == 0 && pending.is_some() && committed(&log, "height=1") {
+                    let bytes = pending.take().unwrap();
+                    let mut bad = bytes.to_vec();
+                    *bad.last_mut().unwrap() ^= 1;
+                    submit(rpc.unwrap(), &bad, 1);
+                    submit(rpc.unwrap(), bytes, 0);
+                    println!("node0: bad signature rejected, signed replacement admitted");
+                }
                 if seen[i]
                     || !log.contains("This node is a validator")
-                    || !log.lines().any(|l| {
-                        l.contains("committed state")
-                            && l.split_whitespace().any(|f| f == "height=2")
-                    })
+                    || !committed(&log, "height=2")
                 {
                     continue;
                 }
@@ -121,6 +189,7 @@ timeout_commit = "1500ms"
             }
             thread::sleep(Duration::from_millis(25));
         }
+        assert!(pending.is_none());
         drop(nodes);
         for worker in workers {
             if let Err(e) = worker.join().unwrap() {
@@ -145,6 +214,9 @@ timeout_commit = "1500ms"
         assert_eq!(reopened.head(), head);
     }
     dir.close().unwrap();
+    if tx.is_some() {
+        println!("PASS: signed replacement of X at epoch 2, Y unchanged on all five nodes");
+    }
     println!(
         "PASS: five validators committed and reopened height 2, AppHash {}",
         hex(&app_hash)

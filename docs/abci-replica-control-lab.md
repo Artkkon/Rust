@@ -682,3 +682,28 @@ uses a 1.5-second commit interval. Hashes vary between runs.
 This is a local integration test on one machine. It does not independently
 verify commit signatures, restart the engines, submit transactions, or
 exercise failover, live workload activation or payments.
+
+## Signed synthetic replacement through one engine
+
+With the same Go and DH_COMETBFT settings, run
+
+```
+cargo test --locked --offline --test abci_state network_signed_replacement -- --ignored --nocapture
+```
+
+Only this scenario enables a temporary unauthenticated RPC endpoint on
+node0 at 127.0.0.1 with an ephemeral port. Use a trusted host and synthetic
+data only. The commit interval is four seconds. After node0 reports height
+one, the test sends two broadcast_tx_sync requests to that node. The
+first changes one signature byte and must return code 1. The second
+carries the original owner, current and successor signatures and must
+return code 0. Both responses must match the pinned compact JSON format,
+including the SHA-256 digest of the submitted bytes.
+
+The replacement is valid only at height two. The same checkpoint checks
+as the empty-block test now use a reference execution with X replaced
+at replica epoch two under the successor authority and Y unchanged.
+All five durable states must match and reopen after engine shutdown.
+A late submission or missed checkpoint window fails the test. This
+exercises a synthetic control transition only. No workload is copied,
+no real grants are issued and no production keys are used.
