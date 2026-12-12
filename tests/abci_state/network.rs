@@ -16,16 +16,36 @@ fn hex(id: &Id) -> String {
 #[test]
 #[ignore = "requires Go on PATH and DH_COMETBFT pointing to a trusted v0.38.27 binary"]
 fn network_progress() {
-    run(None);
+    run(Scenario::Empty);
 }
 
 #[test]
 #[ignore = "requires Go on PATH and DH_COMETBFT pointing to a trusted v0.38.27 binary"]
 fn network_signed_replacement() {
-    let mut request = crate::request(X, 6);
-    request.first = 2;
-    request.last = 2;
-    run(Some(&crate::signed(request)));
+    run(Scenario::Replace);
+}
+
+#[test]
+#[ignore = "requires Go on PATH and DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn network_one_offline_cancel() {
+    run(Scenario::CancelAfterStop);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Empty,
+    Replace,
+    CancelAfterStop,
+}
+
+fn checkpoint(home: &std::path::Path, hash: &Id, state: &[u8]) -> Id {
+    let bytes = fs::read(home.join("lab/state.dhac")).unwrap();
+    assert_eq!(&bytes[..5], b"DHAC\x01");
+    let block: Id = bytes[5..37].try_into().unwrap();
+    assert_ne!(block, [0; 32]);
+    assert_eq!(&bytes[37..69], hash);
+    assert_eq!(&bytes[69..], state);
+    block
 }
 
 fn committed(log: &str, height: &str) -> bool {
@@ -60,7 +80,20 @@ fn submit(addr: std::net::SocketAddr, tx: &[u8], code: u32) {
     assert_eq!(body.trim_end(), expected, "unexpected CheckTx RPC response");
 }
 
-fn run(tx: Option<&[u8]>) {
+fn run(scenario: Scenario) {
+    let offline = scenario == Scenario::CancelAfterStop;
+    let active = if offline { 4 } else { 5 };
+    let signed = match scenario {
+        Scenario::Empty => None,
+        Scenario::Replace => Some(crate::request(X, 6)),
+        Scenario::CancelAfterStop => Some(crate::request(Y, 9)),
+    }
+    .map(|mut req| {
+        req.first = 2;
+        req.last = 2;
+        crate::signed(req)
+    });
+    let tx = signed.as_deref();
     let exe = engine();
     let dir = tempfile::tempdir().unwrap();
     let (keys, _) = prepare(&exe, dir.path());
@@ -70,13 +103,23 @@ fn run(tx: Option<&[u8]>) {
     let entries = vec![(pins(X), LABELS), (pins(Y), LABELS)];
     let mut expected = Machine::new(&keys, &entries).unwrap();
     expected.execute(1, &[]).unwrap();
+    let first_hash = expected.app_hash();
+    let first_state = expected.canonical_state();
     if let Some(bytes) = tx {
         assert_eq!(expected.execute(2, &[bytes]).unwrap(), [0]);
-        let slot = expected.slot(&X).unwrap();
-        assert_eq!(slot.status, crate::Status::Replaced([6; 32]));
-        assert_eq!(slot.replica_epoch, 2);
-        assert_eq!(slot.authority, pins(X).next);
-        assert_eq!(expected.slot(&Y).unwrap().status, crate::Status::Open);
+        if offline {
+            let slot = expected.slot(&Y).unwrap();
+            assert_eq!(slot.status, crate::Status::Cancelled([9; 32]));
+            assert_eq!(slot.authorization_epoch, 2);
+            assert_eq!(slot.replica_epoch, 1);
+            assert_eq!(expected.slot(&X).unwrap().status, crate::Status::Open);
+        } else {
+            let slot = expected.slot(&X).unwrap();
+            assert_eq!(slot.status, crate::Status::Replaced([6; 32]));
+            assert_eq!(slot.replica_epoch, 2);
+            assert_eq!(slot.authority, pins(X).next);
+            assert_eq!(expected.slot(&Y).unwrap().status, crate::Status::Open);
+        }
     } else {
         expected.execute(2, &[]).unwrap();
     }
@@ -135,7 +178,7 @@ timeout_commit = "{interval}"
         )
         .unwrap();
     }
-    let block = thread::scope(|scope| {
+    let (block, stopped) = thread::scope(|scope| {
         let workers = servers
             .into_iter()
             .map(|s| scope.spawn(move || s.serve_network()))
@@ -152,10 +195,47 @@ timeout_commit = "{interval}"
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut pending = tx;
-        let mut common = None;
-        let mut seen = [false; 5];
-        while !seen.iter().all(|v| *v) {
+        let stopped = if offline {
+            let mut first = None;
             for (i, home) in homes.iter().enumerate() {
+                loop {
+                    let log = fs::read_to_string(home.join("engine.log")).unwrap();
+                    assert!(
+                        nodes[i].0.try_wait().unwrap().is_none()
+                            && !workers[i].is_finished()
+                            && Instant::now() < deadline,
+                        "node{i} unavailable before fault: {log}"
+                    );
+                    if log.contains("This node is a validator") && committed(&log, "height=1") {
+                        let block = checkpoint(home, &first_hash, &first_state);
+                        assert_eq!(*first.get_or_insert(block), block);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+            // Kill only our fifth child. Retain the five original voting powers.
+            let mut victim = nodes.pop().unwrap();
+            assert!(victim.0.try_wait().unwrap().is_none());
+            victim.0.kill().unwrap();
+            victim.0.wait().unwrap();
+            let block = first.unwrap();
+            assert_eq!(checkpoint(&homes[4], &first_hash, &first_state), block);
+            println!("node4 stopped after common height 1, block {}", hex(&block));
+            submit(rpc.unwrap(), pending.take().unwrap(), 0);
+            println!("node0: signed cancellation admitted with node4 offline");
+            Some(crate::machine::checkpoint::Head {
+                height: 1,
+                block,
+                app_hash: first_hash,
+            })
+        } else {
+            None
+        };
+        let mut common = None;
+        let mut seen = vec![false; active];
+        while !seen.iter().all(|v| *v) {
+            for (i, home) in homes.iter().take(active).enumerate() {
                 let log = fs::read_to_string(home.join("engine.log")).unwrap();
                 assert!(
                     nodes[i].0.try_wait().unwrap().is_none()
@@ -177,13 +257,8 @@ timeout_commit = "{interval}"
                 {
                     continue;
                 }
-                let bytes = fs::read(home.join("lab/state.dhac")).unwrap();
-                assert_eq!(&bytes[..5], b"DHAC\x01");
-                let block: Id = bytes[5..37].try_into().unwrap();
-                assert_ne!(block, [0; 32]);
+                let block = checkpoint(home, &app_hash, &state);
                 assert_eq!(*common.get_or_insert(block), block);
-                assert_eq!(&bytes[37..69], &app_hash);
-                assert_eq!(&bytes[69..], state.as_slice());
                 seen[i] = true;
                 println!("node{i}: durable height 2, block {}", hex(&block));
             }
@@ -202,18 +277,27 @@ timeout_commit = "{interval}"
                 );
             }
         }
-        common.unwrap()
+        (common.unwrap(), stopped)
     });
     let head = crate::machine::checkpoint::Head {
         height: 2,
         block,
         app_hash,
     };
-    for home in &homes {
+    for (i, home) in homes.iter().enumerate() {
+        let head = if i < active { head } else { stopped.unwrap() };
         let reopened = Store::reopen(&home.join("lab"), &keys, &entries, head).unwrap();
         assert_eq!(reopened.head(), head);
     }
     dir.close().unwrap();
+    if offline {
+        println!("PASS: Y cancelled on four validators, node4 reopened unchanged at height 1");
+        println!(
+            "PASS: four validators reopened height 2, AppHash {}",
+            hex(&app_hash)
+        );
+        return;
+    }
     if tx.is_some() {
         println!("PASS: signed replacement of X at epoch 2, Y unchanged on all five nodes");
     }

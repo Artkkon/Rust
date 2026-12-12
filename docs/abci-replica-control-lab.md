@@ -691,7 +691,7 @@ With the same Go and DH_COMETBFT settings, run
 cargo test --locked --offline --test abci_state network_signed_replacement -- --ignored --nocapture
 ```
 
-Only this scenario enables a temporary unauthenticated RPC endpoint on
+The signed scenarios enable a temporary unauthenticated RPC endpoint on
 node0 at 127.0.0.1 with an ephemeral port. Use a trusted host and synthetic
 data only. The commit interval is four seconds. After node0 reports height
 one, the test sends two broadcast_tx_sync requests to that node. The
@@ -707,3 +707,28 @@ All five durable states must match and reopen after engine shutdown.
 A late submission or missed checkpoint window fails the test. This
 exercises a synthetic control transition only. No workload is copied,
 no real grants are issued and no production keys are used.
+
+## Signed cancellation with one validator offline
+
+Use the same trusted local environment. Run only the fault scenario.
+
+```
+cargo test --locked --offline --test abci_state network_one_offline_cancel -- --ignored --nocapture
+```
+
+The test waits for all five engines to commit the same first block and
+checks the five application checkpoints against the empty first state.
+It kills only its own node4 process, waits for exit and checks that its
+checkpoint still matches. All five voting powers remain in the genesis
+set. Only after exit does node0 receive the signed cancellation for Y
+through loopback RPC. The operation is valid only at height two.
+
+The four remaining validators must commit the same second block. Their
+durable bytes must match reference execution with Y cancelled at
+authorization epoch two, replica epoch one and X still open. After
+shutdown the test reopens those four checkpoints at height two and
+node4's at its recorded first head. The four-second commit interval
+leaves a finite window for stopping node4 and submitting the operation.
+
+This tests a single engine process failure on one host. It does not
+test loss of quorum, validator restart, catch-up or physical host loss.
