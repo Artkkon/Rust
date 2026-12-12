@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-serve|abci-resume|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -83,13 +83,23 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 found,
             ));
         }
-        (Some("abci-serve"), [_, _, _, _, _, _]) | (Some("abci-resume"), [_, _, _, _, _, _, _]) => {
+        (Some("abci-serve"), [_, _, _, _, _, _])
+        | (Some("abci-resume"), [_, _, _, _, _, _, _])
+        | (Some("abci-resume-db"), [_, _, _, _, _, _, _, _]) => {
             use super::machine::checkpoint::session::{server::Server, Session};
             use std::io::Write;
             let current = head(&params[..3])?;
             let next = head(&params[3..6])?;
             let store = if let Some(path) = params.get(6) {
-                let engine = restart::snapshot(Path::new(path))?;
+                let engine = match params.get(7) {
+                    Some(data) => restart::export(
+                        Path::new(path),
+                        Path::new(data),
+                        entries[0].0.chain,
+                        current,
+                    )?,
+                    None => restart::snapshot(Path::new(path))?,
+                };
                 let prior = Store::resume_prior(root, &keys, &entries, current, next)
                     .map_err(|_| STORAGE)?;
                 let app = if prior.is_some() { current } else { next };
@@ -229,7 +239,7 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
 }
 
 pub fn checkpoint_command(args: impl Iterator<Item = OsString>) -> ExitCode {
-    match run(&args.take(12).collect::<Vec<_>>()) {
+    match run(&args.take(13).collect::<Vec<_>>()) {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS

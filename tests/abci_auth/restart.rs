@@ -149,3 +149,68 @@ fn conflicting_or_ambiguous_snapshot_never_binds() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn dhac_db_rejects_bad_exporter_and_extra_arguments() {
+    let dir = ready();
+    let root = dir.path();
+    let before = fs::read(root.join(STATE)).unwrap();
+    // A valid but stale file must never be used as a fallback.
+    fs::write(root.join("engine"), snapshot(1, false)).unwrap();
+    for (exe, extra) in [
+        ("engine", false),
+        ("missing.exe", false),
+        (env!("CARGO_BIN_EXE_rust"), true),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust"));
+        cmd.current_dir(root)
+            .args([
+                "demo-dhax-checkpoint",
+                "abci-resume-db",
+                "pins",
+                "config",
+                "store",
+            ])
+            .args(head(1))
+            .args(head(2))
+            .arg(exe)
+            .arg(root);
+        if extra {
+            cmd.arg("unexpected");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(fs::read(root.join(STATE)).unwrap(), before);
+    }
+}
+
+// Keep Go and its module downloads out of default Rust test runs.
+#[test]
+#[ignore = "requires Go 1.25+ and cached modules or access to the Go proxy"]
+fn combined_db_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir
+        .path()
+        .join(format!("dhre-export{}", std::env::consts::EXE_SUFFIX));
+    let go = || {
+        let mut cmd = Command::new("go");
+        cmd.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/dhre-export"))
+            .env("GOWORK", "off");
+        cmd
+    };
+    let build = go()
+        .args(["build", "-mod=readonly", "-o"])
+        .arg(&helper)
+        .arg(".")
+        .status()
+        .unwrap();
+    assert!(build.success(), "could not build the DHRE1 helper");
+    let test = go()
+        .args(["test", "-mod=readonly", "-count=1", "-v", "."])
+        .env("DH_LAB_NODE", env!("CARGO_BIN_EXE_rust"))
+        .env("DH_DHRE_EXPORT", &helper)
+        .status()
+        .unwrap();
+    assert!(test.success(), "DHRE1 integration failed");
+}

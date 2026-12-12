@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -80,7 +81,7 @@ func response(db *leveldb.DB, s *state.State, tip *types.BlockMeta) (string, err
 	return "", invalid
 }
 
-func export(data, chain string) (string, error) {
+func export(data, chain string, prior ...string) (string, error) {
 	if chain == "" {
 		return "", invalid
 	}
@@ -111,6 +112,25 @@ func export(data, chain string) (string, error) {
 	if err != nil || tip.Header.ChainID != chain || tip.Header.Height != b.Height || !tip.BlockID.IsComplete() || tip.NumTxs < 0 {
 		return "", invalid
 	}
+	// Even when state has reached the tip, the tip header commits to
+	// the previous block ID and application hash.
+	if len(prior) != 0 {
+		if len(prior) != 2 {
+			return "", invalid
+		}
+		block, e1 := hex.DecodeString(prior[0])
+		app, e2 := hex.DecodeString(prior[1])
+		if e1 != nil || e2 != nil || len(block) != 32 || len(app) != 32 || !bytes.Equal(app, tip.Header.AppHash) {
+			return "", invalid
+		}
+		if b.Height == 1 {
+			if !tip.Header.LastBlockID.IsZero() || !bytes.Equal(block, make([]byte, 32)) {
+				return "", invalid
+			}
+		} else if !tip.Header.LastBlockID.IsComplete() || !bytes.Equal(block, tip.Header.LastBlockID.Hash) {
+			return "", invalid
+		}
+	}
 	id, err := types.BlockIDFromProto(&s.LastBlockID)
 	if err != nil {
 		return "", invalid
@@ -139,11 +159,11 @@ func export(data, chain string) (string, error) {
 }
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: dhre-export <stopped-data-directory> <expected-chain-id>")
+	if len(os.Args) != 3 && len(os.Args) != 5 {
+		fmt.Fprintln(os.Stderr, "usage: dhre-export <stopped-data-directory> <expected-chain-id> [prior-block prior-apphash]")
 		os.Exit(2)
 	}
-	out, err := export(os.Args[1], os.Args[2])
+	out, err := export(os.Args[1], os.Args[2], os.Args[3:]...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "DHRE1 export failed:", err)
 		os.Exit(1)

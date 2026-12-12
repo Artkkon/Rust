@@ -1,4 +1,4 @@
-//! Local, independently supplied engine summary. No engine DB access.
+//! One bounded DHRE1 summary from a file or a trusted offline helper.
 use super::{
     parse_id, read_file,
     recovery::{plan, Engine, LastBlock},
@@ -14,8 +14,76 @@ fn height(raw: &str) -> Result<u64, &'static str> {
 }
 
 pub(super) fn snapshot(path: &Path) -> Result<Engine, &'static str> {
-    let data = read_file(path, 512)?;
-    let mut lines = std::str::from_utf8(&data).map_err(|_| INVALID)?.lines();
+    parse(&read_file(path, LIMIT)?)
+}
+
+const LIMIT: usize = 512;
+const EXPORT: &str = "offline DHRE1 export failed; keep the engine stopped and verify inputs";
+
+pub(super) fn export(
+    exe: &Path,
+    data: &Path,
+    chain: &[u8],
+    prior: Head,
+) -> Result<Engine, &'static str> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+    if !exe.is_absolute() || !exe.is_file() || !data.is_dir() {
+        return Err(INVALID);
+    }
+    #[cfg(windows)]
+    if !exe
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(INVALID);
+    }
+    let hex = |id: [u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut child = Command::new(exe)
+        .arg(data)
+        .arg(std::str::from_utf8(chain).map_err(|_| INVALID)?)
+        .arg(hex(prior.block))
+        .arg(hex(prior.app_hash))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| EXPORT)?;
+    // The trusted helper has no descendants. Its complete output fits in a
+    // pipe. A stalled or excessively verbose helper must not block startup.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Err(EXPORT),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(EXPORT);
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()
+        .ok_or(EXPORT)?
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| EXPORT)?;
+    if bytes.len() > LIMIT {
+        return Err(EXPORT);
+    }
+    parse(&bytes)
+}
+
+fn parse(data: &[u8]) -> Result<Engine, &'static str> {
+    let mut lines = std::str::from_utf8(data).map_err(|_| INVALID)?.lines();
     let mut field = |key: &str| {
         lines
             .next()

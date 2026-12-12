@@ -663,7 +663,7 @@ Run the admission and one-block CLI tests together with
 
 The optional [Go helper](../tools/dhre-export/main.go) targets the
 CometBFT v0.38.27 GoLevelDB layout. It uses a separate module with
-Go 1.25 or newer. The Rust node does not invoke it automatically.
+Go 1.25 or newer. Only abci-resume-db invokes it from the Rust node.
 Build from the repository root in PowerShell with a trusted Go toolchain.
 
 ```powershell
@@ -699,6 +699,41 @@ engines and checks each export against independently reopened DHAC state.
 ```powershell
 cargo test --locked --offline --test abci_state network_engine_summary -- --ignored --nocapture
 ```
+
+### Resume directly from stopped databases
+
+```text
+demo-dhax-checkpoint abci-resume-db <pins> <genesis> <directory> <height> <block> <apphash> <next-height> <next-block> <next-apphash> <absolute-helper-path> <stopped-data-directory>
+```
+
+Use the matching helper built from this revision. The executable runs
+with the caller's permissions. Supply a trusted absolute path to the
+binary, with the .exe extension on Windows. Do not use a wrapper.
+The node does not verify the binary's provenance. Keep the engine
+stopped until the command exits or the ABCI listener is announced.
+
+The node sends the data path, chain ID from the pins, previous block ID
+and previous AppHash as arguments. The helper also checks the previous
+head against the tip header when engine state is already at the tip.
+The node waits up to 15 seconds for the helper process to exit and reads
+at most 513 bytes to enforce the 512-byte limit. A failed export,
+malformed summary or conflicting pin stops startup without a listener.
+There is no intermediate file or fallback to an old summary.
+The same one-block recovery decisions below apply. This command does
+not start CometBFT, repair databases or establish quorum.
+
+To run the grouped recovery checks from the repository root:
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --nocapture dhac_reconcile dhac_restart
+```
+
+The opt-in combined_db_recovery test builds the helper in a temporary
+directory and passes both executable paths to Go. The Go tests use
+synthetic LevelDB records and real ABCI frames. Cargo offline mode
+does not control Go downloads. Provide Go 1.25+ on PATH and cached
+modules or Go proxy access. No running engine or existing node data
+is needed.
 
 ### Restart a one-block session
 
