@@ -5,6 +5,9 @@ description = "DecentralHost desktop host console"
 authors = ["DecentralHost"]
 edition = "2021"
 
+[features]
+preview = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

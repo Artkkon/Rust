@@ -4,6 +4,30 @@ Tauri 2 desktop shell for Windows and Linux. The accepted direction is a unified
 
 See [PROJECT_VISION.md](../PROJECT_VISION.md) and [desktop architecture](../docs/cross-platform-desktop.md). The current implementation is a host-oriented prototype, not yet a unified role client.
 
+## Windows host console preview
+
+From the repository root in PowerShell, with the Rust and Tauri Windows
+build prerequisites installed, run:
+
+```powershell
+.\desktop\preview.ps1
+```
+
+The script uses Cargo directly, wraps the repository PNG in an ICO under
+`target/preview`, and selects a separate Tauri identifier for WebView data.
+It does not require the node executable. The preview registers only
+`get_host_snapshot` from the application commands. CPU, RAM and disk
+readings are live. The app cannot start or stop a node, access its log,
+poll control events or publish an offer. Other running nodes are outside
+this console. Close the window to end the preview. The build cache and
+preview WebView data may remain on disk.
+
+Check all eight navigation items, refresh the resource readings, resize
+the window and confirm Settings and Logs explain the restrictions.
+Opening `ui/index.html` directly provides navigation without telemetry.
+Run `node --test desktop/tests/preview.test.cjs` from the repository root
+for the frontend checks with a simulated bridge.
+
 ## Development
 
 Prerequisites are documented in the official [Tauri v2 setup guide](https://v2.tauri.app/start/prerequisites/). Install the Tauri CLI:

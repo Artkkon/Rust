@@ -1,6 +1,28 @@
 const invoke = window.__TAURI__?.core?.invoke;
 const $ = (id) => document.getElementById(id);
-let snapshot = null;
+let controlsEnabled = false;
+
+function configureAccess(enabled, message) {
+  controlsEnabled = enabled;
+  $("access-note").hidden = enabled;
+  setText("access-note", message);
+  for (const input of document.querySelectorAll("#view-settings input")) input.disabled = !enabled;
+  $("node-toggle").disabled = !enabled;
+  $("save-policy").disabled = !enabled;
+  $("reload-logs").disabled = !enabled;
+  if (!enabled) {
+    setText("node-state", "● Нет управления");
+    setText("process-status", "Нет данных");
+    setText("node-port", "—");
+    setText("node-note", "В этом режиме узел не запускается.");
+    setText("policy-status", "Публикация отключена.");
+    setText("node-logs", "Чтение рабочего журнала отключено.");
+  } else {
+    setText("node-port", $("port").value);
+    setText("node-note", "Для запуска требуется исполняемый файл узла DecentralHost.");
+    setText("policy-status", "Подтверждения узла пока нет.");
+  }
+}
 let toastTimer;
 let activeCommandId = null;
 const pendingControlCommands = new Map();
@@ -17,7 +39,8 @@ function gb(mb) { return (mb / 1024).toFixed(1); }
 function setText(id, value) { const el = $(id); if (el) el.textContent = value; }
 
 function render(data) {
-  snapshot = data;
+  if (data.preview === false && !controlsEnabled) configureAccess(true, "");
+  if (data.preview !== false) configureAccess(false, "Предпросмотр · Ресурсы этого компьютера обновляются. Управление узлом и чтение журнала отключены.");
   setText("platform", data.platform.toUpperCase());
   setText("security-os", data.platform);
   setText("cpu-value", data.cpu_cores);
@@ -30,6 +53,8 @@ function render(data) {
   setText("resource-free-ram", gb(data.available_ram_mb) + " GB");
   setText("resource-disk", gb(data.available_disk_mb) + " GB");
   setText("resource-gpu", data.gpu_status);
+  setText("last-updated", "Обновлено: " + new Date().toLocaleTimeString());
+  if (!controlsEnabled) return;
   setText("process-status", data.node_running ? "Работает" : "Остановлен");
   setText("process-pid", data.node_pid ?? "—");
   const state = $("node-state");
@@ -37,21 +62,23 @@ function render(data) {
   state.className = "state " + (data.node_running ? "running" : "stopped");
   $("node-toggle").textContent = data.node_running ? "Остановить узел" : "Запустить узел";
   $("node-toggle").dataset.action = data.node_running ? "stop" : "start";
-  setText("last-updated", "Обновлено: " + new Date().toLocaleTimeString());
 }
 
 async function refresh() {
   if (!invoke) {
     setText("platform", "РЕЖИМ ПРЕДПРОСМОТРА");
-    showToast("Откройте приложение через Tauri, чтобы получить системную телеметрию.");
+    configureAccess(false, "Просмотр в браузере · Данные компьютера и управление узлом недоступны.");
     return;
   }
   try { render(await invoke("get_host_snapshot")); }
-  catch (error) { showToast("Ошибка получения состояния: " + error); }
+  catch (error) {
+    if (!controlsEnabled) setText("access-note", "Телеметрия недоступна. Управление отключено. Повторяем подключение…");
+    showToast("Ошибка получения состояния: " + error);
+  }
 }
 
 async function updateHostOffer() {
-  if (!invoke) return showToast("Управление предложением хоста доступно в установленном Desktop-приложении.");
+  if (!controlsEnabled) return;
   if (pendingControlCommands.size > 0) return showToast("Дождитесь завершения предыдущего обновления политики.");
   const fields = [
     ["storage", "policy-storage", Number.MAX_SAFE_INTEGER],
@@ -119,7 +146,7 @@ function renderPolicyPeerProgress(pending, timedOut = false) {
 }
 
 async function pollControlEvents() {
-  if (!invoke) return;
+  if (!controlsEnabled) return;
   try {
     const events = await invoke("get_control_events");
     for (const event of events) {
@@ -177,7 +204,7 @@ async function pollControlEvents() {
   }
 }
 async function toggleNode() {
-  if (!invoke) return showToast("Управление узлом доступно в установленном Desktop-приложении.");
+  if (!controlsEnabled) return;
   const button = $("node-toggle");
   button.disabled = true;
   try {
@@ -205,10 +232,7 @@ document.querySelectorAll(".nav-item[data-view]").forEach((button) => {
   });
 });
 async function loadLogs() {
-  if (!invoke) {
-    setText("node-logs", "Журнал доступен после запуска через Tauri.");
-    return;
-  }
+  if (!controlsEnabled) return;
   try { setText("node-logs", await invoke("get_node_logs")); }
   catch (error) { setText("node-logs", "Ошибка чтения журнала: " + error); }
 }
@@ -219,5 +243,7 @@ $("refresh").addEventListener("click", refresh);
 $("reload-logs").addEventListener("click", loadLogs);
 document.querySelector('[data-view="logs"]').addEventListener("click", loadLogs);
 refresh();
-setInterval(refresh, 5000);
-setInterval(pollControlEvents, 700);
+if (invoke) {
+  setInterval(refresh, 5000);
+  setInterval(pollControlEvents, 700);
+}

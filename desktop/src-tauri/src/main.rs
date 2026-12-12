@@ -36,6 +36,7 @@ struct ManagedNode {
 
 #[derive(Serialize)]
 struct HostSnapshot {
+    preview: bool,
     platform: String,
     cpu_cores: usize,
     total_ram_mb: u64,
@@ -133,6 +134,7 @@ fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, St
     }
 
     Ok(HostSnapshot {
+        preview: cfg!(feature = "preview"),
         platform: std::env::consts::OS.to_string(),
         cpu_cores: system.cpus().len().max(1),
         total_ram_mb: system.total_memory() / (1024 * 1024),
@@ -283,7 +285,7 @@ fn update_node_host_offer(query: String, process: State<'_, NodeProcess>) -> Res
 
 #[tauri::command]
 fn get_control_events(process: State<'_, NodeProcess>) -> Result<Vec<ControlEvent>, String> {
-    let mut events = process.events.lock().map_err(|_| "Control event queue lock poisoned")?;
+    let events = process.events.lock().map_err(|_| "Control event queue lock poisoned")?;
     Ok(events.iter().cloned().collect())
 }
 
@@ -298,9 +300,14 @@ fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
 }
 
 fn main() {
-    let app = tauri::Builder::default()
-        .manage(NodeProcess { node: Mutex::new(None), events: Arc::new(Mutex::new(VecDeque::new())) })
-        .invoke_handler(tauri::generate_handler![
+    let builder = tauri::Builder::default()
+        .manage(NodeProcess { node: Mutex::new(None), events: Arc::new(Mutex::new(VecDeque::new())) });
+
+    // Keep the command boundary in Rust even if the webview is modified.
+    let builder = if cfg!(feature = "preview") {
+        builder.invoke_handler(tauri::generate_handler![get_host_snapshot])
+    } else {
+        builder.invoke_handler(tauri::generate_handler![
             get_host_snapshot,
             get_node_logs,
             start_node,
@@ -308,6 +315,8 @@ fn main() {
             get_control_events,
             stop_node
         ])
+    };
+    let app = builder
         .build(tauri::generate_context!())
         .expect("error while building DecentralHost desktop");
 

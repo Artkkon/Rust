@@ -32,9 +32,10 @@
         <div><div class="eyebrow">АРЕНДОДАТЕЛЬ / ЛОКАЛЬНЫЙ УЗЕЛ</div><h1 id="page-title">Обзор узла</h1></div>
         <div class="top-actions"><span class="platform-pill" id="platform">Определение ОС…</span><button class="icon-button" id="refresh" title="Обновить">↻</button><div class="avatar">H</div></div>
       </header>
+      <div id="access-note" role="status">Подключение к Desktop…</div>
 
       <section class="view active" id="view-overview">
-        <div class="welcome-row"><div><h2>Состояние инфраструктуры</h2><p>Мониторинг узла и доступных ресурсов в реальном времени.</p></div><div class="node-control"><span id="node-state" class="state stopped">● Остановлен</span><button id="node-toggle" class="primary-button">Запустить узел</button></div></div>
+        <div class="welcome-row"><div><h2>Состояние инфраструктуры</h2><p>Мониторинг узла и доступных ресурсов в реальном времени.</p></div><div class="node-control"><span id="node-state" class="state stopped">● Нет данных</span><button disabled id="node-toggle" class="primary-button">Запустить узел</button></div></div>
         <div class="metric-grid">
           <article class="metric-card"><div class="metric-label">ПРОЦЕССОР</div><div class="metric-value" id="cpu-value">— <small>ядер</small></div><div class="metric-foot">Логические потоки ОС</div><div class="metric-icon">⌘</div></article>
           <article class="metric-card"><div class="metric-label">ОПЕРАТИВНАЯ ПАМЯТЬ</div><div class="metric-value" id="ram-value">— <small>ГБ свободно</small></div><div class="metric-foot" id="ram-foot">Доступно / всего</div><div class="metric-icon">▤</div></article>
@@ -42,7 +43,7 @@
           <article class="metric-card"><div class="metric-label">GPU / УСКОРИТЕЛЬ</div><div class="metric-value compact" id="gpu-value">Не подключён</div><div class="metric-foot">Ожидает GPU-адаптер</div><div class="metric-icon">◈</div></article>
         </div>
         <div class="content-grid">
-          <article class="panel"><div class="panel-heading"><div><h3>Управление узлом</h3><p>Локальный процесс DecentralHost</p></div><span class="panel-symbol">◉</span></div><div class="status-line"><span>Состояние процесса</span><strong id="process-status">Остановлен</strong></div><div class="status-line"><span>Идентификатор процесса</span><strong id="process-pid">—</strong></div><div class="status-line"><span>Сетевая роль</span><strong>Host / Provider</strong></div><div class="status-line"><span>Порт P2P</span><strong id="node-port">9001</strong></div><div class="panel-note">Для запуска рядом с приложением должен находиться бинарный файл узла decentralhost.</div></article>
+          <article class="panel"><div class="panel-heading"><div><h3>Управление узлом</h3><p>Локальный процесс DecentralHost</p></div><span class="panel-symbol">◉</span></div><div class="status-line"><span>Состояние процесса</span><strong id="process-status">Нет данных</strong></div><div class="status-line"><span>Идентификатор процесса</span><strong id="process-pid">—</strong></div><div class="status-line"><span>Сетевая роль</span><strong>Host / Provider</strong></div><div class="status-line"><span>Порт P2P</span><strong id="node-port">9001</strong></div><div class="panel-note" id="node-note">Для запуска рядом с приложением должен находиться бинарный файл узла decentralhost.</div></article>
           <article class="panel"><div class="panel-heading"><div><h3>Компоненты платформы</h3><p>Состояние интеграции модулей</p></div><span class="panel-symbol">⬡</span></div><div class="component-line"><span><i class="component-dot ok"></i> Локальная телеметрия</span><b>Активна</b></div><div class="component-line"><span><i class="component-dot pending"></i> P2P / сеть</span><b>После запуска узла</b></div><div class="component-line"><span><i class="component-dot pending"></i> GPU мониторинг</span><b>Не подключён</b></div><div class="component-line"><span><i class="component-dot pending"></i> TEE аттестация</span><b>Проверка недоступна</b></div><div class="panel-note">Статусы показывают реальные границы текущей интеграции, а не демонстрационные значения.</div></article>
         </div>
       </section>
@@ -58,7 +59,7 @@
         <div class="settings-grid">
           <div class="panel settings-panel">
             <h3>Параметры процесса</h3>
-            <label for="port">P2P порт</label><input id="port" type="number" min="1" max="65535" value="9001">
+            <label for="port">P2P порт</label><input disabled id="port" type="number" min="1" max="65535" value="9001">
             <p>Бинарный файл узла: переменная окружения DECENTRALHOST_NODE_BIN или decentralhost рядом с Desktop-приложением.</p>
             <div class="settings-note">Узел пока работает как дочерний процесс Desktop-приложения. Постоянная служба Windows / daemon Linux будет отдельным этапом.</div>
           </div>
@@ -66,13 +67,13 @@
             <h3>Предложение этого хоста</h3>
             <p>Изменения передаются узлу по приватному каналу stdin родительского процесса. Эти цены относятся только к этому хосту; комиссия протокола управляется отдельно.</p>
             <div class="policy-fields">
-              <label for="policy-storage">Хранение за МБ<input id="policy-storage" type="number" min="0" placeholder="Без изменений"></label>
-              <label for="policy-bandwidth">Трафик за МБ<input id="policy-bandwidth" type="number" min="0" placeholder="Без изменений"></label>
-              <label for="policy-ram">ОЗУ за МБ<input id="policy-ram" type="number" min="0" placeholder="Без изменений"></label>
-              <label for="policy-vram">VRAM за МБ<input id="policy-vram" type="number" min="0" placeholder="Без изменений"></label>
-              <label for="policy-gpu">GPU за секунду<input id="policy-gpu" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-storage">Хранение за МБ<input disabled id="policy-storage" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-bandwidth">Трафик за МБ<input disabled id="policy-bandwidth" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-ram">ОЗУ за МБ<input disabled id="policy-ram" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-vram">VRAM за МБ<input disabled id="policy-vram" type="number" min="0" placeholder="Без изменений"></label>
+              <label for="policy-gpu">GPU за секунду<input disabled id="policy-gpu" type="number" min="0" placeholder="Без изменений"></label>
             </div>
-            <button id="save-policy" class="primary-button">Опубликовать предложение хоста</button>
+            <button disabled id="save-policy" class="primary-button">Опубликовать предложение хоста</button>
             <div id="policy-status" class="settings-note" role="status" aria-live="polite">Подтверждения узла пока нет.</div>
             <div id="policy-peer-status" class="settings-note" role="status" aria-live="polite"></div>
             <div class="settings-note">Передача команды не означает подтверждение всеми P2P-пирами. Результат применения и ответы узлов смотрите в журнале. Получатель связывает предложение с PeerId аутентифицированного отправителя; это не меняет цены принимающего хоста.</div>
