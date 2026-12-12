@@ -10,6 +10,9 @@ fn lab(root: &Path, exe: &Path, hash: &str) -> Output {
     run(root, exe, hash, false)
 }
 fn run(root: &Path, exe: &Path, hash: &str, signed: bool) -> Output {
+    launch(root, exe, hash, if signed { &["tx"] } else { &[] })
+}
+fn launch(root: &Path, exe: &Path, hash: &str, args: &[&str]) -> Output {
     let temp = root.join("private-temp");
     fs::create_dir_all(&temp).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_rust"))
@@ -25,7 +28,7 @@ fn run(root: &Path, exe: &Path, hash: &str, signed: bool) -> Output {
         ])
         .arg(exe)
         .arg(hash)
-        .args(signed.then_some("tx"))
+        .args(args)
         .output()
         .unwrap();
     assert!(fs::read_dir(temp).unwrap().next().is_none());
@@ -127,4 +130,84 @@ fn managed_replacement_commits_on_all_five_and_rejects_replay() {
         .unwrap()
         .starts_with("DHAC lab five-validators-reopened height=2 AppHash="));
     assert_eq!(fs::read(root.join("tx")).unwrap(), before);
+}
+
+#[test]
+fn managed_cancel_rejects_bad_signer_action_or_window() {
+    let dir = setup(false);
+    let root = dir.path();
+    labels(root);
+    let pins = crate::fixture();
+    let mut expired = crate::unsigned(&pins, false);
+    expired.last = 1;
+    let mut damaged = fs::read(root.join("tx")).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    for bytes in [
+        damaged,
+        crate::signed(expired),
+        crate::signed(crate::unsigned(&pins, true)),
+    ] {
+        fs::write(root.join("tx"), bytes).unwrap();
+        let out = launch(
+            root,
+            Path::new("absent"),
+            &"00".repeat(32),
+            &["--cancel", "tx"],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid signed cancellation"));
+    }
+}
+
+#[test]
+fn managed_cancel_never_counts_a_bad_probe_as_proof() {
+    let dir = setup(false);
+    let root = dir.path();
+    labels(root);
+    let pins = crate::fixture();
+    let mut expired = crate::unsigned(&pins, true);
+    expired.last = 2;
+    let mut damaged = crate::signed(crate::unsigned(&pins, true));
+    *damaged.last_mut().unwrap() ^= 1;
+    for bytes in [
+        damaged,
+        crate::signed(expired),
+        fs::read(root.join("tx")).unwrap(),
+    ] {
+        fs::write(root.join("probe"), bytes).unwrap();
+        let out = launch(
+            root,
+            Path::new("absent"),
+            &"00".repeat(32),
+            &["--cancel", "tx", "probe"],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid signed replacement probe"));
+    }
+}
+
+#[test]
+#[ignore = "requires DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn managed_cancel_blocks_valid_replacement_after_five_reopens() {
+    let dir = setup(false);
+    let root = dir.path();
+    labels(root);
+    let pins = crate::fixture();
+    let mut candidate = crate::unsigned(&pins, true);
+    candidate.first = 3;
+    candidate.last = 3;
+    candidate.operation = [21; 32];
+    let probe = crate::signed(candidate);
+    fs::write(root.join("probe"), &probe).unwrap();
+    let cancel = fs::read(root.join("tx")).unwrap();
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let out = launch(root, &exe, &digest(&exe), &["--cancel", "tx", "probe"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("DHAC lab five-validators-cancelled-probe-rejected height=2 AppHash="));
+    assert_eq!(fs::read(root.join("tx")).unwrap(), cancel);
+    assert_eq!(fs::read(root.join("probe")).unwrap(), probe);
 }

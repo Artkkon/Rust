@@ -36,14 +36,14 @@ enum Phase {
 }
 
 // The disposable lab proposes an empty genesis block, optionally followed
-// by exactly one externally signed replacement at height two.
+// by exactly one externally signed operation at height two.
 struct Lab {
-    replacement: Option<Vec<u8>>,
+    operation: Option<Vec<u8>>,
 }
 
 impl Lab {
     fn target(&self) -> u64 {
-        if self.replacement.is_some() {
+        if self.operation.is_some() {
             2
         } else {
             1
@@ -52,7 +52,7 @@ impl Lab {
     fn block(&self, h: i64) -> Result<Option<&[u8]>, Error> {
         match h {
             1 => Ok(None),
-            2 if self.replacement.is_some() => Ok(self.replacement.as_deref()),
+            2 if self.operation.is_some() => Ok(self.operation.as_deref()),
             _ => Err(Error::Block),
         }
     }
@@ -84,21 +84,16 @@ impl<'a> Session<'a> {
     }
 
     /// Disposable five-process run. Only the engine knows the new block ID.
-    pub fn validator_lab(store: Store<'a>, replacement: Option<&[u8]>) -> Result<Self, Error> {
+    pub fn validator_lab(store: Store<'a>, operation: Option<&[u8]>) -> Result<Self, Error> {
         let mut app = Self::new(store);
         if app.durable.height != 0 {
             return Err(Error::Order);
         }
-        if let Some(tx) = replacement {
-            if !matches!(
-                wire::decode(tx).map_err(|_| Error::Block)?.action,
-                wire::Action::Replace { .. }
-            ) {
-                return Err(Error::Block);
-            }
+        if let Some(tx) = operation {
+            wire::decode(tx).map_err(|_| Error::Block)?;
         }
         app.lab = Some(Lab {
-            replacement: replacement.map(<[u8]>::to_vec),
+            operation: operation.map(<[u8]>::to_vec),
         });
         Ok(app)
     }

@@ -996,7 +996,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | --cancel cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1020,6 +1020,20 @@ and then the replacement within the engine's byte budget. ProcessProposal
 and FinalizeBlock require the exact planned transaction list at each
 height. This exercises an application-supplied proposal, without RPC
 submission or mempool propagation. No third block can be published.
+
+Use the explicit `--cancel` form for a cancellation signed by the pinned
+cancellation authority. A positional replacement file still requires
+the three replacement signatures. The same empty first block and exact
+height-two proposal rules apply. Cancellation advances the authorization
+epoch to two and leaves the roster, replica epoch and authority unchanged.
+The slot becomes terminal only at Commit.
+
+The optional probe must be a signed replacement for the same initial
+slot, valid at height three. The supervisor checks admission on a separate
+control machine after two empty blocks. After cancellation it checks
+that each reopened store rejects the same bytes at height three.
+An invalid control fails the experiment. No engine proposes the probe,
+and neither the control nor the reopened stores commit a third block.
 
 After all five engines report the target commit, the supervisor stops
 and waits for the processes. Each server verifies its durable head. All

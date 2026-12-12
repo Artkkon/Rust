@@ -329,3 +329,33 @@ fn managed_replacement_cannot_swap_or_omit_at_execution() {
         assert_eq!(fs::read(root.join("state.dhac")).unwrap(), before);
     }
 }
+
+#[test]
+fn managed_cancel_only_becomes_terminal_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let mut cancel = request(X, 9);
+    cancel.first = 2;
+    let bytes = signed(cancel);
+    let mut app = Session::validator_lab(create(&root), Some(&bytes)).unwrap();
+    init(&mut app).unwrap();
+    app.finalize_block(1, &[1; 32], &[]).unwrap();
+    app.commit().unwrap();
+    let candidate = replacement();
+    assert_eq!(app.check_tx(&candidate).unwrap(), 0);
+    let final_block = app.finalize_block(2, &[2; 32], &[&bytes]).unwrap();
+    assert_eq!(app.check_tx(&candidate).unwrap(), 0);
+    app.commit().unwrap();
+    assert_eq!(app.check_tx(&candidate).unwrap(), 1);
+    drop(app);
+    let reopened = reopen(
+        &root,
+        Head {
+            height: 2,
+            block: [2; 32],
+            app_hash: final_block.app_hash,
+        },
+    );
+    assert_eq!(reopened.check_tx(&candidate).unwrap(), 1);
+    assert_eq!(reopened.check_tx(&bytes).unwrap(), 1);
+}

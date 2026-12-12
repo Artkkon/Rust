@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | --cancel cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -68,16 +68,30 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let pins = parse_pins(std::str::from_utf8(&raw).map_err(|_| INVALID)?).ok_or(INVALID)?;
     let config = read_file(Path::new(config), 768)?;
     if mode == "abci-validator-lab" {
-        let (digest, bytes) = match params {
-            [digest] => (digest, None),
-            [digest, tx] => (digest, Some(read_file(Path::new(tx), wire::MAX_BYTES)?)),
+        use validators::Plan;
+        let transaction = |path: &OsString| read_file(Path::new(path), wire::MAX_BYTES);
+        let (digest, plan) = match params {
+            [digest] => (digest, Plan::Empty),
+            [digest, tx] if tx != "--cancel" => (digest, Plan::Replace(transaction(tx)?)),
+            [digest, flag, tx, rest @ ..] if flag == "--cancel" && rest.len() <= 1 => (
+                digest,
+                Plan::Cancel {
+                    bytes: transaction(tx)?,
+                    probe: rest.first().map(transaction).transpose()?,
+                },
+            ),
             _ => return Err(CHECKPOINT_USAGE),
         };
         let labels =
             super::preview::labels(&mut std::str::from_utf8(&config).map_err(|_| INVALID)?.lines())
                 .ok_or(INVALID)?;
-        let result = validators::run(Path::new(dir), id(digest)?, pins, labels, bytes.as_deref())?;
-        return Ok(report("five-validators-reopened", result));
+        let label = match &plan {
+            Plan::Cancel { probe: Some(_), .. } => "five-validators-cancelled-probe-rejected",
+            Plan::Cancel { .. } => "five-validators-cancelled",
+            _ => "five-validators-reopened",
+        };
+        let result = validators::run(Path::new(dir), id(digest)?, pins, labels, &plan)?;
+        return Ok(report(label, result));
     }
     let (keys, labels) =
         genesis(std::str::from_utf8(&config).map_err(|_| INVALID)?).ok_or(INVALID)?;

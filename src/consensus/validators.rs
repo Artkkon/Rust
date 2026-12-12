@@ -1,4 +1,4 @@
-//! An empty block and optional signed replacement in five fresh, loopback-only CometBFT homes.
+//! An empty block and optional signed operation in five fresh, loopback-only CometBFT homes.
 use super::{
     observer::{command, genesis, verify, Engine},
     Head, Machine, Store,
@@ -75,32 +75,88 @@ fn committed(home: &Path, target: &str) -> io::Result<bool> {
             .any(|l| l.contains("committed state") && l.split_whitespace().any(|w| w == target)))
 }
 
+pub(super) enum Plan {
+    Empty,
+    Replace(Vec<u8>),
+    Cancel {
+        bytes: Vec<u8>,
+        probe: Option<Vec<u8>>,
+    },
+}
+
+impl Plan {
+    fn operation(&self) -> Option<&[u8]> {
+        match self {
+            Self::Empty => None,
+            Self::Replace(bytes) | Self::Cancel { bytes, .. } => Some(bytes),
+        }
+    }
+
+    fn probe(&self) -> Option<&[u8]> {
+        match self {
+            Self::Cancel { probe, .. } => probe.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn check(&self, pins: &Pins<'_>, labels: [Id; 5]) -> Result<(), &'static str> {
+        let check = |bytes: &[u8], cancel: bool, height: u64, error: &'static str| {
+            let tx = wire::decode(bytes).map_err(|_| error)?;
+            if !matches!(
+                (cancel, tx.action),
+                (true, Action::Cancel { .. }) | (false, Action::Replace { .. })
+            ) || tx.previous.labels != labels
+                || tx.replica_epoch != 1
+                || tx.authorization_epoch != 1
+                || tx.key_epoch != 1
+                || !(tx.first..=tx.last).contains(&height)
+            {
+                return Err(error);
+            }
+            Roles::new(pins.clone())
+                .and_then(|r| r.verify_signatures(bytes))
+                .map_err(|_| error)
+        };
+        match self {
+            Self::Empty => Ok(()),
+            Self::Replace(bytes) => check(
+                bytes,
+                false,
+                2,
+                "invalid signed replacement for lab height 2",
+            ),
+            Self::Cancel { bytes, probe } => {
+                check(
+                    bytes,
+                    true,
+                    2,
+                    "invalid signed cancellation for lab height 2",
+                )?;
+                if let Some(probe) = probe {
+                    check(
+                        probe,
+                        false,
+                        3,
+                        "invalid signed replacement probe for lab height 3",
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(super) fn run(
     exe: &Path,
     digest: Id,
     pins: Pins<'_>,
     labels: [Id; 5],
-    replacement: Option<&[u8]>,
+    plan: &Plan,
 ) -> Result<Head, &'static str> {
-    if let Some(bytes) = replacement {
-        const BAD: &str = "invalid signed replacement for lab height 2";
-        let tx = wire::decode(bytes).map_err(|_| BAD)?;
-        if !matches!(tx.action, Action::Replace { .. })
-            || tx.previous.labels != labels
-            || tx.replica_epoch != 1
-            || tx.authorization_epoch != 1
-            || tx.key_epoch != 1
-            || !(tx.first..=tx.last).contains(&2)
-        {
-            return Err(BAD);
-        }
-        Roles::new(pins.clone())
-            .and_then(|r| r.verify_signatures(bytes))
-            .map_err(|_| BAD)?;
-    }
+    plan.check(&pins, labels)?;
     verify(exe, digest)?;
     let root = tempfile::tempdir().map_err(|_| ERROR)?;
-    let result = network(exe, root.path(), pins, labels, replacement);
+    let result = network(exe, root.path(), pins, labels, plan);
     root.close()
         .map_err(|_| "validator cleanup failed; keep temporary keys private")?;
     result.map_err(|_| ERROR)
@@ -111,7 +167,7 @@ fn network(
     root: &Path,
     pins: Pins<'_>,
     labels: [Id; 5],
-    replacement: Option<&[u8]>,
+    plan: &Plan,
 ) -> io::Result<Head> {
     let homes: [PathBuf; 5] = std::array::from_fn(|i| root.join(format!("node{i}")));
     let mut keys = [[0; 32]; 5];
@@ -140,16 +196,36 @@ fn network(
         .collect();
     let genesis = genesis(keys, chain, &initial);
     reference.execute(1, &[]).map_err(|_| fail())?;
-    let target = if let Some(tx) = replacement {
+    // The probe is advisory only. Demonstrate that it would be admissible
+    // at exactly the same height on an otherwise unchanged control machine.
+    if let Some(probe) = plan.probe() {
+        let mut control = Machine::new(&keys, &entries).map_err(|_| fail())?;
+        for h in 1..=2 {
+            control.execute(h, &[]).map_err(|_| fail())?;
+        }
+        if !control.accepts_proposal(3, &[probe]) {
+            return Err(fail());
+        }
+    }
+    let target = if let Some(tx) = plan.operation() {
         if reference.execute(2, &[tx]).map_err(|_| fail())? != [0] {
             return Err(fail());
         }
         let result = reference.slot(&slot).ok_or_else(fail)?;
-        if result.replica_epoch != 2
-            || result.authority != entries[0].0.next
-            || !matches!(result.status, Status::Replaced(_))
-        {
-            return Err(fail());
+        let operation = wire::decode(tx).map_err(|_| fail())?.operation;
+        match plan {
+            Plan::Replace(_)
+                if result.replica_epoch == 2
+                    && result.authorization_epoch == 1
+                    && result.authority == entries[0].0.next
+                    && result.status == Status::Replaced(operation) => {}
+            Plan::Cancel { .. }
+                if result.replica_epoch == 1
+                    && result.authorization_epoch == 2
+                    && result.authority == entries[0].0.current
+                    && result.labels == labels
+                    && result.status == Status::Cancelled(operation) => {}
+            _ => return Err(fail()),
         }
         "height=2"
     } else {
@@ -158,7 +234,7 @@ fn network(
     let mut servers = Vec::new();
     for (i, home) in homes.iter().enumerate() {
         let store = Store::create(&home.join("lab"), &keys, &entries)?;
-        let app = Session::validator_lab(store, replacement).map_err(|_| fail())?;
+        let app = Session::validator_lab(store, plan.operation()).map_err(|_| fail())?;
         let server = Server::bind(app, entries.clone())?;
         let abci = server.address()?;
         let addr = ports[i].local_addr()?;
@@ -234,7 +310,12 @@ timeout_commit = "5s"
         let store = Store::reopen(&home.join("lab"), &keys, &entries, head)?;
         if store.verified_head()? != head
             || store.view().slot(&slot) != reference.slot(&slot)
-            || replacement.is_some_and(|tx| store.view().accepts_proposal(3, &[tx]))
+            || plan
+                .probe()
+                .is_some_and(|tx| store.view().accepts_proposal(3, &[tx]))
+            || plan
+                .operation()
+                .is_some_and(|tx| store.view().accepts_proposal(3, &[tx]))
         {
             return Err(fail());
         }
