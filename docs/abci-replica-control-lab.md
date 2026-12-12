@@ -1,7 +1,8 @@
 # Stage 1 draft — deterministic replica control experiment
 
-The node CLI now shares the lab codec and role checks with the tests.
-Execution and checkpoints remain test-only. No production
+The node CLI shares the lab codec, role checks, deterministic machine and
+AppHash implementation with the tests. Checkpoints and ABCI networking
+remain test-only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -38,6 +39,34 @@ nor grants rights. It prints no identifiers and writes no files.
 
 Run `cargo test --locked --offline --test abci_auth dhax_cli` to exercise
 the compiled node command with disposable fixtures.
+
+## Offline first-block preview
+
+```
+cargo run --locked --offline --bin rust -- demo-dhax-preview trusted-pins.txt trusted-genesis.txt operation.dhax
+```
+
+The [preview](../src/consensus/preview.rs) uses the same pins and raw
+transaction format as the verifier above. Supply a separate trusted
+lab file for the initial validator set and replica labels. This file is
+specific to the CLI and does not replace CometBFT genesis.json.
+
+- Use exactly five lines of `validator=<64 hex digits>` followed by
+  five lines of `label=<64 hex digits>`. Each line contains one value.
+  Use LF or CRLF, no spaces or BOM and at most 768 bytes in total.
+- Supply distinct public Ed25519 validator keys separate from all role
+  keys. Use strictly increasing nonzero 32-byte storage labels.
+- The model starts with one open slot at genesis and all epochs at one.
+  It checks the proposal for height one, then independently executes it
+  in memory. An invalid proposal exits with code one and no hash.
+
+Success prints the simulated outcome and uncommitted DHAS AppHash.
+The hash binds this exact single-slot fixture. It cannot be compared
+directly to a chain with additional slots. The command does not read
+live state, publish a checkpoint, start networking or change replicas.
+
+Run `cargo test --locked --offline --test abci_auth cli::preview` for the
+two independent Go hash vectors and rejection cases.
 
 ## Question and trust boundary
 
@@ -231,7 +260,7 @@ Signature verification authenticates the bytes only.
 
 Run `cargo test --locked --offline --test abci_state` for the
 [ordered execution cases](../tests/abci_state.rs). The
-[in-memory model](../tests/abci_state/machine.rs) accepts an independently
+[in-memory model](../src/consensus/machine.rs) accepts an independently
 supplied synthetic fixture and checks slot ordering, labels, and key
 separation across roles, slots and the five validator keys. It enforces
 successive heights and block bounds before evaluating transactions.
@@ -249,7 +278,7 @@ exact data catch-up and [fencing at the write boundary](adr-durable-replica-memb
 
 ## Experimental DHAS v1 state commitment
 
-The [in-memory encoder](../tests/abci_state/commitment.rs) uses SHA-256
+The [in-memory encoder](../src/consensus/commitment.rs) uses SHA-256
 with distinct prefixes. All integers are unsigned big-endian. Each
 domain ends with exactly one zero byte. Concatenate raw bytes without
 padding or implicit lengths. All keys, IDs and labels are 32 bytes.

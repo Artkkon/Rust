@@ -1,6 +1,9 @@
 //! Offline DHAX lab boundary. No networking, key recovery or activation.
 #![forbid(unsafe_code)]
+mod machine;
+mod preview;
 mod roles;
+pub use preview::{preview_command, PREVIEW_USAGE};
 mod wire;
 
 use roles::{Pins, Roles};
@@ -26,6 +29,18 @@ fn read_file(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
+fn field(lines: &mut std::str::Lines<'_>, prefix: &str) -> Option<[u8; 32]> {
+    let value = lines.next()?.strip_prefix(prefix)?;
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (i, dst) in bytes.iter_mut().enumerate() {
+        *dst = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
 fn parse_pins(text: &str) -> Option<Pins<'_>> {
     let mut lines = text.lines();
     let chain = lines.next()?.strip_prefix("chain=")?.as_bytes();
@@ -36,25 +51,14 @@ fn parse_pins(text: &str) -> Option<Pins<'_>> {
     {
         return None;
     }
-    let mut field = |prefix: &str| {
-        let value = lines.next()?.strip_prefix(prefix)?;
-        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let mut bytes = [0; 32];
-        for (i, dst) in bytes.iter_mut().enumerate() {
-            *dst = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).ok()?;
-        }
-        Some(bytes)
-    };
     let pins = Pins {
         chain,
-        group: field("group=")?,
-        slot: field("slot=")?,
-        owner: field("owner=")?,
-        current: field("current=")?,
-        next: field("next=")?,
-        cancel: field("cancel=")?,
+        group: field(&mut lines, "group=")?,
+        slot: field(&mut lines, "slot=")?,
+        owner: field(&mut lines, "owner=")?,
+        current: field(&mut lines, "current=")?,
+        next: field(&mut lines, "next=")?,
+        cancel: field(&mut lines, "cancel=")?,
     };
     lines.next().is_none().then_some(pins)
 }

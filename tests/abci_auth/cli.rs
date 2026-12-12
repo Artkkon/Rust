@@ -95,3 +95,6 @@ fn dhax_cli_rejects_extra_fields_and_overlong_inputs() {
     rejected(invoke(&pins, &[0; super::wire::MAX_BYTES + 1], false));
     rejected(invoke(&pins, &tx[..tx.len() - 1], false));
 }
+
+#[path = "preview.rs"]
+mod preview;
