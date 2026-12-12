@@ -10,6 +10,9 @@ mod proposal_wire;
 #[path = "proposals.rs"]
 mod proposals;
 
+#[path = "server.rs"]
+pub mod server;
+
 use super::super::Slot;
 use super::{read, Head, Id, Labels, Machine, Pins, Store};
 use std::collections::BTreeMap;

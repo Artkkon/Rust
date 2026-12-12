@@ -586,3 +586,27 @@ Flush, invalid ordering and framing, a full 64-transaction block, and
 injected output failures. Go reference vectors use height 10, replacement
 X twice and cancellation Y. The result codes are 0, 1, 0 with the same
 AppHash as the independent DHAS reference case.
+
+## Shared session on loopback
+
+The [test server](../tests/abci_state/server.rs) binds 127.0.0.1 on an
+ephemeral port. It accepts a configured one to four connections with a
+ten-second accept deadline, then drops the listener. Each worker has
+ten-second socket timeouts and stops at 256 frames. These are per-I/O
+limits, not a total session deadline. Each frame is read before locking
+the session and the reply is sent after unlocking it.
+
+Echo and Flush leave the connection role open. The first other request
+selects query (Info), mempool (CheckTx) or consensus (InitChain, proposal
+and execution). One connection owns consensus for the entire run. A
+consensus error or disconnect with a pending block halts the session.
+Reconcile from durable storage before starting a new run.
+
+Use synthetic fixtures on a trusted host only. Any local process could
+claim a connection. There is no client authentication, snapshot support,
+reconnection or production listener. A separate one-off CometBFT v0.38.27
+Go socket client exercised four connections through height one, with Echo
+on the spare connection. That client is outside the Rust suite. This check
+did not start a validator or establish consensus.
+
+Run `cargo test --locked --offline --test abci_state server_tests`.
