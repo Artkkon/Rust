@@ -334,14 +334,14 @@ References at the pinned release:
 Run `cargo test --locked --offline --test abci_state recovery_tests`.
 The [tests](../tests/abci_state/recovery_tests.rs) cover replay ranges,
 pruning, conflicting inputs and a reopened synthetic checkpoint. No
-ABCI transport, automatic restoration or live handshake is implemented.
+automatic restoration or live handshake is implemented by the planner.
 
 ## Local ABCI lifecycle model
 
 The [session](../tests/abci_state/session.rs) owns a newly provisioned
 or independently reopened DHAC store. Calls are serialized. These are
-Rust methods on synthetic inputs, without protobuf, sockets or a running
-CometBFT instance.
+Rust methods on synthetic inputs. Only the read-only subset described
+below has a socket test. There is no running CometBFT instance.
 
 - Info returns the last published height and AppHash, including while
   another block is pending. A halted session returns an error.
@@ -432,3 +432,30 @@ This limit is for the probe only. Before a live engine test, define bounded
 decoding for the larger ABCI envelopes, map the other methods, coordinate
 multiple connections and keep uncommitted state private. Never pass this
 self-test executable to CometBFT as a working proxy application.
+
+## Session-backed Info over loopback
+
+The [shared frame handler](../examples/abci/transport.rs) provides
+Echo, Flush and an optional Info callback. The standalone Cargo example
+still rejects Info because it has no session. The test target wires the
+callback to the durable view of [Session](../tests/abci_state/session.rs).
+It borrows the session immutably. State-changing requests are rejected.
+
+This v0.38.27 lab expects ABCI 2.0.0, block protocol 11 and P2P protocol
+8. The engine version string is informational. These fields do not
+authenticate a peer. An empty RequestInfo or incompatible version fails
+the probe policy. The client must discard a failed connection. The
+session itself is unchanged by malformed read-only requests.
+
+The response carries synthetic application version 1, the committed
+height and the 32-byte DHAS AppHash. The lab version is a test constant
+and does not authorize an upgrade. Height zero uses protobuf's omitted
+default. A halted session cannot serve Info. No pending state, block ID,
+private keys or slot metadata are included in the response.
+
+Run `cargo test --locked --offline --test abci_state info_tests`.
+The [tests](../tests/abci_state/info_tests.rs) use a v0.38.27
+`proxy.RequestInfo` request and a reference response serialized with
+Go `abci/types.WriteMessage`. They exercise Info followed by Flush on
+an ephemeral loopback socket, fragmented reads and reopening a committed
+checkpoint. There is no persistent server or live validator handshake.

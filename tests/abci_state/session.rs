@@ -70,6 +70,20 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// One framed message. The handler borrows the session read-only.
+    pub fn respond_read_only(
+        &self,
+        input: &mut impl std::io::Read,
+        output: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
+        crate::transport::respond(input, output, || {
+            let info = self
+                .info()
+                .map_err(|_| std::io::Error::other("ABCI session unavailable"))?;
+            Ok((info.height, info.app_hash))
+        })
+    }
+
     // Consume the phase before a fallible call. Any protocol or I/O error
     // leaves the session halted, with the lock held until explicit drop.
     fn begin(&mut self) -> Result<Phase, Error> {

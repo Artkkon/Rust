@@ -4,6 +4,8 @@
 mod checkpoint_tests;
 #[path = "abci_state/hash_tests.rs"]
 mod hash_tests;
+#[path = "abci_state/info_tests.rs"]
+mod info_tests;
 #[path = "abci_state/machine.rs"]
 mod machine;
 #[path = "abci_state/proposal_tests.rs"]
@@ -16,6 +18,8 @@ mod recovery_tests;
 mod roles;
 #[path = "abci_state/session_tests.rs"]
 mod session_tests;
+#[path = "../examples/abci/transport.rs"]
+mod transport;
 #[path = "abci_codec/wire.rs"]
 mod wire;
 

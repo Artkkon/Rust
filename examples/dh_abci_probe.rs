@@ -1,112 +1,19 @@
 //! Disposable loopback probe for CometBFT v0.38.27 Echo and Flush only.
 //! No application state, command-line paths or external peers.
 #![forbid(unsafe_code)]
-use prost::Message;
-use std::{
-    io::{self, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
-    time::Duration,
-};
+#[path = "abci/transport.rs"]
+mod transport;
+use std::io::{self, Write};
+#[cfg(test)]
+use transport::LIMIT;
+use transport::{invalid, read_frame};
 
-const LIMIT: usize = 4096;
-const TIMEOUT: Duration = Duration::from_secs(5);
-
-// Only the two stateless variants in proto/tendermint/abci/types.proto.
-// Request and response oneof field numbers differ.
-#[derive(Clone, PartialEq, Message)]
-struct Echo {
-    #[prost(string, tag = "1")]
-    message: String,
-}
-#[derive(Clone, PartialEq, Message)]
-struct Flush {}
-#[derive(Clone, PartialEq, Message)]
-struct Request {
-    #[prost(oneof = "Call", tags = "1, 2")]
-    value: Option<Call>,
-}
-#[derive(Clone, PartialEq, prost::Oneof)]
-enum Call {
-    #[prost(message, tag = "1")]
-    Echo(Echo),
-    #[prost(message, tag = "2")]
-    Flush(Flush),
-}
-#[derive(Clone, PartialEq, Message)]
-struct Response {
-    #[prost(oneof = "Reply", tags = "2, 3")]
-    value: Option<Reply>,
-}
-#[derive(Clone, PartialEq, prost::Oneof)]
-enum Reply {
-    #[prost(message, tag = "2")]
-    Echo(Echo),
-    #[prost(message, tag = "3")]
-    Flush(Flush),
-}
-
-fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid or unsupported ABCI probe frame",
-    )
-}
-
-// Unsigned base-128 length. For this probe, a third byte always exceeds
-// the bound or is redundant. Reject before allocating a payload.
-fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut b = [0u8; 1];
-    input.read_exact(&mut b)?;
-    let mut size = usize::from(b[0] & 127);
-    if b[0] & 128 != 0 {
-        input.read_exact(&mut b)?;
-        if b[0] == 0 || b[0] & 128 != 0 {
-            return Err(invalid());
-        }
-        size |= usize::from(b[0]) << 7;
-    }
-    if !(1..=LIMIT).contains(&size) {
-        return Err(invalid());
-    }
-    let mut data = vec![0; size];
-    input.read_exact(&mut data)?;
-    Ok(data)
-}
-
-fn respond(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
-    let raw = read_frame(input)?;
-    let req = Request::decode(raw.as_slice()).map_err(|_| invalid())?;
-    // Deliberately narrow probe policy: no ignored fields or duplicate oneofs.
-    if req.encode_to_vec() != raw {
-        return Err(invalid());
-    }
-    let reply = match req.value.ok_or_else(invalid)? {
-        Call::Echo(e) => Reply::Echo(e),
-        Call::Flush(f) => Reply::Flush(f),
-    };
-    let response = Response { value: Some(reply) };
-    if response.encoded_len() > LIMIT {
-        return Err(invalid());
-    }
-    output.write_all(&response.encode_length_delimited_to_vec())?;
-    if matches!(response.value, Some(Reply::Flush(_))) {
-        output.flush()?;
-    }
-    Ok(())
+fn respond(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
+    transport::respond(input, output, || Err(invalid()))
 }
 
 fn loopback() -> io::Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let mut client = TcpStream::connect_timeout(&listener.local_addr()?, TIMEOUT)?;
-    let (mut peer, addr) = listener.accept()?;
-    drop(listener);
-    if addr != client.local_addr()? {
-        return Err(invalid());
-    }
-    for socket in [&client, &peer] {
-        socket.set_read_timeout(Some(TIMEOUT))?;
-        socket.set_write_timeout(Some(TIMEOUT))?;
-    }
+    let (mut client, mut peer) = transport::pair()?;
     // A single, fixed batch. No accept loop or persistent listening port.
     client.write_all(&[6, 10, 4, 10, 2, b'D', b'H', 2, 18, 0])?;
     let mut output = io::BufWriter::new(peer.try_clone()?);
