@@ -1,5 +1,10 @@
 //! Local ABCI lifecycle model. The only path from pending to durable is Commit.
+#[path = "proposals.rs"]
+mod proposals;
+
+use super::super::Slot;
 use super::{read, Head, Id, Labels, Machine, Pins, Store};
+use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Info {
@@ -27,7 +32,10 @@ enum Phase {
     Ready,
     // Preserve the exact old disk image. The locked store now holds the
     // candidate state privately until publish succeeds or this session dies.
-    Pending(Vec<u8>),
+    Pending {
+        prior: Vec<u8>,
+        durable_slots: BTreeMap<Id, Slot>,
+    },
     Halted,
 }
 
@@ -112,6 +120,7 @@ impl<'a> Session<'a> {
         }
         let h = u64::try_from(height).map_err(|_| Error::Block)?;
         let prior = self.store.encoded();
+        let durable_slots = self.store.machine.slots.clone();
         let codes = self
             .store
             .machine
@@ -119,7 +128,10 @@ impl<'a> Session<'a> {
             .map_err(|_| Error::Block)?;
         self.store.block = block;
         let app_hash = self.store.machine.app_hash();
-        self.phase = Phase::Pending(prior);
+        self.phase = Phase::Pending {
+            prior,
+            durable_slots,
+        };
         Ok(Finalized { codes, app_hash })
     }
 
@@ -129,7 +141,7 @@ impl<'a> Session<'a> {
     }
 
     pub(crate) fn commit_observed(&mut self, observe: impl Fn(bool)) -> Result<i64, Error> {
-        let Phase::Pending(prior) = self.begin()? else {
+        let Phase::Pending { prior, .. } = self.begin()? else {
             return Err(Error::Order);
         };
         if read(&self.store.root, prior.len()).map_err(|_| Error::Storage)? != prior {

@@ -360,7 +360,7 @@ CometBFT instance.
   the pending state through DHAC, then advances Info and returns retain
   height zero. No transaction is re-executed during Commit.
 
-Protocol, envelope or storage errors halt the session. Drop it to release
+Errors during InitChain, FinalizeBlock or Commit halt the session. Drop it to release
 the lock and reconcile externally before reopening. In-bounds invalid
 transactions instead return code 1. Publication can precede a lost
 acknowledgement. Never assume that a missing reply means the write failed.
@@ -370,3 +370,34 @@ The [tests](../tests/abci_state/session_tests.rs) include a subprocess
 exit after replacement before acknowledgement. The parent supplies an
 independently computed expected head. Real trust bootstrap, crash
 reconciliation with CometBFT and power-loss durability remain open.
+
+## Advisory admission and proposal simulation
+
+The [local proposal methods](../tests/abci_state/proposals.rs) do not
+publish state. Wrong-phase preview calls return an error without altering
+a pending commit. This experiment serializes calls and assumes already
+decoded input. It has no network allocation limits or concurrent mempool.
+
+- CheckTx uses the same policy for new transactions and rechecks. Validate
+  independently at the next durable height. While FinalizeBlock is pending,
+  use the saved durable slots and immutable role pins. Return code 0 or 1
+  without reserving a slot. A future-height operation may need resubmission.
+- PrepareProposal considers only the first 64 candidates in input order,
+  limiting verification work to 192 signatures. Skip malformed, conflicting
+  and over-budget transactions without consuming space or changing the
+  scratch roster. Keep the original bytes. The bounded prefix can starve
+  later candidates if a caller repeatedly supplies an invalid prefix.
+  This lab does not implement fair selection or mempool eviction.
+- Count raw payload against 48 KiB. Separately charge MaxTxBytes for each
+  selected transaction including the protobuf field tag and length varint
+  used by [CometBFT v0.38.27](https://github.com/cometbft/cometbft/blob/v0.38.27/types/tx.go).
+  For the current DHAX sizes that adds three bytes per valid transaction.
+  A negative budget is an input error. A zero budget yields an empty list.
+- ProcessProposal checks the complete supplied list at the next height.
+  Reject any invalid transaction or envelope without truncation. The
+  engine checks its own block budget. Its ProcessProposal request carries
+  no MaxTxBytes parameter. Neither preview is available during a pending
+  commit. FinalizeBlock always re-executes from committed state.
+
+Run `cargo test --locked --offline --test abci_state proposal_tests`
+for the [proposal tests](../tests/abci_state/proposal_tests.rs).

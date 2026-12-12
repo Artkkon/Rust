@@ -10,6 +10,9 @@ pub mod checkpoint;
 #[path = "commitment.rs"]
 mod commitment;
 
+const MAX_TXS: usize = 64;
+const MAX_PAYLOAD: usize = 48 * 1024;
+
 type Id = [u8; 32];
 type Labels = [Id; 5];
 
@@ -114,13 +117,13 @@ impl<'a> Machine<'a> {
         if h > i64::MAX as u64 || self.height.checked_add(1) != Some(h) {
             return Err(Error::Height);
         }
-        if txs.len() > 64 {
+        if txs.len() > MAX_TXS {
             return Err(Error::Envelope);
         }
         let mut total = 0usize;
         for bytes in txs {
             total = total.checked_add(bytes.len()).ok_or(Error::Envelope)?;
-            if bytes.len() > wire::MAX_BYTES || total > 48 * 1024 {
+            if bytes.len() > wire::MAX_BYTES || total > MAX_PAYLOAD {
                 return Err(Error::Envelope);
             }
         }
