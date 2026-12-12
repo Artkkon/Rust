@@ -1,5 +1,7 @@
 //! Ordered execution of synthetic, independently signed DHAX transactions.
 #![forbid(unsafe_code)]
+#[path = "abci_state/hash_tests.rs"]
+mod hash_tests;
 #[path = "abci_state/machine.rs"]
 mod machine;
 #[path = "abci_auth/roles.rs"]

@@ -209,5 +209,41 @@ slot. An invalid envelope or height leaves the entire model unchanged.
 The tests exercise the five orderings above, including replays and races
 between cancellation and replacement. A terminal slot has no next
 transition in this experiment. No authenticated genesis loader, ABCI
-server, persistent snapshot, app hash, proof or live node integration. Even verified membership would still require readiness,
+server, persistent snapshot, proof or live node integration.
+Even verified membership would still require readiness,
 exact data catch-up and [fencing at the write boundary](adr-durable-replica-membership-and-fencing.md).
+
+## Experimental DHAS v1 state commitment
+
+The [in-memory encoder](../tests/abci_state/commitment.rs) uses SHA-256
+with distinct prefixes. All integers are unsigned big-endian. Each
+domain ends with exactly one zero byte. Concatenate raw bytes without
+padding or implicit lengths. All keys, IDs and labels are 32 bytes.
+
+1. Hash the ASCII domain `DecentralHost/ABCI/lab/fixture/v1\0`,
+   chain length (u8), chain bytes, group ID, five equal-power validator
+   public keys sorted lexicographically by unsigned bytes, slot count
+   (u8), then the original slots in ascending handle order. Each contributes
+   handle, five sorted initial labels, then owner, current, next and
+   cancellation public keys in that role order. Initial epochs are fixed
+   at one by this version. This digest binds the lab configuration only.
+   The complete CometBFT genesis still needs independent authentication.
+2. Encode ASCII `DHAS`, version byte 1, the fixture digest, height (u64),
+   slot count (u8), then each current slot in ascending handle order.
+   Each record contains handle, K/R/A (three u32), five sorted labels,
+   current authority, status byte and operation ID. OPEN uses 0 and
+   32 zero bytes. REPLACED uses 1 and CANCELLED uses 2, both followed
+   by the accepted operation ID. Size is 46 + 269 bytes per slot
+   (315 bytes for one slot, 17,262 bytes for 64).
+3. AppHash is SHA-256 over ASCII `DecentralHost/ABCI/lab/app-hash/v1\0`
+   followed by the full DHAS encoding. Height zero is the initial model.
+   Empty blocks advance height. Equal states at the same height under
+   the same fixture hash identically regardless of rejected transactions
+   or independent operation ordering. This does not commit transaction
+   history, prove freshness or provide a compact membership proof.
+
+Run `cargo test --locked --offline --test abci_state hash_tests`.
+The [reference case](../tests/abci_state/hash_tests.rs) at height 10
+replaces X with operation 6 and cancels Y with operation 9.
+The 584-byte state must produce AppHash
+`bf06b550b04ea90447219e3595f63014795d5d2ac2cba7a098b7f41bfdef4847`.

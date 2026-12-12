@@ -5,6 +5,9 @@ use super::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "commitment.rs"]
+mod commitment;
+
 type Id = [u8; 32];
 type Labels = [Id; 5];
 
@@ -33,6 +36,7 @@ pub struct Slot {
 }
 
 pub struct Machine<'a> {
+    fixture_hash: Id,
     height: u64,
     slots: BTreeMap<Id, Slot>,
     roles: BTreeMap<Id, Roles<'a>>,
@@ -90,6 +94,7 @@ impl<'a> Machine<'a> {
             );
         }
         Ok(Self {
+            fixture_hash: commitment::fixture_hash(validators, entries),
             height: 0,
             slots,
             roles,
