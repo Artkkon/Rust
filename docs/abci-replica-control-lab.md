@@ -1,0 +1,173 @@
+# Stage 1 draft — deterministic replica control experiment
+
+Status: proposed test contract only. No implementation, production
+authorization or change to [project policy](../PROJECT_VISION.md).
+See the [control plane ADR](adr-cometbft-replica-control.md) and
+[engine observations](cometbft-smoke-results.md).
+
+## Question and trust boundary
+
+Can independent executions starting with the same trusted fixture and
+ordered blocks select at most one exact successor per predecessor,
+including after restart and when mempool checks are skipped?
+
+Use a fresh private test chain with synthetic keys only. One group serves
+multiple independent slots. Each slot represents one synthetic workload
+and permits one replacement or a terminal cancellation. This deliberate
+limit makes replay history bounded. Five storage labels carry storage-only
+semantics. They are unrelated to the five equal-power lab validators.
+No validator updates, money, grants, workload execution or network reads.
+
+The existing [private proposal](../src/replica_batch/authorization/transition_intent/proposal.rs)
+retains historical evidence. DHPA, DHPI, DHPQ, DHVA, DHVB, DHVV, DHRM,
+DHMT and DHFW are never valid input here. Do not export them, their
+private contents, real workload IDs, PeerIds, routes, DEKs or recovery
+material. A successful owner audit cannot be converted into a signature
+for this experiment. [Local transitions](../src/replica_transition.rs)
+motivate the epoch and dual-signature checks only.
+
+## Trusted fixture
+
+Each participant independently pins the exact genesis digest and checks
+the chain ID, initial validator keys and powers, protocol version and
+initial application fixture before starting. Reject mismatches and
+duplicate entries. Never learn these pins from a transaction or RPC.
+Use initial height 1, unique chain ID (1–32 ASCII letters, digits or
+hyphens) and a fresh random 32-byte group ID. Never reuse this namespace.
+
+Genesis contains 1–64 slots sorted by unique random 32-byte handle.
+For each slot pin the following values.
+
+- Key epoch K, replica epoch R, authorization epoch A, all initially 1.
+- Five strictly increasing, distinct random 32-byte storage labels.
+- Four distinct synthetic Ed25519 public keys for owner approval,
+  current replication authority, allowed next replication authority and
+  emergency cancellation. Disallow role key reuse across slots and with
+  validators. Reject malformed or weak keys and zero handles or labels.
+- Status OPEN and no terminal operation. No registration after genesis.
+
+The owner approval key represents a scoped lab role, never a tenant root.
+Pinning the next key in advance avoids accepting self-appointed successors.
+Real delegation, device revocation and key rotation remain unsolved.
+Observers can correlate repeated handles, roster overlap, timing and keys.
+Random labels provide no anonymity guarantee. Real data stays excluded.
+
+## Candidate wire format v1
+
+Concatenate fields in the listed order. Integers are unsigned big-endian.
+All identifiers, labels and public keys are exactly 32 bytes. No optional
+fields, padding, alternate encodings or trailing bytes. Reject wrong
+lengths before allocating or verifying signatures.
+
+| Common body field | Bytes |
+| --- | ---: |
+| ASCII DHAX, version 1, kind (1 replace, 2 cancel) | 6 |
+| Chain length u8 and exact chain bytes | 1 + n |
+| Group ID, slot handle | 64 |
+| K, R, A as three u32 | 12 |
+| Exact current sorted labels and current authority | 192 |
+| Nonzero operation ID | 32 |
+| First and last valid heights as two u64 | 16 |
+
+REPLACE appends next R as u32, five sorted successor labels and next
+authority (196 bytes). CANCEL adds nothing. No signature count field.
+Sign the ASCII prefix `DecentralHost/ABCI/lab/v1/`, the ASCII role
+below, one zero byte and the complete unsigned body including kind.
+
+- REPLACE carries three 64-byte Ed25519 signatures in order, with
+  roles `owner`, `current`, `next`.
+- CANCEL carries one 64-byte signature with role `cancel`.
+
+Use strict verification against the corresponding pinned keys. Reject
+noncanonical encodings, weak points and invalid signatures. Total bytes
+are 711 + n for REPLACE and 387 + n for CANCEL. Operation identity is
+(group, chain, slot, A, operation ID). Reusing an ID on a different
+slot conveys no authority. All replacements bind both complete rosters.
+Every validator gets the data required to verify this synthetic change.
+It establishes no possession, readiness or continued storage of data.
+
+## One deterministic transition function
+
+Evaluate against the working state in block order at execution height H.
+Start with the last committed snapshot. Perform all checks before mutation.
+
+1. Require the exact domain, chain, group and an existing OPEN slot.
+   Compare K, R, A, all predecessor labels and the authority byte for byte.
+2. Require 1 <= first <= H <= last <= 2^63 - 1 and last - first < 32.
+   Use checked arithmetic. Heights express no wall-clock expiry during
+   a stall. Local time, files, RNG, private archives and network responses
+   never determine transaction validity.
+3. For REPLACE require next R = R + 1 within 1..2^31 - 1, unchanged K,
+   the pinned next authority and exactly four common labels between
+   canonical five-member sets. Reject zero or duplicate labels.
+4. Verify every required signature. Record the operation ID and kind.
+   REPLACE installs the successor labels, authority and next R, marking
+   the slot REPLACED. CANCEL preserves the roster and R, increments A
+   with overflow checking and marks the slot CANCELLED. Both are terminal.
+5. A rejected operation changes nothing. A second use, even identical,
+   fails on a terminal slot. In a race the first valid operation wins.
+   Cancellation has no retroactive effect or priority over a replacement
+   already ordered first. Censorship can delay cancellation. This rule
+   is unsuitable as a promise of immediate real-world revocation.
+
+## Execution and recovery contract
+
+Target the [v0.38.27 ABCI messages](https://github.com/cometbft/cometbft/blob/v0.38.27/proto/tendermint/abci/types.proto).
+Cap proposals at 64 transactions and 48 KiB of aggregate transaction
+bytes, with at most 743 bytes each. Enforce engine and transport limits
+before decoding and use checked sums. At most 192 signature checks per
+block. Reject oversize proposals. Stop on an impossible committed
+envelope violation without truncating or publishing partial state.
+
+- CheckTx is advisory and has no persistent effects. PrepareProposal
+  filters in order on a scratch copy within these and engine byte limits.
+- ProcessProposal simulates on a fresh copy. Reject a proposal containing
+  any failed transition. Discard speculative state even on success.
+- FinalizeBlock independently executes from committed state, including
+  when called without prior checks. For an in-bounds block return one
+  result per transaction in order (0 success, 1 invalid with no mutation).
+  Stage the resulting state and its app hash even for empty blocks.
+  Never reuse speculative mutations or emit identifying log fields.
+- Commit atomically persists state, height, app hash and last block ID
+  before acknowledgement. Info exposes only the durable height and hash.
+  Discard an uncommitted stage on restart. Replay missing blocks in order.
+  Never apply an already durable block twice. Halt on gaps, conflicting
+  block IDs, corrupt state or a hash mismatch. Never reset to genesis
+  on failure. Local consistency alone cannot detect complete rollback.
+
+Before wiring ABCI, freeze canonical genesis and snapshot bytes, hash
+domain, proof format, recovery handshake and retention limits for engine
+history and logs. Fixed slot count bounds application records only.
+Consumers must independently bootstrap a trusted light client, verify
+the header binding the resulting app hash, then verify the exact slot,
+operation, status and successor against that root. Reject stale or missing
+proofs. No trusted proof implementation exists in this stage. RPC success,
+a transaction result or a block height cannot enable activation.
+
+## Acceptance cases for the first Rust tests
+
+Use two independent synthetic slots X and Y. At height 10 let P and Q
+be valid different replacements of X from the same predecessor, C a
+valid cancellation of X, and T a valid replacement of Y. Each row
+starts from the same OPEN fixture. These are execution tests even when
+ProcessProposal would reject the input.
+
+| Ordered input | Result codes | X | Y |
+| --- | --- | --- | --- |
+| P, P, Q, T | 0, 1, 1, 0 | P | T |
+| Q, P | 0, 1 | Q | OPEN |
+| C, P | 0, 1 | CANCELLED | OPEN |
+| P, C | 0, 1 | P | OPEN |
+| P with bad next signature, Q | 1, 0 | Q | OPEN |
+
+Also test every truncation, extra bytes, wrong chain/group/role, swapped
+keys, stale epochs, changed predecessor, two replacements in one roster,
+height boundaries, 32 vs 33 valid heights, overflow and block limits.
+Compare identical results and canonical state bytes on Windows and Linux.
+Inject crashes before and after durable publication, replay and compare
+against uninterrupted execution. Test corrupt snapshots and stale proofs
+separately before claiming recovery or finality.
+
+Next increment: isolated Rust codec and negative fixtures only. No live
+node integration. Even verified membership would still require readiness,
+exact data catch-up and [fencing at the write boundary](adr-durable-replica-membership-and-fencing.md).
