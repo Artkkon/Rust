@@ -341,7 +341,7 @@ automatic restoration or live handshake is implemented by the planner.
 The [session](../tests/abci_state/session.rs) owns a newly provisioned
 or independently reopened DHAC store. Calls are serialized. These are
 Rust methods on synthetic inputs. The read-only subset, InitChain, CheckTx and
-proposal methods have separate socket tests. There is no running CometBFT instance.
+proposal and execution methods have separate socket tests. There is no running CometBFT instance.
 
 - Info returns the last published height and AppHash, including while
   another block is pending. A halted session returns an error.
@@ -526,8 +526,8 @@ The caller selects this path and handles Flush separately. There is no
 persistent server, method dispatcher or live engine connection here.
 
 The unsigned length prefix permits 1–65,536 payload bytes on this path,
-including all protobuf overhead and engine metadata. The other lab
-endpoints retain their 4096-byte cap. Reject invalid lengths before
+including all protobuf overhead and engine metadata. Execution uses the same limit.
+Read-only, InitChain and CheckTx retain their 4096-byte cap. Reject invalid lengths before
 allocating the frame. Prost decodes repeated fields within that bound
 before application limits are applied. Decoded memory may exceed the
 frame size. This profile cannot carry arbitrary engine evidence volumes.
@@ -551,3 +551,38 @@ The [tests](../tests/abci_state/proposal_wire_tests.rs) include signed
 Go reference vectors for competing REPLACE and CANCEL requests, a TCP
 PrepareProposal to ProcessProposal exchange, encoded budget boundaries,
 a three-byte frame length and rejection without state changes.
+
+## FinalizeBlock and Commit on the lab consensus connection
+
+The [execution handler](../tests/abci_state/execution_wire.rs) accepts
+one bounded v0.38.27 frame on a dedicated, serialized path. It requires
+an initialized session. The caller still selects the handler and handles
+ABCI Flush separately. There is no live validator connection or persistent
+listener in this increment.
+
+- FinalizeBlock (request 20, response 21) runs independent execution at
+  the next height. Every transaction has an ordered result, including
+  empty protobuf messages for successful code-zero results. Field 5
+  carries the candidate AppHash. No validator or consensus parameter
+  updates are emitted. Info and the checkpoint retain the prior state.
+- Commit (request 11, response 12) requires an empty nested message and
+  exactly one pending block. The response is written only after DHAC
+  publication and readback. Retain height zero is omitted on the wire.
+- The 65,536-byte frame limit is separate from application block limits.
+  Re-encoding checks the outer envelope. Embedded commit metadata, time
+  and evidence stay opaque. A supplied block hash is not a verified
+  consensus proof. This path assumes an independently trusted engine.
+
+Each execution reply drains its writer immediately. A decoding, lifecycle,
+storage, write or drain failure halts the session. Drop the handle and
+reconcile independently before reopening. Losing a FinalizeBlock reply
+before Commit leaves the prior checkpoint. Losing the Commit reply can
+leave a new durable checkpoint. Even a successful local flush cannot prove
+peer receipt. Do not retry Commit on the basis of a missing response.
+
+Run `cargo test --locked --offline --test abci_state execution_wire_tests`.
+The [tests](../tests/abci_state/execution_wire_tests.rs) cover TCP and
+Flush, invalid ordering and framing, a full 64-transaction block, and
+injected output failures. Go reference vectors use height 10, replacement
+X twice and cancellation Y. The result codes are 0, 1, 0 with the same
+AppHash as the independent DHAS reference case.
