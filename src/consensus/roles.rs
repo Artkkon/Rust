@@ -13,7 +13,7 @@ pub enum Error {
     Signature,
 }
 
-/// Supplied independently by the synthetic fixture, never from transaction bytes.
+/// Supplied independently by the operator or lab fixture, never from transaction bytes.
 #[derive(Clone)]
 pub struct Pins<'a> {
     pub chain: &'a [u8],

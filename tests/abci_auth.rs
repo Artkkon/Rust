@@ -1,8 +1,8 @@
 //! Offline synthetic keys only. No tenant, validator or replica credentials.
 #![forbid(unsafe_code)]
-#[path = "abci_auth/roles.rs"]
+#[path = "../src/consensus/roles.rs"]
 mod roles;
-#[path = "abci_codec/wire.rs"]
+#[path = "../src/consensus/wire.rs"]
 mod wire;
 use ed25519_dalek::{Signer, SigningKey};
 use roles::{Error, Pins, Roles};
@@ -246,3 +246,6 @@ fn rejects_noncanonical_scalar_and_weak_r() {
     weak[end - 64] = 1;
     assert_eq!(roles.verify_signatures(&weak), Err(Error::Signature));
 }
+
+#[path = "abci_auth/cli.rs"]
+mod cli;

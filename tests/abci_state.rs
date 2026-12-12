@@ -16,13 +16,13 @@ mod proposal_tests;
 mod recovery;
 #[path = "abci_state/recovery_tests.rs"]
 mod recovery_tests;
-#[path = "abci_auth/roles.rs"]
+#[path = "../src/consensus/roles.rs"]
 mod roles;
 #[path = "abci_state/session_tests.rs"]
 mod session_tests;
 #[path = "../examples/abci/transport.rs"]
 mod transport;
-#[path = "abci_codec/wire.rs"]
+#[path = "../src/consensus/wire.rs"]
 mod wire;
 
 use ed25519_dalek::{Signer, SigningKey};

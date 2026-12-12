@@ -1,0 +1,88 @@
+//! Offline DHAX lab boundary. No networking, key recovery or activation.
+#![forbid(unsafe_code)]
+mod roles;
+mod wire;
+
+use roles::{Pins, Roles};
+use std::{ffi::OsString, fs, io::Read, path::Path, process::ExitCode};
+
+pub const USAGE: &str = "demo-dhax-verify <trusted-public-pins.txt> <transaction.dhax>";
+
+fn read_file(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
+    let error = "DHAX input unavailable or outside size limit";
+    let meta = fs::symlink_metadata(path).map_err(|_| error)?;
+    if !meta.is_file() || meta.len() > max as u64 {
+        return Err(error);
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| error)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| error)?;
+    if bytes.len() > max {
+        return Err(error);
+    }
+    Ok(bytes)
+}
+
+fn parse_pins(text: &str) -> Option<Pins<'_>> {
+    let mut lines = text.lines();
+    let chain = lines.next()?.strip_prefix("chain=")?.as_bytes();
+    if !(1..=32).contains(&chain.len())
+        || !chain
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        return None;
+    }
+    let mut field = |prefix: &str| {
+        let value = lines.next()?.strip_prefix(prefix)?;
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut bytes = [0; 32];
+        for (i, dst) in bytes.iter_mut().enumerate() {
+            *dst = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(bytes)
+    };
+    let pins = Pins {
+        chain,
+        group: field("group=")?,
+        slot: field("slot=")?,
+        owner: field("owner=")?,
+        current: field("current=")?,
+        next: field("next=")?,
+        cancel: field("cancel=")?,
+    };
+    lines.next().is_none().then_some(pins)
+}
+
+fn verify(pins: &Path, transaction: &Path) -> Result<(), &'static str> {
+    let raw = read_file(pins, 512)?;
+    let invalid = "invalid DHAX public pins";
+    let pins = parse_pins(std::str::from_utf8(&raw).map_err(|_| invalid)?).ok_or(invalid)?;
+    let roles = Roles::new(pins).map_err(|_| invalid)?;
+    let bytes = read_file(transaction, wire::MAX_BYTES)?;
+    roles
+        .verify_signatures(&bytes)
+        .map_err(|_| "DHAX verification failed")
+}
+
+pub fn verify_command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
+    let result = match (args.next(), args.next(), args.next()) {
+        (Some(pins), Some(tx), None) => verify(Path::new(&pins), Path::new(&tx)),
+        _ => Err(USAGE),
+    };
+    match result {
+        Ok(()) => {
+            println!("DHAX v1 lab signatures verified against supplied pins. State and finality unchecked. No activation.");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}

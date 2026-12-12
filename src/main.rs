@@ -1,3 +1,4 @@
+mod consensus;
 mod privacy_profile;
 mod dashboard;
 mod demo_keys;
@@ -77,6 +78,9 @@ use std::process::ExitCode;
 fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(OsStr::new("demo-dhax-verify")) {
+        return Ok(consensus::verify_command(args));
+    }
     if let Some(name @ ("demo-dhrp-identity-init" | "demo-dhrp-identity-check")) =
         command.as_deref().and_then(OsStr::to_str)
     {
@@ -443,6 +447,7 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");
+    println!("{}", consensus::USAGE);
     println!("{}", manifest_cli::USAGE);
     println!("{}", demo_payload_store::USAGE);
     println!("{}", identity::PROTECT_USAGE);

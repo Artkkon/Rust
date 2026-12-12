@@ -1,9 +1,43 @@
 # Stage 1 draft — deterministic replica control experiment
 
-Status: lab codec, role checks, execution and local checkpoints implemented in tests only. No production
+The node CLI now shares the lab codec and role checks with the tests.
+Execution and checkpoints remain test-only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
+
+## Offline signature verification in the node binary
+
+Run `cargo run --locked --offline --bin rust -- demo-dhax-verify trusted-pins.txt operation.dhax`
+using synthetic local fixtures. The [command](../src/consensus/mod.rs)
+returns before identity or P2P initialization. It reads two regular files.
+The second is a single raw DHAX v1 transaction, at most 743 bytes.
+Use a trusted private directory. The CLI rejects direct symlinks but does
+not protect against local path races or a malicious provider of both files.
+
+Obtain the first file independently of the transaction. It contains
+public metadata, with a maximum size of 512 bytes, UTF-8 without BOM,
+LF or CRLF and an optional final newline. Use these exact names in order,
+one field per line, with no spaces. Replace the angle-bracketed values.
+
+```text
+chain=<1-32 ASCII letters, digits or hyphens>
+group=<64 hex digits>
+slot=<64 hex digits>
+owner=<64 hex digits>
+current=<64 hex digits>
+next=<64 hex digits>
+cancel=<64 hex digits>
+```
+
+The last four values are distinct Ed25519 public keys. Never use private
+keys here. Exit zero means the transaction structure, scope and required
+signatures matched the supplied pins. A failure returns exit one.
+The command neither checks the current state, height or consensus proof
+nor grants rights. It prints no identifiers and writes no files.
+
+Run `cargo test --locked --offline --test abci_auth dhax_cli` to exercise
+the compiled node command with disposable fixtures.
 
 ## Question and trust boundary
 
@@ -171,7 +205,7 @@ separately before claiming recovery or finality.
 ## Implemented scope
 
 The [test target](../tests/abci_codec.rs) includes a standalone
-[wire codec](../tests/abci_codec/wire.rs). Run it with
+[wire codec](../src/consensus/wire.rs). Run it with
 `cargo test --locked --offline --test abci_codec` with dependencies cached.
 Alternatively, from the repository root, compile just this target with
 `rustc --edition 2021 --test tests/abci_codec.rs -o abci-codec-tests`
@@ -185,7 +219,7 @@ authorization.
 
 Run `cargo test --locked --offline --test abci_auth` for the
 [synthetic signature tests](../tests/abci_auth.rs). The
-[role verifier](../tests/abci_auth/roles.rs) accepts independently
+[role verifier](../src/consensus/roles.rs) accepts independently
 supplied pins for one slot. It rejects duplicate role keys within that
 slot, noncanonical point encodings, weak keys and keys outside the
 prime-order subgroup. It matches chain, group, slot and embedded

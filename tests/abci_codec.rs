@@ -1,6 +1,6 @@
 //! Standalone lab target. All signature and key bytes here are opaque placeholders.
 #![forbid(unsafe_code)]
-#[path = "abci_codec/wire.rs"]
+#[path = "../src/consensus/wire.rs"]
 mod wire;
 use wire::{decode, Action, Error, MAX_BYTES};
 

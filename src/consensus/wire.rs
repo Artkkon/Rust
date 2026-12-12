@@ -163,6 +163,7 @@ pub fn decode(bytes: &[u8]) -> Result<Unverified<'_>, Error> {
     })
 }
 
+#[cfg(test)]
 fn append_roster(out: &mut Vec<u8>, roster: &Roster) {
     for label in &roster.labels {
         out.extend(label);
@@ -170,6 +171,7 @@ fn append_roster(out: &mut Vec<u8>, roster: &Roster) {
     out.extend(roster.authority);
 }
 
+#[cfg(test)]
 impl Unverified<'_> {
     /// Recheck the same invariants for synthetic values constructed by callers.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
