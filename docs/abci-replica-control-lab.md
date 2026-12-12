@@ -639,7 +639,7 @@ production, consensus finality or restart is exercised.
 With the same trusted executable and Go environment as above, run
 
 ```
-cargo test --locked --offline --test abci_state validator_lab -- --include-ignored --nocapture
+cargo test --locked --offline --test abci_state validator_lab_ -- --include-ignored --nocapture
 ```
 
 The [validator lab](../tests/abci_state/validators.rs) creates five new
@@ -655,3 +655,30 @@ The harness checks the completed height-zero handshake and validator
 role before stopping that engine and starting the next one. This tests
 membership and startup only. There is no voting quorum or block production.
 Never reuse the generated homes or share key files.
+
+## Five validators producing empty blocks on loopback
+
+Use the same trusted executable and Go environment. Run only the network test.
+
+```
+cargo test --locked --offline --test abci_state network_progress -- --ignored --nocapture
+```
+
+The [network test](../tests/abci_state/network.rs) starts five engines at
+once with fresh keys, one shared genesis and separate Rust sessions and
+checkpoints. Each engine has four pinned P2P peers on IPv4 loopback.
+RPC and peer exchange are disabled. The network harness allows 35 seconds
+per socket operation for idle ABCI channels during block sync. It checks
+for progress within 30 seconds after launch.
+
+Every engine must report validator status and committed height two.
+At that height all five DHAC files must agree on a nonzero block hash
+and match the DHAS bytes and AppHash computed by executing two empty
+blocks in memory. After stopping the engines, the test reopens every
+checkpoint against that common head. Missing the height-two observation
+window or advancing beyond it before shutdown fails the test. The test
+uses a 1.5-second commit interval. Hashes vary between runs.
+
+This is a local integration test on one machine. It does not independently
+verify commit signatures, restart the engines, submit transactions, or
+exercise failover, live workload activation or payments.

@@ -51,6 +51,15 @@ impl<'a> Server<'a> {
     /// Accept a fixed number of connections, then close the listener.
     /// Each worker reads its entire bounded frame before locking the session.
     pub fn serve(self, count: usize) -> io::Result<()> {
+        self.serve_with_timeout(count, TIMEOUT)
+    }
+
+    /// The five-engine lab has idle channels during initial block sync.
+    pub fn serve_network(self) -> io::Result<()> {
+        self.serve_with_timeout(4, Duration::from_secs(35))
+    }
+
+    fn serve_with_timeout(self, count: usize, io_timeout: Duration) -> io::Result<()> {
         if !(1..=4).contains(&count) {
             return Err(invalid());
         }
@@ -79,8 +88,8 @@ impl<'a> Server<'a> {
                     return Err(invalid());
                 }
                 stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(TIMEOUT))?;
-                stream.set_write_timeout(Some(TIMEOUT))?;
+                stream.set_read_timeout(Some(io_timeout))?;
+                stream.set_write_timeout(Some(io_timeout))?;
                 let state = &shared;
                 let pins = &entries;
                 workers.push(scope.spawn(move || connection(stream, id, state, pins)));

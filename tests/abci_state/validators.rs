@@ -102,3 +102,6 @@ fn validator_lab_handshakes() {
     dir.close().unwrap();
     println!("PASS: five isolated validator handshakes, shared genesis");
 }
+
+#[path = "network.rs"]
+mod network;
