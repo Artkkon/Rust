@@ -2,7 +2,7 @@
 
 The node CLI shares the lab codec, role checks, deterministic machine and
 AppHash implementation and local checkpoint store with the tests.
-The explicit CLI Info, InitChain, CheckTx and proposal endpoints are read-only. Only the explicit abci-serve lab can publish over ABCI. No production
+The explicit CLI Info, InitChain, CheckTx and proposal endpoints are read-only. Only the explicit one-block serving and resume modes can publish over ABCI. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -992,6 +992,40 @@ on the spare connection. That client is outside the Rust suite. This check
 did not start a validator or establish consensus.
 
 Run `cargo test --locked --offline --test abci_state server_tests`.
+
+## Node-managed observer at genesis
+
+```text
+demo-dhax-checkpoint abci-observe <pins> <genesis> <directory> 0 <zero-block> <genesis-apphash> <absolute-cometbft-path> <executable-sha256>
+```
+
+This opt-in probe reopens a one-slot DHAC genesis under the writer lock.
+Use 64 zero hex digits for the block ID and a separately trusted SHA-256
+digest of the executable bytes, distinct from the Go module checksum.
+Use a trusted private host, temporary directory and executable path that
+other users cannot replace. Use the v0.38.27 build and an .exe on Windows.
+
+The node generates a disposable engine home with the pinned chain, five
+public validator keys at unit power and the canonical genesis AppHash.
+It supplies no validator credentials. RPC, peer exchange and UPnP are
+disabled. P2P and ABCI bind to loopback. Only Echo, Flush, Info and
+InitChain are permitted. The observer must see Info before InitChain.
+A successful probe requires both the engine log reporting a non-validator
+handshake with the expected hash and an unchanged verified checkpoint.
+The node stops and waits for the child, then removes the temporary home.
+On early engine exit it cancels outstanding accepts. A hard kill of the
+parent can leave a process or temporary keys behind. Keep these private.
+
+This is a finite handshake probe. It does not resume a validator, start
+a production service, or publish a block. With DH_COMETBFT pointing to a
+trusted local executable, run the focused tests using
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored managed_observer
+```
+
+The test computes its digest from the supplied local fixture. Trust in
+that executable must be established separately.
 
 ## Opt-in observer handshake
 

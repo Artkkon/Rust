@@ -4,7 +4,10 @@ use super::{Labels, Phase, Pins, Session};
 use std::{
     io::{self, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -22,6 +25,8 @@ enum Role {
 struct Shared<'a> {
     app: Session<'a>,
     consensus: Option<usize>,
+    observer: bool,
+    saw_info: bool,
 }
 
 pub struct Server<'a> {
@@ -55,6 +60,8 @@ impl<'a> Server<'a> {
             shared: Mutex::new(Shared {
                 app,
                 consensus: None,
+                observer: false,
+                saw_info: false,
             }),
             entries,
         })
@@ -68,15 +75,30 @@ impl<'a> Server<'a> {
     /// Each worker reads its entire bounded frame before locking the session.
     #[cfg(test)]
     pub fn serve(self, count: usize) -> io::Result<()> {
-        self.serve_with_timeout(count, TIMEOUT)
+        self.serve_with_timeout(count, TIMEOUT, None)
+    }
+
+    /// A supervised genesis handshake has no path to block execution.
+    pub fn serve_observer(mut self, stop: &AtomicBool) -> io::Result<()> {
+        let state = self.shared.get_mut().map_err(|_| invalid())?;
+        if state.app.durable.height != 0 || !matches!(state.app.phase, Phase::NeedInit) {
+            return Err(invalid());
+        }
+        state.observer = true;
+        self.serve_with_timeout(4, TIMEOUT, Some(stop))
     }
 
     /// The five-engine lab has idle channels during initial block sync.
     pub fn serve_network(self) -> io::Result<()> {
-        self.serve_with_timeout(4, Duration::from_secs(35))
+        self.serve_with_timeout(4, Duration::from_secs(35), None)
     }
 
-    fn serve_with_timeout(self, count: usize, io_timeout: Duration) -> io::Result<()> {
+    fn serve_with_timeout(
+        self,
+        count: usize,
+        io_timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         if !(1..=4).contains(&count) {
             return Err(invalid());
         }
@@ -90,6 +112,9 @@ impl<'a> Server<'a> {
             let deadline = Instant::now() + TIMEOUT;
             for id in 0..count {
                 let (stream, peer) = loop {
+                    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     match listener.accept() {
                         Ok(pair) => break pair,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -118,6 +143,13 @@ impl<'a> Server<'a> {
                     .map_err(|_| io::Error::other("ABCI worker failed"))??;
             }
             let state = shared.lock().map_err(|_| invalid())?;
+            if state.observer
+                && (!state.saw_info
+                    || !matches!(state.app.phase, Phase::Ready)
+                    || state.app.store.verified_head()? != state.app.durable)
+            {
+                return Err(invalid());
+            }
             if let Some(expected) = state.app.expected {
                 if !matches!(state.app.phase, Phase::Ready)
                     || state.app.store.verified_head()? != expected
@@ -151,6 +183,18 @@ fn connection(
     // Never hand a pending block to a different connection. A failed
     // consensus write may already have published a checkpoint.
     let mut state = shared.lock().map_err(|_| invalid())?;
+    if state.observer
+        && result.as_ref().is_err_and(|e: &io::Error| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            )
+        })
+    {
+        // Stopping the observer can reset its sockets on Windows. The
+        // final state and the engine handshake are checked separately.
+        return Ok(());
+    }
     if state.consensus == Some(id)
         && (result.is_err() || matches!(state.app.phase, Phase::Pending { .. }))
     {
@@ -196,15 +240,19 @@ fn dispatch(
     let mut input = frame.as_slice();
     let mut out = Vec::new();
     let mut state = shared.lock().map_err(|_| invalid())?;
+    if state.observer && (!matches!(tag, 1..=3 | 5) || (tag == 5 && !state.saw_info)) {
+        return Err(invalid());
+    }
     if matches!(state.app.phase, Phase::Halted) {
         return Err(invalid());
     }
     if required == Some(Role::Consensus) && *state.consensus.get_or_insert(id) != id {
         return Err(invalid());
     }
+    let verify_disk = state.observer || state.app.expected.is_some();
     let app = &mut state.app;
     // A prepared block is private. Until Commit the prior image must remain on disk.
-    if app.expected.is_some() {
+    if verify_disk {
         let intact = match &app.phase {
             Phase::Pending { prior, .. } => {
                 super::read(&app.store.root, prior.len()).is_ok_and(|data| data == *prior)
@@ -226,6 +274,9 @@ fn dispatch(
         16 | 17 => app.respond_proposal(&mut input, &mut out)?,
         11 | 20 => app.respond_execution(&mut input, &mut out)?,
         _ => return Err(invalid()),
+    }
+    if tag == 3 {
+        state.saw_info = true;
     }
     Ok(out)
 }

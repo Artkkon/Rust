@@ -120,3 +120,6 @@ mod abci_admission;
 
 #[path = "server.rs"]
 mod abci_server;
+
+#[path = "observer.rs"]
+mod managed_observer;

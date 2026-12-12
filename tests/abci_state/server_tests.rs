@@ -207,3 +207,26 @@ fn only_loopback_and_bounded_connection_counts() {
         assert!(server.serve(count).is_err());
     }
 }
+
+#[test]
+fn managed_observer_forbids_execution_even_after_init() {
+    for request in [block(162, &[]), COMMIT.to_vec()] {
+        let (dir, server) = lab();
+        let addr = server.address().unwrap();
+        let path = dir.path().join("lab/state.dhac");
+        let before = std::fs::read(&path).unwrap();
+        let handle = thread::spawn(move || server.serve_observer(&AtomicBool::new(false)));
+        {
+            let mut q = connect(addr);
+            let mut c = connect(addr);
+            let _m = connect(addr);
+            let _spare = connect(addr);
+            let initial = call(&mut q, INFO);
+            assert_eq!(call(&mut c, &genesis())[4..], initial[6..]);
+            c.write_all(&request).unwrap();
+            closed(&mut c);
+        }
+        assert!(handle.join().unwrap().is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}

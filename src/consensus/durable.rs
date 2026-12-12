@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -53,6 +53,8 @@ mod recovery {
     include!("recovery.rs");
 }
 
+#[path = "observer.rs"]
+mod observer;
 #[path = "restart.rs"]
 mod restart;
 
@@ -69,6 +71,15 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let root = Path::new(dir);
 
     match (mode.to_str(), params) {
+        (Some("abci-observe"), [_, _, _, exe, digest]) => {
+            let current = head(&params[..3])?;
+            if current.height != 0 {
+                return Err(INVALID);
+            }
+            let store = Store::reopen(root, &keys, &entries, current).map_err(|_| STORAGE)?;
+            observer::run(Path::new(exe), id(digest)?, store, keys, entries.into())?;
+            return Ok(report("observer-handshake", current));
+        }
         (Some("reconcile"), [_, _, _, _, _, _]) => {
             let prior = head(&params[..3])?;
             let next = head(&params[3..])?;
