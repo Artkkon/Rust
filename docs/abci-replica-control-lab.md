@@ -633,3 +633,25 @@ with the local DHAS hash and confirmation of non-validator status.
 It then terminates the child, waits for it and removes the temporary
 home including generated observer keys. No network of validators, block
 production, consensus finality or restart is exercised.
+
+## Five isolated validator handshakes
+
+With the same trusted executable and Go environment as above, run
+
+```
+cargo test --locked --offline --test abci_state validator_lab -- --include-ignored --nocapture
+```
+
+The [validator lab](../tests/abci_state/validators.rs) creates five new
+homes under one disposable directory. CometBFT init generates the keys.
+Rust reads only public show-validator output, checks its fixed encoding
+and uses the existing machine to validate membership and compute DHAS.
+Each home receives the same compact genesis with five equal votes.
+The synthetic slot pins are unchanged. Fresh validator keys change the
+genesis AppHash between runs. Within a run all five hashes must agree.
+
+Each engine starts separately with a dedicated checkpoint and no peers.
+The harness checks the completed height-zero handshake and validator
+role before stopping that engine and starting the next one. This tests
+membership and startup only. There is no voting quorum or block production.
+Never reuse the generated homes or share key files.
