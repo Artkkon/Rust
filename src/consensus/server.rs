@@ -26,6 +26,7 @@ struct Shared<'a> {
     app: Session<'a>,
     consensus: Option<usize>,
     observer: bool,
+    catchup: bool,
     saw_info: bool,
 }
 
@@ -61,6 +62,7 @@ impl<'a> Server<'a> {
                 app,
                 consensus: None,
                 observer: false,
+                catchup: false,
                 saw_info: false,
             }),
             entries,
@@ -98,6 +100,18 @@ impl<'a> Server<'a> {
         if self.shared.lock().map_err(|_| invalid())?.app.lab.is_none() {
             return Err(invalid());
         }
+        self.serve_with_timeout(4, Duration::from_secs(35), Some(stop))
+    }
+
+    /// A returning validator gets no proposal plan. Only the exact pinned
+    /// successor can be committed from the engine's received block.
+    pub fn serve_catchup(mut self, stop: &AtomicBool) -> io::Result<super::Head> {
+        let state = self.shared.get_mut().map_err(|_| invalid())?;
+        if state.app.durable.height != 1 || state.app.expected.is_none() || state.app.lab.is_some()
+        {
+            return Err(invalid());
+        }
+        state.catchup = true;
         self.serve_with_timeout(4, Duration::from_secs(35), Some(stop))
     }
 
@@ -151,7 +165,7 @@ impl<'a> Server<'a> {
                     .map_err(|_| io::Error::other("ABCI worker failed"))??;
             }
             let state = shared.lock().map_err(|_| invalid())?;
-            if state.observer
+            if (state.observer || state.catchup)
                 && (!state.saw_info
                     || !matches!(state.app.phase, Phase::Ready)
                     || state.app.store.verified_head()? != state.app.durable)
@@ -200,7 +214,7 @@ fn connection(
     // Never hand a pending block to a different connection. A failed
     // consensus write may already have published a checkpoint.
     let mut state = shared.lock().map_err(|_| invalid())?;
-    if (state.observer || state.app.lab.is_some())
+    if (state.observer || state.catchup || state.app.lab.is_some())
         && result.as_ref().is_err_and(|e: &io::Error| {
             matches!(
                 e.kind(),

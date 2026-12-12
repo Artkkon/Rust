@@ -236,3 +236,9 @@ fn managed_validators_refuse_unrestricted_session() {
     let (_dir, server) = lab();
     assert!(server.serve_validator_lab(&AtomicBool::new(false)).is_err());
 }
+
+#[test]
+fn managed_catch_up_refuses_fresh_application() {
+    let (_dir, server) = lab();
+    assert!(server.serve_catchup(&AtomicBool::new(false)).is_err());
+}

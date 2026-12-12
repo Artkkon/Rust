@@ -996,7 +996,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--cancel | --offline-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1052,6 +1052,20 @@ in a height-two preview. It checks the other four against the second head,
 including the optional replacement probe. Node4 stays offline. This test
 does not exercise catch-up or a failure of a separate physical host.
 
+Use `--catch-up-cancel` to restart node4 after the other four have
+committed the cancellation. Each reports its durable second head. All
+four must agree on height, block ID and AppHash, and the AppHash must
+match local execution. The supervisor reopens node4 at the first head
+and changes only its ABCI endpoint in the existing engine configuration.
+It keeps the engine database, WAL, keys and signing state. Never run two
+engines with the same signing state.
+
+The returning application gets the expected second head without the
+cancellation plan. Its engine must recover the missing block from peers.
+All five stores must reopen at that head with the terminal slot and reject
+replay and any supplied probe. This covers a single missing block on
+loopback. It does not cover snapshot sync or a physical host outage.
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1073,7 +1087,7 @@ With DH_COMETBFT pointing to a trusted v0.38.27 executable, the focused
 tests build their own synthetic inputs and compute the local test digest.
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up
 ```
 
 ## Node-managed observer at genesis

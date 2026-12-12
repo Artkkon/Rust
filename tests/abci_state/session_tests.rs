@@ -406,3 +406,45 @@ fn managed_offline_pause_is_one_shot_and_lab_only() {
     app.commit().unwrap();
     assert_eq!(app.info().unwrap().height, 2);
 }
+
+#[test]
+fn managed_catch_up_reports_only_durable_second_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let tx = replacement();
+    let mut app = Session::validator_lab(create(&root), Some(&tx)).unwrap();
+    let report = app.report_second_commit().unwrap();
+    assert!(app.report_second_commit().is_err());
+    init(&mut app).unwrap();
+    app.finalize_block(1, &[1; 32], &[]).unwrap();
+    app.commit().unwrap();
+    assert!(report.try_recv().is_err());
+    app.finalize_block(2, &[2; 32], &[&tx]).unwrap();
+    assert!(report.try_recv().is_err());
+    app.commit().unwrap();
+    let h = report.try_recv().unwrap();
+    assert_eq!(h.height, 2);
+    assert_eq!(h.block, [2; 32]);
+    drop(app);
+    assert_eq!(reopen(&root, h).info().unwrap().app_hash, h.app_hash);
+}
+
+#[test]
+fn managed_catch_up_wrong_tip_leaves_first_image_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let (store, _) = create(&root).commit(1, [1; 32], &[]).unwrap();
+    let first = store.head();
+    let tx = replacement();
+    let expected = store.preview_next([2; 32], &[&tx]).unwrap();
+    let mut wrong = expected;
+    wrong.app_hash[0] ^= 1;
+    for (pin, id) in [(wrong, 2), (expected, 3)] {
+        let store = Store::reopen(&root, &validators(), &[(pins(X), LABELS)], first).unwrap();
+        let mut app = Session::pinned(store, pin).unwrap();
+        assert!(app.finalize_block(2, &[id; 32], &[&tx]).is_err());
+        assert!(app.commit().is_err());
+        drop(app);
+        assert_eq!(reopen(&root, first).info().unwrap().height, 1);
+    }
+}

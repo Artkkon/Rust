@@ -41,6 +41,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 struct Lab {
     operation: Option<Vec<u8>>,
     pause: Option<(Sender<Head>, Receiver<()>)>,
+    report: Option<Sender<Head>>,
 }
 
 impl Lab {
@@ -97,6 +98,7 @@ impl<'a> Session<'a> {
         app.lab = Some(Lab {
             operation: operation.map(<[u8]>::to_vec),
             pause: None,
+            report: None,
         });
         Ok(app)
     }
@@ -112,6 +114,18 @@ impl<'a> Session<'a> {
         let (release, wait) = channel();
         lab.pause = Some((notify, wait));
         Ok((head, release))
+    }
+
+    /// One notification from each online application after block two is durable.
+    pub fn report_second_commit(&mut self) -> Result<Receiver<Head>, Error> {
+        let lab = self.lab.as_mut().ok_or(Error::Order)?;
+        if lab.operation.is_none() || lab.report.is_some() || !matches!(self.phase, Phase::NeedInit)
+        {
+            return Err(Error::Order);
+        }
+        let (send, recv) = channel();
+        lab.report = Some(send);
+        Ok(recv)
     }
 
     /// Only the offline, externally pinned runner uses this restriction.
@@ -240,6 +254,11 @@ impl<'a> Session<'a> {
         }
         self.store.publish(observe).map_err(|_| Error::Storage)?;
         self.durable = self.store.head();
+        if self.durable.height == 2 {
+            if let Some(send) = self.lab.as_mut().and_then(|lab| lab.report.take()) {
+                send.send(self.durable).map_err(|_| Error::Order)?;
+            }
+        }
         // Already published. If supervision is lost, stay halted and require reopen.
         if let Some((notify, wait)) = self.lab.as_mut().and_then(|lab| lab.pause.take()) {
             notify.send(self.durable).map_err(|_| Error::Order)?;

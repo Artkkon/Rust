@@ -252,3 +252,28 @@ fn managed_offline_cancel_requires_cancellation_before_spawn() {
     assert!(bad.stdout.is_empty());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid signed cancellation"));
 }
+
+#[test]
+#[ignore = "requires DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn managed_catch_up_receives_missing_cancellation_from_peers() {
+    let dir = setup(false);
+    let root = dir.path();
+    labels(root);
+    let pins = crate::fixture();
+    let mut candidate = crate::unsigned(&pins, true);
+    candidate.first = 3;
+    candidate.last = 3;
+    candidate.operation = [33; 32];
+    fs::write(root.join("probe"), crate::signed(candidate)).unwrap();
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let out = launch(
+        root,
+        &exe,
+        &digest(&exe),
+        &["--catch-up-cancel", "tx", "probe"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("DHAC lab node4-caught-up-five-cancelled height=2 AppHash="));
+}

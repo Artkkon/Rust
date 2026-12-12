@@ -75,12 +75,17 @@ fn committed(home: &Path, target: &str) -> io::Result<bool> {
             .any(|l| l.contains("committed state") && l.split_whitespace().any(|w| w == target)))
 }
 
+pub(super) enum Fifth {
+    Online,
+    Offline,
+    Rejoin,
+}
 pub(super) enum Plan {
     Empty,
     Replace(Vec<u8>),
     Cancel {
         bytes: Vec<u8>,
-        offline: bool,
+        fifth: Fifth,
         probe: Option<Vec<u8>>,
     },
 }
@@ -199,7 +204,23 @@ fn network(
     reference.execute(1, &[]).map_err(|_| fail())?;
     let first_hash = reference.app_hash();
     let first_slot = reference.slot(&slot);
-    let offline = matches!(plan, Plan::Cancel { offline: true, .. });
+    let rejoin = matches!(
+        plan,
+        Plan::Cancel {
+            fifth: Fifth::Rejoin,
+            ..
+        }
+    );
+    let offline = rejoin
+        || matches!(
+            plan,
+            Plan::Cancel {
+                fifth: Fifth::Offline,
+                ..
+            }
+        );
+    let interval = if rejoin { "10s" } else { "5s" };
+    let mut reports = Vec::new();
     // The probe is advisory only. Demonstrate that it would be admissible
     // at exactly the same height on an otherwise unchanged control machine.
     if let Some(probe) = plan.probe() {
@@ -248,6 +269,9 @@ fn network(
         let mut app = Session::validator_lab(store, operation).map_err(|_| fail())?;
         if offline && i < 4 {
             pauses.push(app.pause_first_commit().map_err(|_| fail())?);
+            if rejoin {
+                reports.push(app.report_second_commit().map_err(|_| fail())?);
+            }
         }
         let server = Server::bind(app, entries.clone())?;
         let abci = server.address()?;
@@ -274,13 +298,14 @@ addr_book_strict = false
 pex = false
 upnp = false
 [consensus]
-timeout_commit = "5s"
+timeout_commit = "{interval}"
 "#
             ),
         )?;
         servers.push(server);
     }
-    let stops: [AtomicBool; 5] = std::array::from_fn(|_| AtomicBool::new(false));
+    let stops: [AtomicBool; 6] = std::array::from_fn(|_| AtomicBool::new(false));
+    let old_address = servers[4].address()?;
     let (head, stopped) = thread::scope(|scope| -> io::Result<(Head, Option<Head>)> {
         // Drop release senders on any early return before scoped workers join.
         let pauses = pauses;
@@ -295,7 +320,7 @@ timeout_commit = "5s"
             nodes.push(Engine(cmd.spawn()?, cancel));
             workers.push(scope.spawn(move || server.serve_validator_lab(cancel)));
         }
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = Instant::now() + Duration::from_secs(if rejoin { 65 } else { 45 });
         let stopped = if offline {
             let mut first = None;
             for (published, _) in &pauses {
@@ -348,6 +373,63 @@ timeout_commit = "5s"
             }
             thread::sleep(Duration::from_millis(40));
         }
+        if rejoin {
+            let first = stopped.ok_or_else(fail)?;
+            let mut agreed = None;
+            if reports.len() != 4 {
+                return Err(fail());
+            }
+            for rx in reports {
+                let h = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| fail())?;
+                if h.height != 2
+                    || h.app_hash != reference.app_hash()
+                    || *agreed.get_or_insert(h) != h
+                {
+                    return Err(fail());
+                }
+            }
+            let home = &homes[4];
+            let store = Store::reopen(&home.join("lab"), &keys, &entries, first)?;
+            if store.verified_head()? != first || store.view().slot(&slot) != first_slot {
+                return Err(fail());
+            }
+            let app = Session::pinned(store, agreed.ok_or_else(fail)?).map_err(|_| fail())?;
+            let server = Server::bind(app, entries.clone())?;
+            // Only the ABCI address changes. Retain the engine DB, WAL,
+            // signing state, validator key and the original P2P identity.
+            let path = home.join("config/config.toml");
+            let config = fs::read_to_string(&path)?;
+            let old = format!("proxy_app = \"tcp://{old_address}\"");
+            if config.matches(&old).count() != 1 {
+                return Err(fail());
+            }
+            fs::write(
+                &path,
+                config.replace(
+                    &old,
+                    &format!("proxy_app = \"tcp://{}\"", server.address()?),
+                ),
+            )?;
+            let log = fs::File::create(home.join("engine.log"))?;
+            let mut cmd = command(exe, home, "start");
+            cmd.stdout(log.try_clone()?).stderr(log);
+            let stop = &stops[5];
+            nodes.push(Engine(cmd.spawn()?, stop));
+            workers.push(scope.spawn(move || server.serve_catchup(stop)));
+            while !committed(home, target)? {
+                if Instant::now() >= deadline || workers.iter().any(|w| w.is_finished()) {
+                    return Err(fail());
+                }
+                for node in &mut nodes {
+                    if node.0.try_wait()?.is_some() {
+                        return Err(fail());
+                    }
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
         drop(nodes);
         let mut common = None;
         for worker in workers {
@@ -356,7 +438,10 @@ timeout_commit = "5s"
                 return Err(fail());
             }
         }
-        Ok((common.ok_or_else(fail)?, stopped))
+        Ok((
+            common.ok_or_else(fail)?,
+            if rejoin { None } else { stopped },
+        ))
     })?;
     if let Some(first) = stopped {
         let store = Store::reopen(&homes[4].join("lab"), &keys, &entries, first)?;
@@ -369,7 +454,7 @@ timeout_commit = "5s"
             return Err(fail());
         }
     }
-    for home in homes.iter().take(if offline { 4 } else { 5 }) {
+    for home in homes.iter().take(if stopped.is_some() { 4 } else { 5 }) {
         let store = Store::reopen(&home.join("lab"), &keys, &entries, head)?;
         if store.verified_head()? != head
             || store.view().slot(&slot) != reference.slot(&slot)

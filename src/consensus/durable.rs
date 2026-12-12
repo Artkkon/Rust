@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--cancel | --offline-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -68,21 +68,32 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let pins = parse_pins(std::str::from_utf8(&raw).map_err(|_| INVALID)?).ok_or(INVALID)?;
     let config = read_file(Path::new(config), 768)?;
     if mode == "abci-validator-lab" {
-        use validators::Plan;
+        use validators::{Fifth, Plan};
         let transaction = |path: &OsString| read_file(Path::new(path), wire::MAX_BYTES);
         let (digest, plan) = match params {
             [digest] => (digest, Plan::Empty),
-            [digest, tx] if tx != "--cancel" && tx != "--offline-cancel" => {
+            [digest, tx]
+                if tx != "--cancel" && tx != "--offline-cancel" && tx != "--catch-up-cancel" =>
+            {
                 (digest, Plan::Replace(transaction(tx)?))
             }
             [digest, flag, tx, rest @ ..]
-                if (flag == "--cancel" || flag == "--offline-cancel") && rest.len() <= 1 =>
+                if (flag == "--cancel"
+                    || flag == "--offline-cancel"
+                    || flag == "--catch-up-cancel")
+                    && rest.len() <= 1 =>
             {
                 (
                     digest,
                     Plan::Cancel {
                         bytes: transaction(tx)?,
-                        offline: flag == "--offline-cancel",
+                        fifth: if flag == "--catch-up-cancel" {
+                            Fifth::Rejoin
+                        } else if flag == "--offline-cancel" {
+                            Fifth::Offline
+                        } else {
+                            Fifth::Online
+                        },
                         probe: rest.first().map(transaction).transpose()?,
                     },
                 )
@@ -94,11 +105,18 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 .ok_or(INVALID)?;
         let label = match &plan {
             Plan::Cancel {
-                offline: true,
+                fifth: Fifth::Rejoin,
+                ..
+            } => "node4-caught-up-five-cancelled",
+            Plan::Cancel {
+                fifth: Fifth::Offline,
                 probe: Some(_),
                 ..
             } => "four-cancelled-probe-rejected-node4-at-1",
-            Plan::Cancel { offline: true, .. } => "four-cancelled-node4-at-1",
+            Plan::Cancel {
+                fifth: Fifth::Offline,
+                ..
+            } => "four-cancelled-node4-at-1",
             Plan::Cancel { probe: Some(_), .. } => "five-validators-cancelled-probe-rejected",
             Plan::Cancel { .. } => "five-validators-cancelled",
             _ => "five-validators-reopened",
