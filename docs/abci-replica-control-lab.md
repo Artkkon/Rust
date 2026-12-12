@@ -401,3 +401,34 @@ decoded input. It has no network allocation limits or concurrent mempool.
 
 Run `cargo test --locked --offline --test abci_state proposal_tests`
 for the [proposal tests](../tests/abci_state/proposal_tests.rs).
+
+## Isolated socket transport probe
+
+The [Cargo example](../examples/dh_abci_probe.rs) is a first wire
+compatibility check, separate from the stateful session. Use the already
+locked prost 0.14.6 as a development dependency. No new runtime dependency
+or default node listener is introduced.
+
+```text
+cargo test --locked --offline --example dh_abci_probe
+cargo run --locked --offline --example dh_abci_probe
+```
+
+The example binds an ephemeral IPv4 loopback port, connects its own
+client, checks the peer endpoint and closes the listener. It exchanges
+a fixed Echo and Flush batch, checks both replies and exits. No validator
+credentials, existing DH state or CometBFT process are required.
+
+The v0.38.27 [ABCI messages](https://github.com/cometbft/cometbft/blob/v0.38.27/proto/tendermint/abci/types.proto)
+use different field numbers for requests and replies. The
+[Go writer](https://github.com/cometbft/cometbft/blob/v0.38.27/libs/protoio/writer.go)
+prefixes each protobuf payload with its unsigned varint length. The probe
+requires minimal lengths, a 1–4096 byte payload and exact re-encoding
+for this limited message subset. Its tests use Go WriteMessage vectors
+including UTF-8 and a multi-byte length. Unsupported requests fail
+closed. No listening service or general protobuf compatibility is implied.
+
+This limit is for the probe only. Before a live engine test, define bounded
+decoding for the larger ABCI envelopes, map the other methods, coordinate
+multiple connections and keep uncommitted state private. Never pass this
+self-test executable to CometBFT as a working proxy application.
