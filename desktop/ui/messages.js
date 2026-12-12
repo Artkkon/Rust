@@ -4,6 +4,22 @@ const messages = {
     "УПРАВЛЕНИЕ УЗЛОМ",
     "NODE MANAGEMENT"
   ],
+  "overview": [
+    "Обзор узла",
+    "Node overview"
+  ],
+  "nodeHint": [
+    "В режиме предпросмотра запуск и остановка узла отключены.",
+    "Starting and stopping the node is disabled in preview."
+  ],
+  "noData": [
+    "Нет данных",
+    "No data"
+  ],
+  "memory": [
+    "Данные об ОЗУ недоступны",
+    "Memory readings unavailable"
+  ],
   "navOverview": [
     "Обзор",
     "Overview"

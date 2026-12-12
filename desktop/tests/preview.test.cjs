@@ -109,7 +109,7 @@ test("preview switches roles and locales without host commands", async () => {
 test("preview catalogue covers markup with matching parameters", () => {
   const read = file => fs.readFileSync(path.join(__dirname, "../ui", file), "utf8");
   const catalog = vm.runInNewContext(read("messages.js") + "\nmessages");
-  for (const [, key] of read("index.html").matchAll(/data-msg="([^"]+)"/g)) assert.ok(catalog[key], key);
+  for (const [, key] of read("index.html").matchAll(/data-(?:msg|view)="([^"]+)"/g)) assert.ok(catalog[key], key);
   for (const [key, [ru, en]] of Object.entries(catalog)) {
     assert.ok(ru && en, key);
     const args = text => (text.match(/\{\w+\}/g) || []).sort();
@@ -156,4 +156,32 @@ test("CPU and VRAM readings update together and clear missing values", async () 
   await timers[0]();
   assert.equal(get("vram-total").textContent, "—");
   assert.equal(get("gpu-value").textContent, "Нет данных NVIDIA");
+});
+
+test("overview labels survive locale and workspace changes", async () => {
+  const { get } = openConsole(true, false, undefined, "ru-RU");
+  await new Promise(setImmediate);
+  assert.equal(get("page-title").textContent, "Обзор узла");
+  assert.equal(get("process-status").textContent, "Нет данных");
+  assert.match(get("node-note").textContent, /предпросмотр/);
+  get("workspace").value = "tenant";
+  get("workspace").change();
+  get("locale").value = "en";
+  get("locale").change();
+  get("workspace").value = "host";
+  get("workspace").change();
+  assert.equal(get("page-title").textContent, "Node overview");
+  assert.equal(get("process-status").textContent, "No data");
+  assert.equal(get("gpu-status").textContent, "No data");
+  assert.match(get("node-note").textContent, /preview/);
+  assert.equal(get("node-toggle").disabled, true);
+});
+
+test("browser preview explains missing memory telemetry", async () => {
+  const { get } = openConsole(true, true);
+  await new Promise(setImmediate);
+  assert.equal(get("ram-foot").textContent, "Memory readings unavailable");
+  get("locale").value = "ru";
+  get("locale").change();
+  assert.equal(get("ram-foot").textContent, "Данные об ОЗУ недоступны");
 });
