@@ -5,7 +5,7 @@ use std::{
     process::{Command, Output},
 };
 
-fn config(keys: [u8; 5], labels: [u8; 5]) -> String {
+pub(super) fn config(keys: [u8; 5], labels: [u8; 5]) -> String {
     let mut s = String::new();
     for key in keys {
         let hex: String = public(key).iter().map(|b| format!("{b:02x}")).collect();
@@ -16,8 +16,8 @@ fn config(keys: [u8; 5], labels: [u8; 5]) -> String {
     }
     s
 }
-const KEYS: [u8; 5] = [50, 51, 52, 53, 54];
-const LABELS: [u8; 5] = [1, 2, 3, 4, 5];
+pub(super) const KEYS: [u8; 5] = [50, 51, 52, 53, 54];
+pub(super) const LABELS: [u8; 5] = [1, 2, 3, 4, 5];
 
 fn run(config: &str, tx: &[u8]) -> Output {
     let dir = tempfile::tempdir().unwrap();

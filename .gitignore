@@ -94,3 +94,7 @@ dhrp-lab.lock
 repair-votes.lock
 *.dhrv
 repair-device-state.lock
+
+# Local DHAC lab state and exclusive writer marker
+state.dhac
+writer.lock

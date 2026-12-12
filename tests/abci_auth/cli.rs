@@ -98,3 +98,6 @@ fn dhax_cli_rejects_extra_fields_and_overlong_inputs() {
 
 #[path = "preview.rs"]
 mod preview;
+
+#[path = "checkpoint.rs"]
+mod checkpoint;

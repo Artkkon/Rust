@@ -1,8 +1,8 @@
 # Stage 1 draft — deterministic replica control experiment
 
 The node CLI shares the lab codec, role checks, deterministic machine and
-AppHash implementation with the tests. Checkpoints and ABCI networking
-remain test-only. No production
+AppHash implementation and local checkpoint store with the tests.
+ABCI networking remains test-only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -311,9 +311,37 @@ replaces X with operation 6 and cancels Y with operation 9.
 The 584-byte state must produce AppHash
 `bf06b550b04ea90447219e3595f63014795d5d2ac2cba7a098b7f41bfdef4847`.
 
+## Offline first-block checkpoint command
+
+The [node command](../src/consensus/durable.rs) uses the single-slot pins,
+genesis and transaction files described above. Run in a private, trusted
+directory outside the repository. Use synthetic data only.
+
+```text
+demo-dhax-checkpoint save <pins.txt> <genesis.txt> <new-directory> <block-id-hex> <apphash-hex> <transaction.dhax>
+demo-dhax-checkpoint check <pins.txt> <genesis.txt> <existing-directory> <block-id-hex> <apphash-hex>
+```
+
+Both hashes must be exactly 64 hexadecimal digits. Use an independently
+retained nonzero synthetic block ID and the expected first-block AppHash
+from the preview. Neither hash establishes consensus finality. The block
+ID is supplied by the caller and is outside the transaction signature.
+
+Save validates the operation and expected AppHash before creating a new
+directory. It writes genesis and then atomically replaces the checkpoint
+with height one. It never reuses a directory. An interrupted save may
+leave a directory with no checkpoint, genesis or height one. Preserve it
+for inspection. Check requires the original trusted inputs and compares
+the entire reconstructed height-one checkpoint without the transaction.
+It does not initialize, repair or reset a directory. Both commands keep
+the live replica store untouched. Keep the writer lock marker in place.
+
+Run `cargo test --locked --offline --test abci_auth cli::checkpoint` for
+the separate-process CLI tests.
+
 ## Experimental DHAC v1 local checkpoints
 
-The [checkpoint store](../tests/abci_state/checkpoint.rs) is a test-only
+The [checkpoint store](../src/consensus/machine/checkpoint.rs) is a lab
 wrapper for a single synthetic group in a trusted private directory.
 The application creates a fresh directory exclusively. Existing stores
 require explicit reopen. Cooperating writers hold an exclusive OS lock on

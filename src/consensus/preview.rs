@@ -11,7 +11,7 @@ pub const PREVIEW_USAGE: &str =
 
 type Set = [[u8; 32]; 5];
 
-fn genesis(text: &str) -> Option<(Set, Set)> {
+pub(super) fn genesis(text: &str) -> Option<(Set, Set)> {
     let mut lines = text.lines();
     let mut validators = [[0; 32]; 5];
     let mut labels = [[0; 32]; 5];

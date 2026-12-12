@@ -1,6 +1,11 @@
 //! Offline DHAX lab boundary. No networking, key recovery or activation.
 #![forbid(unsafe_code)]
-mod machine;
+mod durable;
+pub use durable::{checkpoint_command, CHECKPOINT_USAGE};
+mod machine {
+    include!("machine.rs");
+    pub(super) mod checkpoint;
+}
 mod preview;
 mod roles;
 pub use preview::{preview_command, PREVIEW_USAGE};
@@ -31,6 +36,10 @@ fn read_file(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
 
 fn field(lines: &mut std::str::Lines<'_>, prefix: &str) -> Option<[u8; 32]> {
     let value = lines.next()?.strip_prefix(prefix)?;
+    parse_id(value)
+}
+
+fn parse_id(value: &str) -> Option<[u8; 32]> {
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
