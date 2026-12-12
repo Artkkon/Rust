@@ -282,3 +282,56 @@ The [tests](../tests/abci_state/checkpoint_tests.rs) exit child processes
 immediately before and after replacement, check the expected old or new
 head, resume execution and reject replay. This does not implement the
 CometBFT restart handshake, history synchronization or automatic failover.
+
+## Restart decision model for CometBFT v0.38.27
+
+The [offline planner](../tests/abci_state/recovery.rs) models a fresh
+chain with initial height 1. CometBFT owns replay. The model describes
+the expected calls and never sends transactions, reads a live node
+database or instructs an application to replay on its own.
+
+Use A for the independently reopened application height, S for CometBFT's
+persisted state height, B for its last stored block and L for its oldest
+retained block. Heights are nonnegative signed 64-bit values. The empty
+store uses B = L = 0. Otherwise require 1 <= L <= B, A <= B,
+A >= L - 1 and B equal to S or S + 1. The model rejects inconsistent
+inputs before selecting work. When A = 0 expect InitChain first, including
+after restart at genesis. Check the original fixture and return its
+initial AppHash without reinitializing an existing store.
+
+| Condition | Application replay through S | Extra block B |
+| --- | --- | --- |
+| B = S, A = S | None | None |
+| B = S, A < S | A + 1 through S | None |
+| B = S + 1, A <= S | A + 1 through S if behind | Real application |
+| B = S + 1, A = B | None | Engine uses saved FinalizeBlock response |
+
+The final row covers a crash after application commit but before the
+engine saved its state. Verify the tip block hash against the DHAC block
+field. For this fresh lab require a matching retained response height
+and AppHash. Do not model the legacy upgrade fallback for absent hashes.
+The response summary here cannot validate transaction results or
+substitute for the complete retained response required by CometBFT.
+When A = S compare block hash and AppHash independently. When A < S
+the historical application pin is an external prerequisite. A range
+alone cannot establish availability or authenticity of intermediate
+blocks. An actual integration must check each block and reconcile the
+resulting state before declaring success.
+
+The ABCI Info response carries durable application height and AppHash.
+The extra block hash, retained history and engine state in this model
+are fixture inputs, unavailable from Info alone. FinalizeBlock supplies
+the decided block hash and height. Commit has an empty request, so a
+future adapter must bind it to a single pending execution and expose the
+new height via Info only after successful publication. An ambiguous I/O
+failure must halt that session and require reconciliation.
+
+References at the pinned release:
+[handshaker](https://github.com/cometbft/cometbft/blob/v0.38.27/consensus/replay.go),
+[block execution](https://github.com/cometbft/cometbft/blob/v0.38.27/state/execution.go),
+[ABCI messages](https://github.com/cometbft/cometbft/blob/v0.38.27/proto/tendermint/abci/types.proto).
+
+Run `cargo test --locked --offline --test abci_state recovery_tests`.
+The [tests](../tests/abci_state/recovery_tests.rs) cover replay ranges,
+pruning, conflicting inputs and a reopened synthetic checkpoint. No
+ABCI transport, automatic restoration or live handshake is implemented.

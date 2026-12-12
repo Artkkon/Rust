@@ -6,6 +6,10 @@ mod checkpoint_tests;
 mod hash_tests;
 #[path = "abci_state/machine.rs"]
 mod machine;
+#[path = "abci_state/recovery.rs"]
+mod recovery;
+#[path = "abci_state/recovery_tests.rs"]
+mod recovery_tests;
 #[path = "abci_auth/roles.rs"]
 mod roles;
 #[path = "abci_codec/wire.rs"]
