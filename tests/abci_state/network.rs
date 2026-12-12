@@ -37,12 +37,31 @@ fn network_quorum_loss() {
     run(Scenario::QuorumLoss);
 }
 
+#[test]
+#[ignore = "requires Go on PATH and DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn network_restore_quorum() {
+    run(Scenario::Restore);
+}
+
+fn finish_worker(worker: thread::ScopedJoinHandle<'_, std::io::Result<()>>) {
+    if let Err(e) = worker.join().unwrap() {
+        assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ),
+            "{e}"
+        );
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Empty,
     Replace,
     CancelAfterStop,
     QuorumLoss,
+    Restore,
 }
 
 fn checkpoint(home: &std::path::Path, hash: &Id, state: &[u8]) -> Id {
@@ -89,8 +108,11 @@ fn submit(addr: std::net::SocketAddr, tx: &[u8], code: u32) {
 
 fn run(scenario: Scenario) {
     let stall = scenario == Scenario::QuorumLoss;
+    let restore = scenario == Scenario::Restore;
+    let target = if restore { 3 } else { 2 };
+    let target_field = format!("height={target}");
     let active = match scenario {
-        Scenario::QuorumLoss => 3,
+        Scenario::QuorumLoss | Scenario::Restore => 3,
         Scenario::CancelAfterStop => 4,
         _ => 5,
     };
@@ -98,11 +120,13 @@ fn run(scenario: Scenario) {
     let signed = match scenario {
         Scenario::Empty => None,
         Scenario::Replace => Some(crate::request(X, 6)),
-        Scenario::CancelAfterStop | Scenario::QuorumLoss => Some(crate::request(Y, 9)),
+        Scenario::CancelAfterStop | Scenario::QuorumLoss | Scenario::Restore => {
+            Some(crate::request(Y, 9))
+        }
     }
     .map(|mut req| {
-        req.first = 2;
-        req.last = 2;
+        req.first = target;
+        req.last = target;
         crate::signed(req)
     });
     let tx = signed.as_deref();
@@ -117,8 +141,11 @@ fn run(scenario: Scenario) {
     expected.execute(1, &[]).unwrap();
     let first_hash = expected.app_hash();
     let first_state = expected.canonical_state();
+    if restore {
+        expected.execute(2, &[]).unwrap();
+    }
     if let Some(bytes) = tx {
-        assert_eq!(expected.execute(2, &[bytes]).unwrap(), [0]);
+        assert_eq!(expected.execute(target, &[bytes]).unwrap(), [0]);
         if offline {
             let slot = expected.slot(&Y).unwrap();
             assert_eq!(slot.status, crate::Status::Cancelled([9; 32]));
@@ -170,7 +197,7 @@ fn run(scenario: Scenario) {
             .filter(|_| i == 0)
             .map(|a| format!("tcp://{a}"))
             .unwrap_or_default();
-        let level = if stall {
+        let level = if stall || restore {
             "consensus:debug,*:info"
         } else {
             "info"
@@ -196,8 +223,10 @@ timeout_commit = "{interval}"
         )
         .unwrap();
     }
+    let online = if restore { 4 } else { active };
     let (block, stopped) = thread::scope(|scope| {
-        let workers = servers
+        let old_addr = servers[3].address().unwrap();
+        let mut workers = servers
             .into_iter()
             .map(|s| scope.spawn(move || s.serve_network()))
             .collect::<Vec<_>>();
@@ -211,7 +240,7 @@ timeout_commit = "{interval}"
             drop(rpc_port.take());
             nodes.push(Engine(cmd.spawn().unwrap()));
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut deadline = Instant::now() + Duration::from_secs(30);
         let mut pending = tx;
         let stopped = if offline {
             let mut first = None;
@@ -245,8 +274,10 @@ timeout_commit = "{interval}"
                     hex(&block)
                 );
             }
-            submit(rpc.unwrap(), pending.take().unwrap(), 0);
-            println!("node0: signed cancellation admitted with {active}/5 online");
+            if !restore {
+                submit(rpc.unwrap(), pending.take().unwrap(), 0);
+                println!("node0: signed cancellation admitted with {active}/5 online");
+            }
             Some(crate::machine::checkpoint::Head {
                 height: 1,
                 block,
@@ -256,7 +287,7 @@ timeout_commit = "{interval}"
             None
         };
         let mut common = None;
-        if stall {
+        if stall || restore {
             let first = stopped.unwrap();
             let until = Instant::now() + Duration::from_secs(12);
             let mut voted = [false; 3];
@@ -282,7 +313,7 @@ timeout_commit = "{interval}"
                         println!("node{i}: signed vote at height 2");
                     }
                 }
-                if Instant::now() >= until {
+                if (restore && voted.iter().all(|v| *v)) || Instant::now() >= until {
                     break;
                 }
                 thread::sleep(Duration::from_millis(100));
@@ -291,10 +322,56 @@ timeout_commit = "{interval}"
                 voted.iter().all(|v| *v),
                 "missing height 2 votes: {voted:?}"
             );
-        } else {
-            let mut seen = vec![false; active];
+        }
+        if restore {
+            // Join the old worker before reopening its exclusive writer.
+            finish_worker(workers.remove(3));
+            let home = &homes[3];
+            let first = stopped.unwrap();
+            let server = Server::resume(&home.join("lab"), &keys, entries.clone(), first).unwrap();
+            let path = home.join("config/config.toml");
+            let cfg = fs::read_to_string(&path).unwrap();
+            let old = format!("proxy_app = \"tcp://{old_addr}\"");
+            assert_eq!(cfg.matches(&old).count(), 1);
+            fs::write(
+                path,
+                cfg.replace(
+                    &old,
+                    &format!("proxy_app = \"tcp://{}\"", server.address().unwrap()),
+                ),
+            )
+            .unwrap();
+            let file = fs::File::create(home.join("engine.log")).unwrap();
+            let mut cmd = command(&exe, home, "start");
+            cmd.stdout(file.try_clone().unwrap()).stderr(file);
+            workers.insert(3, scope.spawn(move || server.serve_network()));
+            nodes.push(Engine(cmd.spawn().unwrap()));
+            drop(cmd);
+            deadline = Instant::now() + Duration::from_secs(25);
+            let hash = format!("appHash={}", hex(&first.app_hash));
+            loop {
+                let log = fs::read_to_string(home.join("engine.log")).unwrap();
+                assert!(
+                    nodes[3].0.try_wait().unwrap().is_none()
+                        && !workers[3].is_finished()
+                        && Instant::now() < deadline,
+                    "restart failed: {log}"
+                );
+                if log.lines().any(|l| {
+                    l.contains("Completed ABCI Handshake")
+                        && l.split_whitespace().any(|f| f == "appHeight=1")
+                        && l.contains(&hash)
+                }) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            println!("node3: resumed at verified height 1");
+        }
+        if !stall {
+            let mut seen = vec![false; online];
             while !seen.iter().all(|v| *v) {
-                for (i, home) in homes.iter().take(active).enumerate() {
+                for (i, home) in homes.iter().take(online).enumerate() {
                     let log = fs::read_to_string(home.join("engine.log")).unwrap();
                     assert!(
                         nodes[i].0.try_wait().unwrap().is_none()
@@ -302,7 +379,13 @@ timeout_commit = "{interval}"
                             && Instant::now() < deadline,
                         "node{i} stopped or timed out: {log}"
                     );
-                    if i == 0 && pending.is_some() && committed(&log, "height=1") {
+                    if restore && i == 0 && pending.is_some() && committed(&log, "height=2") {
+                        submit(rpc.unwrap(), pending.take().unwrap(), 0);
+                        println!(
+                            "node0: quorum restored, signed cancellation admitted after height 2"
+                        );
+                    }
+                    if !restore && i == 0 && pending.is_some() && committed(&log, "height=1") {
                         let bytes = pending.take().unwrap();
                         let mut bad = bytes.to_vec();
                         *bad.last_mut().unwrap() ^= 1;
@@ -312,14 +395,14 @@ timeout_commit = "{interval}"
                     }
                     if seen[i]
                         || !log.contains("This node is a validator")
-                        || !committed(&log, "height=2")
+                        || !committed(&log, &target_field)
                     {
                         continue;
                     }
                     let block = checkpoint(home, &app_hash, &state);
                     assert_eq!(*common.get_or_insert(block), block);
                     seen[i] = true;
-                    println!("node{i}: durable height 2, block {}", hex(&block));
+                    println!("node{i}: durable height {target}, block {}", hex(&block));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -327,25 +410,17 @@ timeout_commit = "{interval}"
         assert!(pending.is_none());
         drop(nodes);
         for worker in workers {
-            if let Err(e) = worker.join().unwrap() {
-                assert!(
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                    ),
-                    "{e}"
-                );
-            }
+            finish_worker(worker);
         }
         (common, stopped)
     });
     let head = block.map(|block| crate::machine::checkpoint::Head {
-        height: 2,
+        height: target,
         block,
         app_hash,
     });
     for (i, home) in homes.iter().enumerate() {
-        let head = if stall || i >= active {
+        let head = if stall || i >= online {
             stopped.unwrap()
         } else {
             head.unwrap()
@@ -354,6 +429,13 @@ timeout_commit = "{interval}"
         assert_eq!(reopened.head(), head);
     }
     dir.close().unwrap();
+    if restore {
+        println!(
+            "PASS: 4/5 reopened height 3 with Y cancelled, node4 stayed at height 1, AppHash {}",
+            hex(&app_hash)
+        );
+        return;
+    }
     if stall {
         println!(
             "PASS: 3/5 stalled for 12s, all five checkpoints reopened at height 1, Y still open"

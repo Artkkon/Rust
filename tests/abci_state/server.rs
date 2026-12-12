@@ -31,6 +31,21 @@ pub struct Server<'a> {
 }
 
 impl<'a> Server<'a> {
+    /// Resume only a committed, independently pinned checkpoint. Never
+    /// derive the expected head from the file or fall back to creation.
+    pub fn resume(
+        root: &std::path::Path,
+        validators: &[[u8; 32]; 5],
+        entries: Vec<(Pins<'a>, Labels)>,
+        expected: super::Head,
+    ) -> io::Result<Self> {
+        if expected.height == 0 {
+            return Err(invalid());
+        }
+        let store = super::Store::reopen(root, validators, &entries, expected)?;
+        Self::bind(Session::new(store), entries)
+    }
+
     pub fn bind(app: Session<'a>, entries: Vec<(Pins<'a>, Labels)>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;

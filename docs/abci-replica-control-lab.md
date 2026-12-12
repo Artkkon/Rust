@@ -758,3 +758,31 @@ with Y open. Admission alone must never publish a cancellation.
 
 This is a bounded observation on one host. It does not independently
 verify the vote signatures or exercise recovery after quorum returns.
+
+## Restart one engine and restore quorum
+
+Run with the same trusted executable and Go environment.
+
+```
+cargo test --locked --offline --test abci_state network_restore_quorum -- --ignored --nocapture
+```
+
+The lab server's resume entry point requires a nonzero head supplied
+independently of the file being opened. It takes the existing writer
+lock and verifies the checkpoint against the pinned validators, slots,
+height, block and AppHash before binding a new loopback listener. A
+failed reopen never falls back to creating a fresh checkpoint.
+
+After all five nodes commit height one, stop node4 and node3. Once the
+three survivors log votes at height two with unchanged durable state,
+join node3's previous ABCI worker. Resume from the common first head,
+change only the ABCI address in the temporary configuration, and start
+CometBFT with the same home, keys, signing state, database and P2P port.
+Require the new handshake to report height one and its expected AppHash.
+
+After node0 reports a second commit, submit a fresh cancellation for Y
+valid only at height three. All four active nodes must agree on block
+three and reopen with the expected state. Node4 stays at height one.
+This covers aligned restart and resumed execution on one machine.
+It does not test preservation of pending mempool entries, catch-up of
+node4 or integration into the production node.
