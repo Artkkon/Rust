@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function openConsole(preview, browser = false) {
+function openConsole(preview, browser = false, storage, language = 'en-US') {
   const read = name => fs.readFileSync(path.join(__dirname, "../ui", name), "utf8");
   const elements = new Map();
   for (const [tag, id] of read("index.html").matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
@@ -25,18 +25,21 @@ function openConsole(preview, browser = false) {
       available_ram_mb: 4096, available_disk_mb: 20480, node_running: false,
     };
   };
-  vm.runInNewContext(read("app.js"), {
-    window: browser ? {} : { __TAURI__: { core: { invoke } } },
+  const source = ["messages.js", "preview.js", "app.js"].map(read).join("\n");
+  const documentElement = { classList: { toggle() {} } };
+  vm.runInNewContext(source, {
+    window: { navigator: { language }, localStorage: storage, __TAURI__: browser ? undefined : { core: { invoke } } },
     document: {
+      documentElement,
       getElementById: get,
-      querySelector: () => ({ addEventListener() {} }),
+      querySelector: () => ({ classList: { replace() {} }, addEventListener() {} }),
       querySelectorAll: selector => selector === "#view-settings input"
         ? [get("port"), get("policy-storage")] : [],
     },
     setInterval: callback => timers.push(callback),
     setTimeout() {}, clearTimeout() {},
   });
-  return { calls, timers, get };
+  return { calls, timers, get, documentElement };
 }
 
 for (const [name, flag, browser] of [
@@ -51,7 +54,7 @@ for (const [name, flag, browser] of [
       if (get(id).click) await get(id).click();
     }
     assert.deepEqual(calls, browser ? [] : ["get_host_snapshot", "get_host_snapshot"]);
-    if (!browser) assert.equal(get("ram-value").textContent, "4.0 GB");
+    if (!browser) assert.equal(get("ram-value").textContent, "4.0 GiB");
     assert.equal(get("access-note").hidden, false);
   });
 }
@@ -65,4 +68,50 @@ test("ordinary app enables controls only after the snapshot", async () => {
   assert.equal(get("port").disabled, false);
   await get("node-toggle").click();
   assert.deepEqual(calls, ["get_host_snapshot", "start_node", "get_host_snapshot"]);
+});
+
+test("preview switches roles and locales without host commands", async () => {
+  const values = new Map();
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+  const { get, calls, timers } = openConsole(true, false, storage, "ru-RU");
+  await new Promise(setImmediate);
+  assert.equal(get("ram-value").textContent, "4,0 ГиБ");
+  get("workspace").value = "tenant";
+  get("workspace").change();
+  assert.equal(get("planner").hidden, false);
+  const submit = () => get("estimate-form").submit({ preventDefault() {} });
+  for (const invalid of ["", "-1", "1.5", "1000001"]) {
+    get("copy-size").value = invalid;
+    submit();
+    assert.match(get("estimate-result").textContent, /Введите/);
+  }
+  get("copy-size").value = "20";
+  submit();
+  assert.match(get("estimate-result").textContent, /100 ГиБ/);
+  get("locale").value = "en";
+  get("locale").change();
+  for (const tick of timers) await tick();
+  assert.equal(get("page-title").textContent, "Deployment plan");
+  assert.match(get("estimate-result").textContent, /100 GiB/);
+  get("workspace").value = "host";
+  get("workspace").change();
+  assert.equal(get("planner").hidden, true);
+  await get("refresh").click();
+  assert.equal(get("toast").textContent, "Readings refreshed");
+  assert.equal(get("node-toggle").disabled, true);
+  assert.deepEqual(calls, Array(3).fill("get_host_snapshot"));
+  const reopened = openConsole(true, false, storage, "ru-RU");
+  await new Promise(setImmediate);
+  assert.equal(reopened.documentElement.lang, "en");
+});
+
+test("preview catalogue covers markup with matching parameters", () => {
+  const read = file => fs.readFileSync(path.join(__dirname, "../ui", file), "utf8");
+  const catalog = vm.runInNewContext(read("messages.js") + "\nmessages");
+  for (const [, key] of read("index.html").matchAll(/data-msg="([^"]+)"/g)) assert.ok(catalog[key], key);
+  for (const [key, [ru, en]] of Object.entries(catalog)) {
+    assert.ok(ru && en, key);
+    const args = text => (text.match(/\{\w+\}/g) || []).sort();
+    assert.deepEqual(args(ru), args(en), key);
+  }
 });

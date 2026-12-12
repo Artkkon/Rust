@@ -22,6 +22,13 @@ poll control events or publish an offer. Other running nodes are outside
 this console. Close the window to end the preview. The build cache and
 preview WebView data may remain on disk.
 
+The preview exposes two workspaces. Host shows local resources. Tenant
+offers an in-memory five-copy storage estimate in GiB. Switching workspaces
+does not enable a role, create keys, upload data, or place an order.
+The initial language follows the browser locale (Russian fallback). The
+manual Russian or English selection is saved in local storage when available.
+These selectors currently apply only to preview and browser mode.
+
 Check all eight navigation items, refresh the resource readings, resize
 the window and confirm Settings and Logs explain the restrictions.
 Opening `ui/index.html` directly provides navigation without telemetry.

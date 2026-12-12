@@ -39,8 +39,8 @@ function gb(mb) { return (mb / 1024).toFixed(1); }
 function setText(id, value) { const el = $(id); if (el) el.textContent = value; }
 
 function render(data) {
-  if (data.preview === false && !controlsEnabled) configureAccess(true, "");
-  if (data.preview !== false) configureAccess(false, "Предпросмотр · Ресурсы этого компьютера обновляются. Управление узлом и чтение журнала отключены.");
+  if (data.preview !== false || preview.isOpen()) return preview.open(data);
+  if (!controlsEnabled) configureAccess(true, "");
   setText("platform", data.platform.toUpperCase());
   setText("security-os", data.platform);
   setText("cpu-value", data.cpu_cores);
@@ -64,14 +64,13 @@ function render(data) {
   $("node-toggle").dataset.action = data.node_running ? "stop" : "start";
 }
 
-async function refresh() {
-  if (!invoke) {
-    setText("platform", "РЕЖИМ ПРЕДПРОСМОТРА");
-    configureAccess(false, "Просмотр в браузере · Данные компьютера и управление узлом недоступны.");
-    return;
-  }
-  try { render(await invoke("get_host_snapshot")); }
-  catch (error) {
+async function refresh(manual = false) {
+  if (!invoke) return preview.open();
+  try {
+    render(await invoke("get_host_snapshot"));
+    if (manual && preview.isOpen()) showToast(preview.t("refreshed"));
+  } catch (error) {
+    if (preview.isOpen()) return preview.open(null, true);
     if (!controlsEnabled) setText("access-note", "Телеметрия недоступна. Управление отключено. Повторяем подключение…");
     showToast("Ошибка получения состояния: " + error);
   }
@@ -228,7 +227,7 @@ document.querySelectorAll(".nav-item[data-view]").forEach((button) => {
     document.querySelectorAll(".view").forEach((view) => view.classList.remove("active"));
     $("view-" + button.dataset.view).classList.add("active");
     const labels = { overview:"Обзор узла",resources:"Ресурсы оборудования",workloads:"Размещённые приложения",earnings:"Доходы и начисления",security:"Безопасность и доверие",network:"Сеть и пиры",logs:"Журнал и диагностика",settings:"Настройки узла" };
-    setText("page-title", labels[button.dataset.view]);
+    setText("page-title", preview.title(button.dataset.view) || labels[button.dataset.view]);
   });
 });
 async function loadLogs() {
@@ -239,7 +238,7 @@ async function loadLogs() {
 
 $("node-toggle").addEventListener("click", toggleNode);
 $("save-policy").addEventListener("click", updateHostOffer);
-$("refresh").addEventListener("click", refresh);
+$("refresh").addEventListener("click", () => refresh(true));
 $("reload-logs").addEventListener("click", loadLogs);
 document.querySelector('[data-view="logs"]').addEventListener("click", loadLogs);
 refresh();

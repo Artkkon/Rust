@@ -1,0 +1,451 @@
+// Stable keys shared by both preview workspaces. Values are [ru, en].
+const messages = {
+  "workspace": [
+    "УПРАВЛЕНИЕ УЗЛОМ",
+    "NODE MANAGEMENT"
+  ],
+  "navOverview": [
+    "Обзор",
+    "Overview"
+  ],
+  "navResources": [
+    "Ресурсы",
+    "Resources"
+  ],
+  "navWorkloads": [
+    "Приложения",
+    "Applications"
+  ],
+  "navEarnings": [
+    "Доходы",
+    "Earnings"
+  ],
+  "navSecurity": [
+    "Безопасность",
+    "Security"
+  ],
+  "navNetwork": [
+    "Сеть и пиры",
+    "Network and peers"
+  ],
+  "navLogs": [
+    "Журнал и диагностика",
+    "Logs and diagnostics"
+  ],
+  "navSettings": [
+    "Настройки",
+    "Settings"
+  ],
+  "build": [
+    "Desktop · 0.1.0",
+    "Desktop · 0.1.0"
+  ],
+  "hostLabel": [
+    "АРЕНДОДАТЕЛЬ / ЛОКАЛЬНЫЙ УЗЕЛ",
+    "HOST / LOCAL NODE"
+  ],
+  "infrastructure": [
+    "Состояние инфраструктуры",
+    "Infrastructure status"
+  ],
+  "monitor": [
+    "Показатели этого компьютера",
+    "Live readings from this computer"
+  ],
+  "start": [
+    "Запустить узел",
+    "Start node"
+  ],
+  "cpu": [
+    "ПРОЦЕССОР",
+    "PROCESSOR"
+  ],
+  "cores": [
+    "ядер",
+    "cores"
+  ],
+  "threads": [
+    "Логические потоки ОС",
+    "Logical processors"
+  ],
+  "ram": [
+    "ОПЕРАТИВНАЯ ПАМЯТЬ",
+    "MEMORY"
+  ],
+  "free": [
+    "ГБ свободно",
+    "GiB free"
+  ],
+  "disk": [
+    "ДИСК",
+    "DISK"
+  ],
+  "volume": [
+    "Наиболее свободный том",
+    "Volume with the most free space"
+  ],
+  "gpu": [
+    "GPU / УСКОРИТЕЛЬ",
+    "GPU / ACCELERATOR"
+  ],
+  "adapter": [
+    "Ожидает GPU-адаптер",
+    "GPU monitoring is not connected"
+  ],
+  "node": [
+    "Управление узлом",
+    "Node controls"
+  ],
+  "local": [
+    "Локальный процесс DecentralHost",
+    "Local DecentralHost process"
+  ],
+  "status": [
+    "Состояние процесса",
+    "Process status"
+  ],
+  "pid": [
+    "Идентификатор процесса",
+    "Process ID"
+  ],
+  "role": [
+    "Сетевая роль",
+    "Network role"
+  ],
+  "host": [
+    "Арендодатель",
+    "Host"
+  ],
+  "port": [
+    "Порт P2P",
+    "P2P port"
+  ],
+  "modules": [
+    "Компоненты платформы",
+    "Platform components"
+  ],
+  "integration": [
+    "Состояние интеграции модулей",
+    "Integration status"
+  ],
+  "telemetry": [
+    "Локальная телеметрия",
+    "Local telemetry"
+  ],
+  "active": [
+    "Активна",
+    "Active"
+  ],
+  "peers": [
+    "P2P / сеть",
+    "P2P network"
+  ],
+  "after": [
+    "После запуска узла",
+    "Requires a running node"
+  ],
+  "gpuMonitor": [
+    "GPU мониторинг",
+    "GPU monitoring"
+  ],
+  "disconnected": [
+    "Не подключён",
+    "Unavailable"
+  ],
+  "tee": [
+    "TEE аттестация",
+    "TEE attestation"
+  ],
+  "unavailable": [
+    "Проверка недоступна",
+    "Verification unavailable"
+  ],
+  "limits": [
+    "Статусы показывают реальные границы текущей интеграции, а не демонстрационные значения.",
+    "Only connected components report live data."
+  ],
+  "resources": [
+    "Ресурсы оборудования",
+    "Hardware resources"
+  ],
+  "readings": [
+    "Показатели считываются с локальной операционной системы.",
+    "Readings from the local operating system."
+  ],
+  "logical": [
+    "Логические CPU",
+    "Logical processors"
+  ],
+  "total": [
+    "ОЗУ всего",
+    "Total memory"
+  ],
+  "available": [
+    "ОЗУ доступно",
+    "Available memory"
+  ],
+  "storage": [
+    "Свободное место на диске",
+    "Free disk space"
+  ],
+  "workloads": [
+    "Размещённые приложения",
+    "Hosted applications"
+  ],
+  "kinds": [
+    "Управление сайтами, ботами, парсерами, сервисами и AI-нагрузками.",
+    "Websites, bots, parsers, services and AI workloads."
+  ],
+  "manager": [
+    "Управление приложениями недоступно",
+    "Application management is unavailable"
+  ],
+  "queue": [
+    "Менеджер приложений пока не подключён к Desktop.",
+    "The workload manager is not connected to Desktop yet."
+  ],
+  "earnings": [
+    "Доходы и начисления",
+    "Earnings and charges"
+  ],
+  "receipts": [
+    "Прозрачный учёт услуг, тарифов и подписанных квитанций.",
+    "Services, rates and signed receipts."
+  ],
+  "billing": [
+    "Расчёты пока недоступны",
+    "Billing is unavailable"
+  ],
+  "payouts": [
+    "Будут отображаться начисления, история выплат, комиссии, тарифы и проверяемые квитанции.",
+    "Payouts, fees and receipts are not connected to Desktop yet."
+  ],
+  "security": [
+    "Безопасность и доверие",
+    "Security and trust"
+  ],
+  "identity": [
+    "Идентичность узла, аппаратная аттестация и политики допуска.",
+    "Node identity, hardware attestation and admission policies."
+  ],
+  "os": [
+    "Операционная система",
+    "Operating system"
+  ],
+  "hardware": [
+    "Аппаратная TEE аттестация",
+    "Hardware TEE attestation"
+  ],
+  "verifier": [
+    "Проверяющий модуль не подключён",
+    "Verifier unavailable"
+  ],
+  "admission": [
+    "Политика допуска",
+    "Admission policy"
+  ],
+  "preferred": [
+    "Предпочтительный (по умолчанию)",
+    "Preferred (default)"
+  ],
+  "trust": [
+    "TPM / Secure Boot, AMD SEV-SNP и Intel TDX — разные сигналы доверия. Наличие TPM не будет выдаваться за подтверждение CPU TEE.",
+    "TPM and Secure Boot do not establish CPU TEE attestation."
+  ],
+  "network": [
+    "Сеть и пиры",
+    "Network and peers"
+  ],
+  "connections": [
+    "Подключения P2P, bootstrap-узлы и качество связи.",
+    "P2P connections, bootstrap nodes and connection quality."
+  ],
+  "networkMonitor": [
+    "Мониторинг сети недоступен",
+    "Network monitoring is unavailable"
+  ],
+  "metrics": [
+    "Список пиров и сетевые метрики появятся после подключения API узла.",
+    "Peer details require a connection to the node API."
+  ],
+  "logs": [
+    "Журнал и диагностика",
+    "Logs and diagnostics"
+  ],
+  "lines": [
+    "Последние 250 строк stdout/stderr процесса узла.",
+    "Last 250 lines of node output."
+  ],
+  "journal": [
+    "Журнал узла",
+    "Node log"
+  ],
+  "file": [
+    "Локальный файл журнала DecentralHost",
+    "Local DecentralHost log file"
+  ],
+  "settings": [
+    "Настройки узла",
+    "Node settings"
+  ],
+  "parameters": [
+    "Параметры локального хоста и защищённое управление тарифами.",
+    "Local host settings and rates."
+  ],
+  "process": [
+    "Параметры процесса",
+    "Process settings"
+  ],
+  "p2p": [
+    "P2P порт",
+    "P2P port"
+  ],
+  "binary": [
+    "Бинарный файл узла: переменная окружения DECENTRALHOST_NODE_BIN или decentralhost рядом с Desktop-приложением.",
+    "The node executable can be specified with DECENTRALHOST_NODE_BIN."
+  ],
+  "service": [
+    "Узел пока работает как дочерний процесс Desktop-приложения. Постоянная служба Windows / daemon Linux будет отдельным этапом.",
+    "Desktop manages the node as a child process."
+  ],
+  "offer": [
+    "Предложение этого хоста",
+    "Host offer"
+  ],
+  "private": [
+    "Изменения передаются узлу по приватному каналу stdin родительского процесса. Эти цены относятся только к этому хосту; комиссия протокола управляется отдельно.",
+    "These rates apply only to this host. The protocol fee is separate."
+  ],
+  "storagePrice": [
+    "Хранение за МБ",
+    "Storage per MB"
+  ],
+  "trafficPrice": [
+    "Трафик за МБ",
+    "Traffic per MB"
+  ],
+  "ramPrice": [
+    "ОЗУ за МБ",
+    "RAM per MB"
+  ],
+  "vramPrice": [
+    "VRAM за МБ",
+    "VRAM per MB"
+  ],
+  "gpuPrice": [
+    "GPU за секунду",
+    "GPU per second"
+  ],
+  "publish": [
+    "Опубликовать предложение хоста",
+    "Publish host offer"
+  ],
+  "delivery": [
+    "Передача команды не означает подтверждение всеми P2P-пирами. Результат применения и ответы узлов смотрите в журнале. Получатель связывает предложение с PeerId аутентифицированного отправителя; это не меняет цены принимающего хоста.",
+    "Sending a command does not guarantee peer acceptance."
+  ],
+  "footer": [
+    "DecentralHost · Desktop",
+    "DecentralHost · Desktop"
+  ],
+  "tenant": [
+    "Арендатор",
+    "Tenant"
+  ],
+  "language": [
+    "Язык",
+    "Language"
+  ],
+  "tenantLabel": [
+    "АРЕНДАТОР / ПЛАНИРОВАНИЕ",
+    "TENANT / PLANNING"
+  ],
+  "plan": [
+    "План размещения",
+    "Deployment plan"
+  ],
+  "size": [
+    "Размер одной копии, ГиБ",
+    "Size per copy, GiB"
+  ],
+  "estimate": [
+    "Рассчитать объём",
+    "Calculate storage"
+  ],
+  "invalid": [
+    "Введите целое число от 1 до 1 000 000.",
+    "Enter a whole number from 1 to 1,000,000."
+  ],
+  "result": [
+    "{size} ГиБ × 5 копий = {total} ГиБ",
+    "{size} GiB × 5 copies = {total} GiB"
+  ],
+  "hint": [
+    "Пять копий на пяти узлах. Расчёт не учитывает служебные данные.",
+    "Five copies on five nodes. This estimate excludes overhead."
+  ],
+  "localOnly": [
+    "Предпросмотр арендатора · Расчёт выполняется на устройстве. Размещение и оплата недоступны.",
+    "Tenant preview · This calculation stays on your device. Deployment and payment are unavailable."
+  ],
+  "preview": [
+    "Предпросмотр · Можно обновить показатели и сменить кабинет. Управление узлом и журнал отключены.",
+    "Preview · Refresh readings or switch workspaces. Node controls and logs are disabled."
+  ],
+  "browser": [
+    "Просмотр в браузере · Телеметрия и управление узлом недоступны.",
+    "Browser preview · Telemetry and node controls are unavailable."
+  ],
+  "refresh": [
+    "Обновить показатели",
+    "Refresh readings"
+  ],
+  "refreshed": [
+    "Показатели обновлены",
+    "Readings refreshed"
+  ],
+  "offline": [
+    "Данные недоступны",
+    "Data unavailable"
+  ],
+  "readOnly": [
+    "Только просмотр",
+    "Read only"
+  ],
+  "journalOff": [
+    "Чтение рабочего журнала отключено.",
+    "Access to the node log is disabled."
+  ],
+  "publishOff": [
+    "Публикация отключена.",
+    "Publishing is disabled."
+  ],
+  "unchanged": [
+    "Без изменений",
+    "No change"
+  ],
+  "capacity": [
+    "{n} ГиБ",
+    "{n} GiB"
+  ],
+  "memoryInfo": [
+    "Доступно {free} из {total}",
+    "{free} of {total} available"
+  ],
+  "updated": [
+    "Обновлено в {time}",
+    "Updated at {time}"
+  ],
+  "hostView": [
+    "Кабинет арендодателя",
+    "Host workspace"
+  ],
+  "tenantView": [
+    "Кабинет арендатора",
+    "Tenant workspace"
+  ],
+  "workspaceChoice": [
+    "Кабинет",
+    "Workspace"
+  ]
+};

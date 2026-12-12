@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "DecentralHost — Host Console",
+        "title": "DecentralHost Desktop",
         "width": 1440,
         "height": 940,
         "minWidth": 1100,
