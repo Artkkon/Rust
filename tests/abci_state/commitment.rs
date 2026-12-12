@@ -2,8 +2,8 @@
 use super::{Id, Labels, Machine, Pins, Status};
 use sha2::{Digest, Sha256};
 
-const HEADER: usize = 5 + 32 + 8 + 1;
-const RECORD: usize = 32 + 3 * 4 + 5 * 32 + 32 + 1 + 32;
+pub(super) const HEADER: usize = 5 + 32 + 8 + 1;
+pub(super) const RECORD: usize = 32 + 3 * 4 + 5 * 32 + 32 + 1 + 32;
 
 pub(super) fn fixture_hash(validators: &[Id; 5], entries: &[(Pins<'_>, Labels)]) -> Id {
     let mut digest = Sha256::new();

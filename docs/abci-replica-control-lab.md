@@ -1,6 +1,6 @@
 # Stage 1 draft — deterministic replica control experiment
 
-Status: lab codec, role checks and in-memory execution implemented in tests only. No production
+Status: lab codec, role checks, execution and local checkpoints implemented in tests only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -209,7 +209,7 @@ slot. An invalid envelope or height leaves the entire model unchanged.
 The tests exercise the five orderings above, including replays and races
 between cancellation and replacement. A terminal slot has no next
 transition in this experiment. No authenticated genesis loader, ABCI
-server, persistent snapshot, proof or live node integration.
+server, independent state proof or live node integration.
 Even verified membership would still require readiness,
 exact data catch-up and [fencing at the write boundary](adr-durable-replica-membership-and-fencing.md).
 
@@ -247,3 +247,38 @@ The [reference case](../tests/abci_state/hash_tests.rs) at height 10
 replaces X with operation 6 and cancels Y with operation 9.
 The 584-byte state must produce AppHash
 `bf06b550b04ea90447219e3595f63014795d5d2ac2cba7a098b7f41bfdef4847`.
+
+## Experimental DHAC v1 local checkpoints
+
+The [checkpoint store](../tests/abci_state/checkpoint.rs) is a test-only
+wrapper for a single synthetic group in a trusted private directory.
+The application creates a fresh directory exclusively. Existing stores
+require explicit reopen. Cooperating writers hold an exclusive OS lock on
+a persistent marker that must never be unlinked during use.
+
+The only accepted snapshot is `state.dhac`. Concatenate ASCII DHAC,
+version byte 1, the 32-byte synthetic last block ID (zero at height zero),
+32-byte AppHash and complete DHAS v1 bytes including height. Exact size
+is 115 + 269 times the trusted slot count, at most 17,331 bytes.
+The block ID is an independent caller input, outside the AppHash.
+
+Reopen requires the original fixture and an independently trusted tuple
+of height, block ID and AppHash. Rebuild only reachable slot shapes from
+that fixture, then compare the recomputed head and every re-encoded byte.
+No fallback to temporary files or automatic reset. A full rollback of
+both the file and external tuple is undetectable. This mechanism neither
+supplies a trusted tuple nor proves the signed history.
+
+Each commit checks the old file, executes one consecutive block, syncs
+a temporary file in the same directory, replaces the snapshot, syncs
+the file and (on Unix) the directory, and checks the published bytes.
+An error consumes the handle. If publication was ambiguous, reconcile
+against independent evidence before reopening. Never guess which head
+won or automatically retry a write. Process exit may leave ignored
+temporary files. No hostile filesystem or power-loss guarantee is made.
+
+Run `cargo test --locked --offline --test abci_state checkpoint_tests`.
+The [tests](../tests/abci_state/checkpoint_tests.rs) exit child processes
+immediately before and after replacement, check the expected old or new
+head, resume execution and reject replay. This does not implement the
+CometBFT restart handshake, history synchronization or automatic failover.

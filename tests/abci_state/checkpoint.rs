@@ -1,0 +1,197 @@
+//! Single-writer synthetic lab in a trusted, private directory. No live activation.
+use super::{Id, Labels, Machine, Pins, Status};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+const PREFIX: usize = 5 + 32 + 32;
+use super::commitment::{HEADER, RECORD};
+const NAME: &str = "state.dhac";
+const LOCK: &str = "writer.lock";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub height: u64,
+    pub block: Id,
+    pub app_hash: Id,
+}
+
+pub struct Store<'a> {
+    root: PathBuf,
+    _lock: File,
+    machine: Machine<'a>,
+    block: Id,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid lab checkpoint or head")
+}
+fn require(ok: bool) -> io::Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+fn read(root: &Path, len: usize) -> io::Result<Vec<u8>> {
+    let path = root.join(NAME);
+    let meta = fs::symlink_metadata(&path)?;
+    require(meta.is_file() && meta.len() == len as u64)?;
+    let mut bytes = Vec::with_capacity(len);
+    File::open(path)?
+        .take(len as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    require(bytes.len() == len)?;
+    Ok(bytes)
+}
+
+impl<'a> Store<'a> {
+    fn locked(root: &Path, machine: Machine<'a>, fresh: bool) -> io::Result<Self> {
+        if fresh {
+            fs::create_dir(root)?;
+        }
+        require(fs::symlink_metadata(root)?.is_dir())?;
+        let path = root.join(LOCK);
+        if !fresh {
+            require(fs::symlink_metadata(&path)?.is_file())?;
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(fresh)
+            .open(path)?;
+        lock.try_lock().map_err(io::Error::from)?;
+        Ok(Self {
+            root: root.to_owned(),
+            _lock: lock,
+            machine,
+            block: [0; 32],
+        })
+    }
+
+    pub fn create(
+        root: &Path,
+        validators: &[Id; 5],
+        entries: &[(Pins<'a>, Labels)],
+    ) -> io::Result<Self> {
+        let machine = Machine::new(validators, entries).map_err(|_| invalid())?;
+        let store = Self::locked(root, machine, true)?;
+        store.publish(|_| {})?;
+        Ok(store)
+    }
+
+    pub fn head(&self) -> Head {
+        Head {
+            height: self.machine.height(),
+            block: self.block,
+            app_hash: self.machine.app_hash(),
+        }
+    }
+
+    fn encoded(&self) -> Vec<u8> {
+        let mut bytes = b"DHAC\x01".to_vec();
+        bytes.extend(self.block);
+        bytes.extend(self.machine.app_hash());
+        bytes.extend(self.machine.canonical_state());
+        bytes
+    }
+
+    pub fn reopen(
+        root: &Path,
+        validators: &[Id; 5],
+        entries: &[(Pins<'a>, Labels)],
+        expected: Head,
+    ) -> io::Result<Self> {
+        let machine = Machine::new(validators, entries).map_err(|_| invalid())?;
+        let mut store = Self::locked(root, machine, false)?;
+        require(
+            expected.height <= i64::MAX as u64
+                && (expected.height == 0) == (expected.block == [0; 32]),
+        )?;
+        let bytes = read(root, PREFIX + HEADER + entries.len() * RECORD)?;
+        store.block = expected.block;
+        store.machine.height = expected.height;
+
+        // Reconstruct only reachable terminal changes on top of the original pins.
+        // Exact re-encoding checks every other byte, including handles, epochs,
+        // header, fixture digest, authorities, operation padding and stored hash.
+        for ((p, original), record) in entries
+            .iter()
+            .zip(bytes[PREFIX + HEADER..].as_chunks::<RECORD>().0)
+        {
+            let slot = store.machine.slots.get_mut(&p.slot).ok_or_else(invalid)?;
+            let op: Id = record[237..].try_into().map_err(|_| invalid())?;
+            if record[236] != 0 {
+                require(expected.height > 0 && op != [0; 32])?;
+            }
+            match record[236] {
+                0 => {}
+                1 => {
+                    for (dst, src) in slot
+                        .labels
+                        .iter_mut()
+                        .zip(record[44..204].as_chunks::<32>().0)
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    require(
+                        slot.labels[0] != [0; 32]
+                            && slot.labels.windows(2).all(|p| p[0] < p[1])
+                            && slot.labels.iter().filter(|l| original.contains(l)).count() == 4,
+                    )?;
+                    slot.replica_epoch = 2;
+                    slot.authority = p.next;
+                    slot.status = Status::Replaced(op);
+                }
+                2 => {
+                    slot.authorization_epoch = 2;
+                    slot.status = Status::Cancelled(op);
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        require(store.head() == expected && store.encoded() == bytes)?;
+        Ok(store)
+    }
+
+    // Consume the handle. Any I/O failure, including an ambiguous post-rename
+    // failure, requires explicit reopen before another block may be applied.
+    pub fn commit(self, h: u64, block: Id, txs: &[&[u8]]) -> io::Result<(Self, Vec<u32>)> {
+        self.commit_observed(h, block, txs, |_| {})
+    }
+
+    pub(crate) fn commit_observed(
+        mut self,
+        h: u64,
+        block: Id,
+        txs: &[&[u8]],
+        observe: impl Fn(bool),
+    ) -> io::Result<(Self, Vec<u32>)> {
+        require(block != [0; 32] && block != self.block)?;
+        let prior = self.encoded();
+        require(read(&self.root, prior.len())? == prior)?;
+        let codes = self.machine.execute(h, txs).map_err(|_| invalid())?;
+        self.block = block;
+        self.publish(observe)?;
+        Ok((self, codes))
+    }
+
+    fn publish(&self, observe: impl Fn(bool)) -> io::Result<()> {
+        let bytes = self.encoded();
+        let mut tmp = NamedTempFile::new_in(&self.root)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        observe(false);
+        let file = tmp.persist(self.root.join(NAME)).map_err(|e| e.error)?;
+        observe(true);
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        require(read(&self.root, bytes.len())? == bytes)
+    }
+}

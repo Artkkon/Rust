@@ -5,6 +5,8 @@ use super::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "checkpoint.rs"]
+pub mod checkpoint;
 #[path = "commitment.rs"]
 mod commitment;
 
