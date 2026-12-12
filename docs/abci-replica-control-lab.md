@@ -1,6 +1,6 @@
 # Stage 1 draft — deterministic replica control experiment
 
-Status: lab wire codec implemented in tests only. No production
+Status: lab wire codec and role signature checks implemented in tests only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -181,6 +181,21 @@ The decoder checks framing, roster shape, epoch bounds and height window
 shape without heap allocation. It returns only Unverified data. Key and
 signature bytes remain opaque. Even a successful round trip says nothing
 about authenticity, trusted pins, freshness at execution height or
-authorization. The execution cases above remain future tests. No live
+authorization.
+
+Run `cargo test --locked --offline --test abci_auth` for the
+[synthetic signature tests](../tests/abci_auth.rs). The
+[role verifier](../tests/abci_auth/roles.rs) accepts independently
+supplied pins for one slot. It rejects duplicate role keys within that
+slot, noncanonical point encodings, weak keys and keys outside the
+prime-order subgroup. It matches chain, group, slot and embedded
+authorities against the fixture, then verifies each role over the exact
+unsigned input bytes with Ed25519 strict verification. The cancellation
+role signs alone. All test signing keys are disposable public fixtures.
+
+Success authenticates the bytes only. Genesis trust, cross-slot and
+validator key separation, current roster, epoch and height checks against
+committed state, cancellation ordering and replay rejection remain future
+work. The execution cases above remain future tests. No live
 node integration. Even verified membership would still require readiness,
 exact data catch-up and [fencing at the write boundary](adr-durable-replica-membership-and-fencing.md).
