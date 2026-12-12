@@ -412,7 +412,7 @@ CometBFT restart handshake, history synchronization or automatic failover.
 
 ## Restart decision model for CometBFT v0.38.27
 
-The [offline planner](../tests/abci_state/recovery.rs) models a fresh
+The [offline planner](../src/consensus/recovery.rs) models a fresh
 chain with initial height 1. CometBFT owns replay. The model describes
 the expected calls and never sends transactions, reads a live node
 database or instructs an application to replay on its own.
@@ -658,6 +658,55 @@ Run `cargo test --locked --offline --test abci_auth --test abci_state dhac_recon
 
 Run the admission and one-block CLI tests together with
 `cargo test --locked --offline --test abci_auth --test abci_state -- abci_admission abci_server`.
+
+### Restart a one-block session
+
+```text
+demo-dhax-checkpoint abci-resume <pins> <genesis> <directory> <height> <block> <apphash> <next-height> <next-block> <next-apphash> <engine-summary>
+```
+
+This opt-in lab command uses the same pins as abci-serve and a trusted
+summary from a stopped engine. It does not read or repair CometBFT databases.
+Use a private synthetic fixture and a consistent snapshot. The application
+cannot authenticate the summary or detect a coordinated rollback.
+
+Supply at most 512 bytes of UTF-8 in this order. Heights are canonical
+unsigned decimal values within the signed 64-bit range. IDs and hashes
+contain exactly 64 hexadecimal digits.
+
+```text
+DHRE1
+base=<oldest retained height>
+stored=<last stored height>
+tip=<last stored block ID>
+state-height=<persisted engine state height>
+state-block=<persisted engine state block ID>
+state-apphash=<persisted engine state AppHash>
+response=none
+```
+
+For a retained tip response replace the final line with
+`response=<height>,<AppHash>`. The stored tip must match the pinned next
+height and ID. Engine state must match one complete supplied head. The
+summary only describes a retained response for this tip. Any supplied
+response must match the target height and AppHash.
+
+| Application | Engine state | Result |
+| --- | --- | --- |
+| Prior | Prior or next | Keep the lock and serve one missing block over ABCI |
+| Next | Next | Print `already-aligned` without binding |
+| Next | Prior | Require matching response metadata and print `engine-needs-saved-response` without binding |
+
+On the serving path the engine still drives replay, including InitChain at
+height zero. Use the same four connections and limits as abci-serve.
+Neither no-listener result executes transactions. The saved-response
+result indicates outstanding engine work even on exit code zero. CometBFT
+needs its complete retained response to finish recovery. The summary
+cannot replace it. Missing required data or contradictions fail before
+opening the port. Never fall back to a fresh store after failure.
+
+Run `cargo test --locked --offline --test abci_auth --test abci_state -- dhac_reconcile dhac_restart`
+for both recovery stages.
 
 ## Isolated socket transport probe
 

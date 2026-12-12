@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-serve|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-serve|abci-resume|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -47,6 +47,15 @@ fn report(action: &str, head: Head) -> String {
     )
 }
 
+mod recovery {
+    use super::Head;
+    type Id = [u8; 32];
+    include!("recovery.rs");
+}
+
+#[path = "restart.rs"]
+mod restart;
+
 fn run(args: &[OsString]) -> Result<String, &'static str> {
     let [mode, pins, config, dir, params @ ..] = args else {
         return Err(CHECKPOINT_USAGE);
@@ -74,12 +83,30 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 found,
             ));
         }
-        (Some("abci-serve"), [_, _, _, _, _, _]) => {
+        (Some("abci-serve"), [_, _, _, _, _, _]) | (Some("abci-resume"), [_, _, _, _, _, _, _]) => {
             use super::machine::checkpoint::session::{server::Server, Session};
             use std::io::Write;
             let current = head(&params[..3])?;
-            let next = head(&params[3..])?;
-            let store = Store::reopen(root, &keys, &entries, current).map_err(|_| STORAGE)?;
+            let next = head(&params[3..6])?;
+            let store = if let Some(path) = params.get(6) {
+                let engine = restart::snapshot(Path::new(path))?;
+                let prior = Store::resume_prior(root, &keys, &entries, current, next)
+                    .map_err(|_| STORAGE)?;
+                let app = if prior.is_some() { current } else { next };
+                let decision = restart::decide(app, current, next, engine)?;
+                match (prior, decision) {
+                    (Some(store), restart::Decision::Serve) => store,
+                    (None, restart::Decision::Aligned) => {
+                        return Ok(report("already-aligned", next))
+                    }
+                    (None, restart::Decision::Saved) => {
+                        return Ok(report("engine-needs-saved-response", next))
+                    }
+                    _ => return Err(STORAGE),
+                }
+            } else {
+                Store::reopen(root, &keys, &entries, current).map_err(|_| STORAGE)?
+            };
             let session = Session::pinned(store, next).map_err(|_| INVALID)?;
             let server = Server::bind(session, entries.into()).map_err(|_| STORAGE)?;
             {

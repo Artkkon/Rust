@@ -131,8 +131,26 @@ impl<'a> Store<'a> {
         prior: Head,
         next: Head,
     ) -> io::Result<Head> {
+        Ok(
+            match Self::resume_prior(root, validators, entries, prior, next)? {
+                Some(_) => prior,
+                None => next,
+            },
+        )
+    }
+
+    /// Keep the same writer lock through a retry. The successor is never
+    /// returned as a writable store, even if a previous reply was lost.
+    pub(crate) fn resume_prior(
+        root: &Path,
+        validators: &[Id; 5],
+        entries: &[(Pins<'a>, Labels)],
+        prior: Head,
+        next: Head,
+    ) -> io::Result<Option<Self>> {
         require((prior.height == 0) == (prior.block == [0; 32]) && next.follows(prior))?;
-        Self::open_matching(root, validators, entries, prior, Some(next))?.verified_head()
+        let store = Self::open_matching(root, validators, entries, prior, Some(next))?;
+        Ok((store.verified_head()? == prior).then_some(store))
     }
 
     fn open_matching(

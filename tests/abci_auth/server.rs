@@ -168,3 +168,6 @@ fn malformed_commit_does_not_publish() {
 
 #[path = "reconcile.rs"]
 mod dhac_reconcile;
+
+#[path = "restart.rs"]
+mod dhac_restart;
