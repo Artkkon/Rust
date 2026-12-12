@@ -110,15 +110,21 @@ fn cast_at(root:&Path,expected:&PeerId,pins:&Pins,ballot:&Ballot,
     store.cast_at(&live,key,clock)
 }
 
-pub(crate) fn verify_quorum(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
-    let pins=Pins::parse(&mut args)?;
-    let membership=membership_arg(&mut args)?;
-    let ballot=Ballot::parse(&mut args)?;
-    let mut votes:Vec<[u8;VOTE_LEN]>=Vec::new();
+// Shared bounded CLI parser; the verifier still enforces the threshold.
+pub(crate) fn parse_votes(mut args:impl Iterator<Item=OsString>)->Result<Vec<[u8;VOTE_LEN]>,&'static str>{
+    let mut votes=Vec::new();
     while let Some(flag)=args.next(){
         if flag!="--vote" || votes.len()==N{return Err("unexpected or excessive quorum vote arguments");}
         votes.push(decode(args.next().ok_or("missing quorum vote")?)?);
     }
+    Ok(votes)
+}
+
+pub(crate) fn verify_quorum(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    let pins=Pins::parse(&mut args)?;
+    let membership=membership_arg(&mut args)?;
+    let ballot=Ballot::parse(&mut args)?;
+    let votes=parse_votes(args)?;
     let (_,old)=pins.load(&membership)?;
     let scope=ballot.scope(&old)?;
     let refs:Vec<_>=votes.iter().map(|v|v.as_slice()).collect();

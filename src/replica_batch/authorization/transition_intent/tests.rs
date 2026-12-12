@@ -161,6 +161,11 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
         response.extend(qpin);
         response.extend(2001u64.to_be_bytes());
         let response=proof(&candidate,&response,b"DecentralHost/ReplicaRepair/fresh-staging-read/v1\0").try_into().unwrap();
+        // Snapshot only while the state lock is closed (Windows exclusive
+        // byte-range locking also prevents independent marker reads).
+        drop(state);
+        let before_quorum=snapshot(case.dir.path());
+        let state=State::load(&state_dir,&owner,1,&state_pin).unwrap();
         let ballot=proposal::ballot_inputs(&draft,&state,public,&package,&package_pin,q,qpin,response,2002);
         if count==5 {
             use crate::replica_repair_vote as vote;
@@ -177,7 +182,53 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
             auth.extend(signer.sign_authorization(&vote::authorization_message(&auth)).to_bytes());
             assert!(scope.authorize(&auth,2002).is_ok());
             assert!(scope.authorize(&auth,2060).is_err());
+
+            // Construct independent wire votes from fixture keys, without
+            // bypassing or calling the production persistent vote store.
+            let votes_for=|request:&[u8]|->Vec<Vec<u8>>{
+                case.voter_keys().iter().map(|key|{
+                    let mut v=b"DHVV\0\x01".to_vec();
+                    v.extend(&request[6..82]);
+                    v.extend(blake3::hash(request).as_bytes());
+                    v.extend(key.public().try_into_ed25519().unwrap().to_bytes());
+                    proof(key,&v,b"DecentralHost/ReplicaRepair/vote-only/v1\0")
+                }).collect()
+            };
+            let votes=votes_for(&body);
+            let refs:Vec<_>=votes.iter().map(|v|v.as_slice()).collect();
+            let audit=|proposal_bytes:&[u8],proposal_pin:&[u8;32],request:&[u8],
+                request_pin:&[u8;32],votes:&[&[u8]],now:u64|{
+                proposal::audit_quorum(&draft,&state,public,proposal_bytes,proposal_pin,
+                    request,request_pin,votes,now).map(|(a,n)|(a.id,n))
+            };
+            assert_eq!(audit(&package,&package_pin,&body,&pin,&refs[..4],3000),Ok(([8;32],4)));
+            assert_eq!(audit(&package,&package_pin,&body,&pin,&refs,3000),Ok(([8;32],5)));
+            assert!(audit(&package,&package_pin,&body,&pin,&refs[..3],3000).is_err());
+            assert!(audit(&package,&package_pin,&body,&pin,&[refs[0],refs[1],refs[2],refs[2]],3000).is_err());
+            assert!(audit(&package,&package_pin,&body,&[0;32],&refs,3000).is_err());
+            assert!(audit(&package,&[0;32],&body,&pin,&refs,3000).is_err());
+            assert!(audit(&package,&package_pin,&body,&pin,&refs,1059).is_err());
+            let mut bad=votes[3].clone();bad[209]^=1;
+            assert!(audit(&package,&package_pin,&body,&pin,&[refs[0],refs[1],refs[2],&bad],3000).is_err());
+
+            // Both alternative ballots are independently valid, with a
+            // full quorum. Neither belongs to the exact audited DHPQ.
+            let other_authority=SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+            for (proposal_pin,authority) in [([17;32],next_signer.public_key()),(package_pin,other_authority)] {
+                let mut other=vote::request_body(&draft.plan.predecessor,proposal_pin,
+                    *blake3::hash(&roster).as_bytes(),draft.plan.remove,draft.plan.candidate,authority).unwrap();
+                other.extend(signer.sign_authorization(&vote::owner_message(&other)).to_bytes());
+                let other_pin=*blake3::hash(&other).as_bytes();
+                let other_votes=votes_for(&other);
+                let other_refs:Vec<_>=other_votes.iter().map(|v|v.as_slice()).collect();
+                assert_eq!(vote::Scope::verify(&draft.plan.predecessor,&other,&other_pin).unwrap().verify_quorum(&other_refs[..4]),Ok(4));
+                assert_eq!(audit(&package,&package_pin,&other,&other_pin,&other_refs[..4],3000),
+                    Err("repair ballot differs from exact audited proposal"));
+            }
         } else {assert!(ballot.is_err());}
+        drop(state);
+        assert_eq!(snapshot(case.dir.path()),before_quorum);
+        let state=State::load(&state_dir,&owner,1,&state_pin).unwrap();
         assert!(proposal::ballot_inputs(&draft,&state,public,&package,&package_pin,q,qpin,response,2060).is_err());
         let mut bad=response;bad[109]^=1;
         assert!(proposal::ballot_inputs(&draft,&state,public,&package,&package_pin,q,qpin,bad,2002).is_err());

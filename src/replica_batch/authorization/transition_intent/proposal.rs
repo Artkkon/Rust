@@ -179,9 +179,29 @@ pub(super) fn ballot_inputs(draft:&CheckedDraft,state:&State,device:[u8;32],
     evidence.challenge_pin=challenge_pin;
     evidence.response=response;
     let checked=evidence.check_bytes(draft,state,device,prep,now)?;
+    Ok((audited_ballot_body(draft,bytes,pin)?,checked))
+}
+
+// Private reconstruction helper: call only after audit has checked framing,
+// both proposal signatures, exact roster, context and retained bytes.
+fn audited_ballot_body(draft:&CheckedDraft,bytes:&[u8],pin:&[u8;32])->Result<Vec<u8>,&'static str>{
     let next=bytes[6+SIZE..6+SIZE+32].try_into().unwrap();
     let roster=bytes[6+SIZE+32..PREFIX].try_into().unwrap();
-    let body=crate::replica_repair_vote::request_body(&draft.plan.predecessor,*pin,
-        roster,draft.plan.remove,draft.plan.candidate,next)?;
-    Ok((body,checked))
+    crate::replica_repair_vote::request_body(&draft.plan.predecessor,*pin,
+        roster,draft.plan.remove,draft.plan.candidate,next)
+}
+
+/// One historical diagnostic, not a certificate or a live capability.
+/// Even a valid quorum on another owner-signed ballot is insufficient.
+pub(super) fn audit_quorum(draft:&CheckedDraft,state:&State,device:[u8;32],
+    bytes:&[u8],pin:&[u8;32],ballot:&[u8],ballot_pin:&[u8;32],
+    votes:&[&[u8]],now:u64)->Result<(HistoricalAudit,usize),&'static str>{
+    let historical=audit(draft,state,device,bytes,pin,now)?;
+    let expected=audited_ballot_body(draft,bytes,pin)?;
+    let scope=crate::replica_repair_vote::Scope::verify(&draft.plan.predecessor,ballot,ballot_pin)?;
+    if ballot.get(..expected.len())!=Some(expected.as_slice()){
+        return Err("repair ballot differs from exact audited proposal");
+    }
+    let count=scope.verify_quorum(votes)?;
+    Ok((historical,count))
 }

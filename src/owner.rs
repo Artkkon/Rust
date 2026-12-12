@@ -272,6 +272,7 @@ fn run() -> Result<(), &'static str> {
         Some("demo-dhrp-repair-verify-proposal") => return replica_batch::authorization::transition_intent::run_proposal(args, false),
         #[cfg(any(windows, target_os = "linux"))]
         Some("demo-dhrp-repair-audit-proposal") => return replica_batch::authorization::transition_intent::audit_proposal(args),
+        Some("demo-dhrp-repair-audit-proposal-quorum") => return replica_batch::authorization::transition_intent::audit_proposal_quorum(args),
         #[cfg(any(windows, target_os = "linux"))]
         Some("demo-dhrp-repair-authorize-ballot") => return replica_batch::authorization::transition_intent::authorize_ballot(args),
         #[cfg(any(windows, target_os = "linux"))]

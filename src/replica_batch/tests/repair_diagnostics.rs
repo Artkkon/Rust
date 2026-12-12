@@ -119,6 +119,10 @@ impl Case {
         }
     }
 
+    pub(in crate::replica_batch) fn voter_keys(&self)->&[Keypair] {
+        &self.batch.nodes
+    }
+
     fn call(&self, args: Vec<OsString>) -> Result<String, &'static str> {
         let before = snapshot(self.dir.path());
         let mut output = Vec::new();

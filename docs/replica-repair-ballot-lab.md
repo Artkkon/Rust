@@ -118,3 +118,32 @@ Do not use the CLI on a workload with any real membership/key changes.
 Copying an identity/state, deleting a vote, rollback, and privileged
 mutation are outside the guard. Network authentication and distribution
 of trusted current pins, audit retention of DHVA, and fencing remain open.
+
+
+## Combined historical proposal/quorum audit
+
+The owner-only diagnostic `demo-dhrp-repair-audit-proposal-quorum` uses
+the same ordered draft, current membership/checkpoint and device state
+arguments as `demo-dhrp-repair-audit-proposal`, followed by:
+
+    --proposal <private DHPQ file> --expect-proposal <64 hex>
+    --ballot <DHVB hex> --expect-ballot <64 hex>
+    --vote <DHVV hex> --vote <DHVV hex> --vote <DHVV hex> --vote <DHVV hex>
+
+A fifth distinct predecessor vote is optional. It reconstructs the
+owner's exact draft and validates the retained expired DHPQ, including
+its original archived evidence and both scoped authority signatures.
+It reconstructs the canonical DHVB body from that audited proposal,
+then verifies the independently pinned ballot signature, exact body
+and four or five distinct old-member votes. A quorum for another
+proposal or successor authority is rejected even if all signatures
+are valid. All pins must be independently trusted. No mnemonic, fresh
+DHVA or new record is required or produced. No transition or membership
+journal is modified; no grant, fencing or execution permission follows.
+
+This is a historical diagnostic, not a proof of live DHVA or of when
+votes were cast, current readiness, independent failure domains, current
+distributed head, finality, fencing, or rollback resistance. The owner
+state and predecessor must still match the original independently pinned
+context. A subsequent commit protocol requires separate design and
+authorization; do not use this diagnostic as a commit capability.

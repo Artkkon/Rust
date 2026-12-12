@@ -182,6 +182,31 @@ pub(crate) fn audit_proposal(mut args:impl Iterator<Item=OsString>)->Result<(),&
     Ok(())
 }
 
+/// Audit the retained DHPQ and exact DHVB/DHVV quorum together. This does
+/// not read a live DHVA, request recovery, publish evidence or change state.
+pub(crate) fn audit_proposal_quorum(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
+    use crate::replica_repair_vote as vote;
+    let request=Request::parse(&mut args)?;
+    let file=PathBuf::from(field(&mut args,"--proposal")?);
+    let pin=digest(&mut args,"--expect-proposal")?;
+    let ballot=decode::<{vote::REQUEST_LEN}>(&field(&mut args,"--ballot")?)?;
+    let ballot_pin=digest(&mut args,"--expect-ballot")?;
+    let votes=vote::lab::parse_votes(args)?;
+    let refs:Vec<_>=votes.iter().map(|v|v.as_slice()).collect();
+    let draft=request.check()?;
+    let state=request.current(&draft)?;
+    let bytes=read_saved(&file,proposal::MAX_BYTES)?;
+    let (audit,count)=proposal::audit_quorum(&draft,&state,request.device,&bytes,&pin,
+        &ballot,&ballot_pin,&refs,crate::replica_lab::clock()?)?;
+    println!("Verified historical proposal-bound repair quorum: {count} of 5");
+    println!("Proposal BLAKE3 {}",hex::encode(pin));
+    println!("Ballot BLAKE3 {}",hex::encode(ballot_pin));
+    println!("Historical intent {}",hex::encode(audit.id));
+    println!("Historical signatures only; no live authorization, trusted timestamp or distributed current head.");
+    println!("No membership transition, grant, fencing, admission or activation.");
+    Ok(())
+}
+
 // Separate owner-confirmed ballot authorization; never renew the DHPQ.
 // Only public DHVB/DHVA are emitted, not the private archive or intent.
 pub(crate) fn authorize_ballot(mut args:impl Iterator<Item=OsString>)->Result<(),&'static str>{
