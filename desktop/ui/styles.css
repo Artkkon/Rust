@@ -38,3 +38,7 @@
 .topbar {gap:12px;flex-wrap:wrap;height:auto;min-height:104px;padding:12px 0}
 
 .picker[hidden] {display:none}
+
+#cpu-foot {margin-top:5px;color:var(--accent);font-variant-numeric:tabular-nums}
+#gpu-value,#resource-model,#resource-gpu {overflow-wrap:anywhere}
+#gpu-value {font-size:16px;line-height:1.25}

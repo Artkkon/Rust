@@ -88,10 +88,14 @@ const messages = {
     "GPU / УСКОРИТЕЛЬ",
     "GPU / ACCELERATOR"
   ],
-  "adapter": [
-    "Ожидает GPU-адаптер",
-    "GPU monitoring is not connected"
-  ],
+  "model": ["Модель процессора", "Processor model"],
+  "usage": ["Загрузка CPU", "CPU usage"],
+  "loadReading": ["Загрузка CPU · {value}", "CPU usage · {value}"],
+  "vramTotal": ["Видеопамять всего", "Total VRAM"],
+  "vramFree": ["Видеопамять доступно", "Available VRAM"],
+  "gpuMissing": ["Нет данных NVIDIA", "No NVIDIA readings"],
+  "gpuActive": ["Активен", "Active"],
+  "gpuPartial": ["Только модель", "Model only"],
   "node": [
     "Управление узлом",
     "Node controls"
@@ -145,8 +149,8 @@ const messages = {
     "Requires a running node"
   ],
   "gpuMonitor": [
-    "GPU мониторинг",
-    "GPU monitoring"
+    "Мониторинг NVIDIA",
+    "NVIDIA monitoring"
   ],
   "disconnected": [
     "Не подключён",

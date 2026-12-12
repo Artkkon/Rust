@@ -8,7 +8,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::collections::VecDeque;
 use std::thread;
-use sysinfo::{Disks, System};
+use sysinfo::Disks;
+
+mod hardware;
 use tauri::{Manager, State};
 
 struct NodeProcess {
@@ -44,7 +46,9 @@ struct HostSnapshot {
     available_disk_mb: u64,
     node_running: bool,
     node_pid: Option<u32>,
-    gpu_status: String,
+    cpu_model: Option<String>,
+    cpu_usage: Option<f32>,
+    gpu: Option<hardware::Gpu>,
 }
 
 fn node_log_path() -> Result<PathBuf, String> {
@@ -106,9 +110,11 @@ fn node_binary_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, String> {
-    let mut system = System::new_all();
-    system.refresh_all();
+fn get_host_snapshot(
+    process: State<'_, NodeProcess>,
+    monitor: State<'_, Mutex<hardware::Monitor>>,
+) -> Result<HostSnapshot, String> {
+    let readings = monitor.lock().map_err(|_| "Hardware monitor unavailable")?.sample();
     let disks = Disks::new_with_refreshed_list();
     let available_disk_mb = disks
         .iter()
@@ -136,13 +142,15 @@ fn get_host_snapshot(process: State<'_, NodeProcess>) -> Result<HostSnapshot, St
     Ok(HostSnapshot {
         preview: cfg!(feature = "preview"),
         platform: std::env::consts::OS.to_string(),
-        cpu_cores: system.cpus().len().max(1),
-        total_ram_mb: system.total_memory() / (1024 * 1024),
-        available_ram_mb: system.available_memory() / (1024 * 1024),
+        cpu_cores: readings.threads,
+        total_ram_mb: readings.total_bytes / (1024 * 1024),
+        available_ram_mb: readings.available_bytes / (1024 * 1024),
         available_disk_mb,
         node_running: node_pid.is_some(),
         node_pid,
-        gpu_status: "GPU telemetry adapter not connected".to_string(),
+        cpu_model: readings.model,
+        cpu_usage: readings.usage,
+        gpu: readings.gpu,
     })
 }
 
@@ -301,6 +309,7 @@ fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
 
 fn main() {
     let builder = tauri::Builder::default()
+        .manage(Mutex::new(hardware::Monitor::default()))
         .manage(NodeProcess { node: Mutex::new(None), events: Arc::new(Mutex::new(VecDeque::new())) });
 
     // Keep the command boundary in Rust even if the webview is modified.

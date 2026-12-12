@@ -37,7 +37,7 @@ function showToast(message) {
 }
 // HostSnapshot's legacy *_mb fields contain whole MiB (2^20 bytes).
 // Keep conversion at the display boundary, before locale-specific rounding.
-function showCapacity(data, locale, translate) {
+function showHardware(data, locale, translate) {
   const format = new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   const memory = mib => translate("memoryCapacity", { n: format.format(mib / 1024) });
   const free = memory(data.available_ram_mb);
@@ -51,6 +51,28 @@ function showCapacity(data, locale, translate) {
   setText("resource-free-ram", free);
   setText("resource-total-ram", total);
   setText("resource-disk", disk);
+
+  const usage = Number.isFinite(data.cpu_usage) && data.cpu_usage >= 0 && data.cpu_usage <= 100
+    ? new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 }).format(data.cpu_usage / 100)
+    : "—";
+  setText("cpu-foot", translate("loadReading", { value: usage }));
+  setText("resource-usage", usage);
+  setText("resource-model", data.cpu_model || "—");
+
+  const gpu = data.gpu;
+  const totalKnown = Number.isSafeInteger(gpu?.total_mib) && gpu.total_mib > 0;
+  const freeKnown = totalKnown && Number.isSafeInteger(gpu.free_mib)
+    && gpu.free_mib >= 0 && gpu.free_mib <= gpu.total_mib;
+  const vram = totalKnown ? memory(gpu.total_mib) : "—";
+  const available = freeKnown ? memory(gpu.free_mib) : "—";
+  setText("gpu-value", gpu?.model || translate("gpuMissing"));
+  setText("resource-gpu", gpu?.model || "—");
+  setText("vram-total", vram);
+  setText("vram-free", available);
+  setText("gpu-foot", freeKnown ? translate("memoryInfo", { free: available, total: vram })
+    : totalKnown ? "VRAM · " + vram : gpu ? translate("gpuPartial") : "NVIDIA · nvidia-smi");
+  setText("gpu-status", translate(gpu ? "gpuActive" : "noData"));
+  $("gpu-dot").className = "component-dot " + (gpu ? "ok" : "pending");
 }
 function setText(id, value) { const el = $(id); if (el) el.textContent = value; }
 
@@ -60,10 +82,8 @@ function render(data) {
   setText("platform", data.platform.toUpperCase());
   setText("security-os", data.platform);
   setText("cpu-value", data.cpu_cores);
-  showCapacity(data, "ru", (key, args) => preview.t(key, args, "ru"));
-  setText("gpu-value", data.gpu_status);
+  showHardware(data, "ru", (key, args) => preview.t(key, args, "ru"));
   setText("resource-cpu", data.cpu_cores + " логических потоков");
-  setText("resource-gpu", data.gpu_status);
   setText("last-updated", "Обновлено: " + new Date().toLocaleTimeString());
   if (!controlsEnabled) return;
   setText("process-status", data.node_running ? "Работает" : "Остановлен");

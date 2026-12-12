@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function openConsole(preview, browser = false, storage, language = 'en-US') {
+function openConsole(preview, browser = false, storage, language = 'en-US', hardware = {}) {
   const read = name => fs.readFileSync(path.join(__dirname, "../ui", name), "utf8");
   const elements = new Map();
   for (const [tag, id] of read("index.html").matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
@@ -22,7 +22,7 @@ function openConsole(preview, browser = false, storage, language = 'en-US') {
     if (command === "get_control_events") return [];
     if (command === "get_host_snapshot") return {
       preview, platform: "windows", cpu_cores: 12, total_ram_mb: 8192,
-      available_ram_mb: 4096, available_disk_mb: 20480, node_running: false,
+      available_ram_mb: 4096, available_disk_mb: 20480, node_running: false, ...hardware,
     };
   };
   const source = ["messages.js", "preview.js", "app.js"].map(read).join("\n");
@@ -130,4 +130,30 @@ test("host and preview agree on binary RAM and decimal disk readings", async () 
     assert.equal(get("resource-disk").textContent, disk);
     assert.equal(get("disk-value").textContent, disk);
   }
+});
+
+test("CPU and VRAM readings update together and clear missing values", async () => {
+  const hardware = {
+    cpu_model: "Example CPU", cpu_usage: 12.5,
+    gpu: { model: "Example GPU", total_mib: 12288, free_mib: 0 },
+  };
+  const { get, timers } = openConsole(true, false, undefined, "en", hardware);
+  await new Promise(setImmediate);
+  assert.equal(get("resource-model").textContent, "Example CPU");
+  assert.equal(get("resource-usage").textContent, "12.5%");
+  assert.equal(get("gpu-value").textContent, "Example GPU");
+  assert.equal(get("vram-free").textContent, "0.0 GiB");
+  assert.equal(get("vram-total").textContent, "12.0 GiB");
+  get("locale").value = "ru";
+  get("locale").change();
+  assert.match(get("gpu-foot").textContent, /12,0 ГиБ/);
+  hardware.gpu.free_mib = 13000;
+  hardware.cpu_usage = null;
+  await timers[0]();
+  assert.equal(get("vram-free").textContent, "—");
+  assert.equal(get("resource-usage").textContent, "—");
+  hardware.gpu = null;
+  await timers[0]();
+  assert.equal(get("vram-total").textContent, "—");
+  assert.equal(get("gpu-value").textContent, "Нет данных NVIDIA");
 });

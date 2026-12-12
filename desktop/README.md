@@ -22,6 +22,15 @@ poll control events or publish an offer. Other running nodes are outside
 this console. Close the window to end the preview. The build cache and
 preview WebView data may remain on disk.
 
+CPU load needs two readings. Allow one five-second refresh after opening.
+The console also runs a local, read-only NVIDIA query for GPU index 0
+using `System32/nvidia-smi.exe` under the Windows system root or
+`/usr/bin/nvidia-smi` on Linux. No driver tool is bundled. The previous
+completed sample is shown during the next poll. Missing or unsupported
+data does not establish that the computer has no GPU. RAM and VRAM use
+GiB. The readings are for display only and do not establish device
+eligibility, attestation, or available capacity for a placement.
+
 The preview exposes two workspaces. Host shows local resources. Tenant
 offers an in-memory five-copy storage estimate in decimal GB. Switching workspaces
 does not enable a role, create keys, upload data, or place an order.
@@ -64,8 +73,8 @@ The installer contains both the desktop shell and the node executable. The build
 
 ## Current integration status
 
-- Connected: host telemetry, OS detection, local node process start / stop.
-- Pending: GPU metrics, workload lifecycle, earnings, peer/network data, TEE verification, centralized logs, settings persistence, service installation, updater.
+- Connected: CPU model and usage, NVIDIA GPU 0 model and VRAM, host telemetry, OS detection, local node process start / stop.
+- Pending: other GPU vendors, multi-GPU selection, GPU utilization, workload lifecycle, earnings, peer/network data, TEE verification, centralized logs, settings persistence, service installation, updater.
 - Planned: first-run and later role selection, tenant-only mode without a host service, tenant UI and owner-controlled backend, separate role permissions and secret custody, safe mobile device pairing and remote monitoring.
 
 The UI deliberately labels pending modules and does not invent metrics or workload records. The node currently runs as a child process of the desktop app and is stopped when the app exits; persistent background-service lifecycle is a separate planned integration.

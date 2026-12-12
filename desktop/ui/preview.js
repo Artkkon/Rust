@@ -32,7 +32,7 @@ const preview = (() => {
       setText("last-updated", t("offline"));
       return;
     }
-    showCapacity(data, locale, t);
+    showHardware(data, locale, t);
     setText("platform", data.platform.toUpperCase());
     setText("security-os", data.platform);
     setText("cpu-value", data.cpu_cores);
