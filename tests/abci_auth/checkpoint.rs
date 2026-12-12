@@ -108,3 +108,6 @@ fn locked_or_torn_state_cannot_be_reset() {
 
 #[path = "sequence.rs"]
 mod dhac_sequence;
+
+#[path = "info.rs"]
+mod abci_info;

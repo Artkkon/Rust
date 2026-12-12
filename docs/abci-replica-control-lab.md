@@ -2,7 +2,7 @@
 
 The node CLI shares the lab codec, role checks, deterministic machine and
 AppHash implementation and local checkpoint store with the tests.
-ABCI networking remains test-only. No production
+The explicit CLI Info endpoint is read-only. Stateful ABCI networking remains test-only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -529,12 +529,37 @@ decoded input. It has no network allocation limits or concurrent mempool.
 Run `cargo test --locked --offline --test abci_state proposal_tests`
 for the [proposal tests](../tests/abci_state/proposal_tests.rs).
 
+## One-shot ABCI Info against a saved checkpoint
+
+```text
+demo-dhax-checkpoint abci-info <pins> <genesis> <directory> <height> <block> <apphash>
+```
+
+Use the same trusted lab inputs and external head as check-at. The
+[node endpoint](../src/consensus/info.rs) opens the existing store under
+its exclusive lock before printing `ABCI_INFO 127.0.0.1:<port>`. Run on a
+trusted host only. Any local process could claim this unauthenticated
+connection. The ephemeral listener accepts one client and closes. The
+accept and request reads share a ten-second deadline.
+
+Send one canonical CometBFT v0.38.27 Info followed by Flush on the same
+socket. Each request is limited to 4096 bytes. Both replies are buffered
+until the pair passes validation and the checkpoint is rechecked against
+the locked snapshot. The endpoint sends the durable height, AppHash and
+application version 1, then allows up to one second for peer disconnect.
+It cannot initialize a chain, admit transactions or commit blocks.
+Do not start a full engine against this single-connection endpoint.
+
+Run `cargo test --locked --offline --test abci_auth abci_info`. A separate
+one-off Go socket client using proxy.RequestInfo also checked a height-one
+response. The Rust suite does not require that client or a Go installation.
+
 ## Isolated socket transport probe
 
 The [Cargo example](../examples/dh_abci_probe.rs) is a first wire
-compatibility check, separate from the stateful session. Use the already
-locked prost 0.14.6 as a development dependency. No new runtime dependency
-or default node listener is introduced.
+compatibility check, separate from the stateful session. The shared transport uses the already
+locked prost 0.14.6 as a regular dependency. The default node command
+does not start an ABCI listener.
 
 ```text
 cargo test --locked --offline --example dh_abci_probe
@@ -562,7 +587,7 @@ self-test executable to CometBFT as a working proxy application.
 
 ## Session-backed Info over loopback
 
-The [shared frame handler](../examples/abci/transport.rs) provides
+The [shared frame handler](../src/consensus/transport.rs) provides
 Echo, Flush and an optional Info callback. The standalone Cargo example
 still rejects Info because it has no session. The test target wires the
 callback to the durable view of [Session](../tests/abci_state/session.rs).

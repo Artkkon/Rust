@@ -10,6 +10,7 @@ name = "dh-owner"
 path = "src/owner.rs"
 
 [dependencies]
+prost = "=0.14.6"
 tempfile = "3"
 wat = "1.219"
 tokio = { version = "1", features = ["full"] }
@@ -56,9 +57,6 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_ErrorReporting", "Win32_System_Threading"] }
-
-[dev-dependencies]
-prost = "=0.14.6"
 
 [profile.dev]
 debug = 0

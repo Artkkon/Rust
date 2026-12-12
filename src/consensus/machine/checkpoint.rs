@@ -176,10 +176,16 @@ impl<'a> Store<'a> {
         Ok((self, codes))
     }
 
-    fn stage_block(&mut self, h: u64, block: Id, txs: &[&[u8]]) -> io::Result<Vec<u32>> {
-        require(block != [0; 32] && block != self.block)?;
+    /// Recheck the locked on-disk snapshot before disclosing the head.
+    pub fn verified_head(&self) -> io::Result<Head> {
         let prior = self.encoded();
         require(read(&self.root, prior.len())? == prior)?;
+        Ok(self.head())
+    }
+
+    fn stage_block(&mut self, h: u64, block: Id, txs: &[&[u8]]) -> io::Result<Vec<u32>> {
+        require(block != [0; 32] && block != self.block)?;
+        self.verified_head()?;
         let codes = self.machine.execute(h, txs).map_err(|_| invalid())?;
         self.block = block;
         Ok(codes)

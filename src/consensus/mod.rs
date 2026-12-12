@@ -1,6 +1,8 @@
-//! Offline DHAX lab boundary. No networking, key recovery or activation.
+//! Synthetic DHAX lab boundary. Explicit loopback Info only. No activation.
 #![forbid(unsafe_code)]
 mod durable;
+mod info;
+mod transport;
 pub use durable::{checkpoint_command, CHECKPOINT_USAGE};
 mod machine {
     include!("machine.rs");
