@@ -3,6 +3,8 @@
 mod check_tx;
 #[path = "init_chain.rs"]
 mod init_chain;
+#[path = "proposal_wire.rs"]
+mod proposal_wire;
 #[path = "proposals.rs"]
 mod proposals;
 

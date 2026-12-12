@@ -340,8 +340,8 @@ automatic restoration or live handshake is implemented by the planner.
 
 The [session](../tests/abci_state/session.rs) owns a newly provisioned
 or independently reopened DHAC store. Calls are serialized. These are
-Rust methods on synthetic inputs. The read-only subset, InitChain and CheckTx have
-separate socket tests. There is no running CometBFT instance.
+Rust methods on synthetic inputs. The read-only subset, InitChain, CheckTx and
+proposal methods have separate socket tests. There is no running CometBFT instance.
 
 - Info returns the last published height and AppHash, including while
   another block is pending. A halted session returns an error.
@@ -517,3 +517,37 @@ The fixtures use synthetic slot X, first height 1, last height 11,
 operation 6 for REPLACE and 9 for CANCEL. Go crypto/ed25519 signs each
 role and CometBFT v0.38.27 abci.WriteMessage serializes both modes.
 A separate loopback test sends several requests followed by Flush.
+
+## Proposal exchanges on the lab consensus connection
+
+The [proposal handler](../tests/abci_state/proposal_wire.rs) decodes
+PrepareProposal and ProcessProposal from the pinned v0.38.27 schema.
+The caller selects this path and handles Flush separately. There is no
+persistent server, method dispatcher or live engine connection here.
+
+The unsigned length prefix permits 1–65,536 payload bytes on this path,
+including all protobuf overhead and engine metadata. The other lab
+endpoints retain their 4096-byte cap. Reject invalid lengths before
+allocating the frame. Prost decodes repeated fields within that bound
+before application limits are applied. Decoded memory may exceed the
+frame size. This profile cannot carry arbitrary engine evidence volumes.
+
+PrepareProposal evaluates only the first 64 candidates, respects the
+engine's encoded transaction budget and returns original selected bytes.
+ProcessProposal never accepts a truncated prefix. A 65th transaction
+is sufficient to reject the list. A validly framed but inadmissible
+proposal returns REJECT (2). All transactions must pass for ACCEPT (1).
+Malformed envelopes and unavailable phases fail the exchange without
+a decision. Discard the connection on error.
+
+Commit metadata, time and evidence are opaque embedded bytes.
+The lab checks presence of commit and time, address and hash lengths,
+and exact outer protobuf re-encoding. It does not validate nested engine
+data, authenticate proposers or verify block hashes. Neither call changes
+the durable or pending state. FinalizeBlock must still verify execution.
+
+Run `cargo test --locked --offline --test abci_state proposal_wire_tests`.
+The [tests](../tests/abci_state/proposal_wire_tests.rs) include signed
+Go reference vectors for competing REPLACE and CANCEL requests, a TCP
+PrepareProposal to ProcessProposal exchange, encoded budget boundaries,
+a three-byte frame length and rejection without state changes.

@@ -74,21 +74,36 @@ pub(crate) fn invalid() -> io::Error {
     )
 }
 
-// Unsigned base-128 length. For this probe, a third byte always exceeds
-// the bound or is redundant. Reject before allocating a payload.
 pub(crate) fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut b = [0u8; 1];
-    input.read_exact(&mut b)?;
-    let mut size = usize::from(b[0] & 127);
-    if b[0] & 128 != 0 {
+    read_bounded(input, LIMIT)
+}
+
+// Unsigned base-128 length. Reject redundant encodings and lengths that
+// cannot fit this endpoint before allocating the payload.
+pub(crate) fn read_bounded(input: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    if !(1..=65536).contains(&limit) {
+        return Err(invalid());
+    }
+    let mut size = 0usize;
+    let mut shift = 0;
+    loop {
+        let mut b = [0u8; 1];
         input.read_exact(&mut b)?;
-        if b[0] == 0 || b[0] & 128 != 0 {
+        let digit = usize::from(b[0] & 127);
+        size |= digit << shift;
+        if size > limit {
             return Err(invalid());
         }
-        size |= usize::from(b[0]) << 7;
-    }
-    if !(1..=LIMIT).contains(&size) {
-        return Err(invalid());
+        if b[0] & 128 == 0 {
+            if digit == 0 {
+                return Err(invalid());
+            }
+            break;
+        }
+        shift += 7;
+        if (1usize << shift) > limit {
+            return Err(invalid());
+        }
     }
     let mut data = vec![0; size];
     input.read_exact(&mut data)?;
