@@ -31,11 +31,18 @@ fn network_one_offline_cancel() {
     run(Scenario::CancelAfterStop);
 }
 
+#[test]
+#[ignore = "requires Go on PATH and DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn network_quorum_loss() {
+    run(Scenario::QuorumLoss);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Empty,
     Replace,
     CancelAfterStop,
+    QuorumLoss,
 }
 
 fn checkpoint(home: &std::path::Path, hash: &Id, state: &[u8]) -> Id {
@@ -81,12 +88,17 @@ fn submit(addr: std::net::SocketAddr, tx: &[u8], code: u32) {
 }
 
 fn run(scenario: Scenario) {
-    let offline = scenario == Scenario::CancelAfterStop;
-    let active = if offline { 4 } else { 5 };
+    let stall = scenario == Scenario::QuorumLoss;
+    let active = match scenario {
+        Scenario::QuorumLoss => 3,
+        Scenario::CancelAfterStop => 4,
+        _ => 5,
+    };
+    let offline = active < 5;
     let signed = match scenario {
         Scenario::Empty => None,
         Scenario::Replace => Some(crate::request(X, 6)),
-        Scenario::CancelAfterStop => Some(crate::request(Y, 9)),
+        Scenario::CancelAfterStop | Scenario::QuorumLoss => Some(crate::request(Y, 9)),
     }
     .map(|mut req| {
         req.first = 2;
@@ -158,10 +170,16 @@ fn run(scenario: Scenario) {
             .filter(|_| i == 0)
             .map(|a| format!("tcp://{a}"))
             .unwrap_or_default();
+        let level = if stall {
+            "consensus:debug,*:info"
+        } else {
+            "info"
+        };
         fs::write(
             home.join("config/config.toml"),
             format!(
                 r#"proxy_app = "tcp://{abci}"
+log_level = "{level}"
 [rpc]
 laddr = "{endpoint}"
 [p2p]
@@ -214,16 +232,21 @@ timeout_commit = "{interval}"
                     thread::sleep(Duration::from_millis(25));
                 }
             }
-            // Kill only our fifth child. Retain the five original voting powers.
-            let mut victim = nodes.pop().unwrap();
-            assert!(victim.0.try_wait().unwrap().is_none());
-            victim.0.kill().unwrap();
-            victim.0.wait().unwrap();
             let block = first.unwrap();
-            assert_eq!(checkpoint(&homes[4], &first_hash, &first_state), block);
-            println!("node4 stopped after common height 1, block {}", hex(&block));
+            // The validator set and all five voting powers remain unchanged.
+            for i in (active..5).rev() {
+                let mut victim = nodes.pop().unwrap();
+                assert!(victim.0.try_wait().unwrap().is_none());
+                victim.0.kill().unwrap();
+                victim.0.wait().unwrap();
+                assert_eq!(checkpoint(&homes[i], &first_hash, &first_state), block);
+                println!(
+                    "node{i} stopped after common height 1, block {}",
+                    hex(&block)
+                );
+            }
             submit(rpc.unwrap(), pending.take().unwrap(), 0);
-            println!("node0: signed cancellation admitted with node4 offline");
+            println!("node0: signed cancellation admitted with {active}/5 online");
             Some(crate::machine::checkpoint::Head {
                 height: 1,
                 block,
@@ -233,36 +256,73 @@ timeout_commit = "{interval}"
             None
         };
         let mut common = None;
-        let mut seen = vec![false; active];
-        while !seen.iter().all(|v| *v) {
-            for (i, home) in homes.iter().take(active).enumerate() {
-                let log = fs::read_to_string(home.join("engine.log")).unwrap();
-                assert!(
-                    nodes[i].0.try_wait().unwrap().is_none()
-                        && !workers[i].is_finished()
-                        && Instant::now() < deadline,
-                    "node{i} stopped or timed out: {log}"
-                );
-                if i == 0 && pending.is_some() && committed(&log, "height=1") {
-                    let bytes = pending.take().unwrap();
-                    let mut bad = bytes.to_vec();
-                    *bad.last_mut().unwrap() ^= 1;
-                    submit(rpc.unwrap(), &bad, 1);
-                    submit(rpc.unwrap(), bytes, 0);
-                    println!("node0: bad signature rejected, signed replacement admitted");
+        if stall {
+            let first = stopped.unwrap();
+            let until = Instant::now() + Duration::from_secs(12);
+            let mut voted = [false; 3];
+            loop {
+                for (i, home) in homes.iter().take(active).enumerate() {
+                    assert!(
+                        nodes[i].0.try_wait().unwrap().is_none() && !workers[i].is_finished(),
+                        "node{i} exited during quorum loss"
+                    );
+                    let log = fs::read_to_string(home.join("engine.log")).unwrap();
+                    assert!(
+                        !committed(&log, "height=2"),
+                        "node{i} committed without quorum"
+                    );
+                    assert_eq!(checkpoint(home, &first_hash, &first_state), first.block);
+                    if !voted[i]
+                        && log.lines().any(|line| {
+                            line.contains("signed and pushed vote")
+                                && line.split_whitespace().any(|f| f == "height=2")
+                        })
+                    {
+                        voted[i] = true;
+                        println!("node{i}: signed vote at height 2");
+                    }
                 }
-                if seen[i]
-                    || !log.contains("This node is a validator")
-                    || !committed(&log, "height=2")
-                {
-                    continue;
+                if Instant::now() >= until {
+                    break;
                 }
-                let block = checkpoint(home, &app_hash, &state);
-                assert_eq!(*common.get_or_insert(block), block);
-                seen[i] = true;
-                println!("node{i}: durable height 2, block {}", hex(&block));
+                thread::sleep(Duration::from_millis(100));
             }
-            thread::sleep(Duration::from_millis(25));
+            assert!(
+                voted.iter().all(|v| *v),
+                "missing height 2 votes: {voted:?}"
+            );
+        } else {
+            let mut seen = vec![false; active];
+            while !seen.iter().all(|v| *v) {
+                for (i, home) in homes.iter().take(active).enumerate() {
+                    let log = fs::read_to_string(home.join("engine.log")).unwrap();
+                    assert!(
+                        nodes[i].0.try_wait().unwrap().is_none()
+                            && !workers[i].is_finished()
+                            && Instant::now() < deadline,
+                        "node{i} stopped or timed out: {log}"
+                    );
+                    if i == 0 && pending.is_some() && committed(&log, "height=1") {
+                        let bytes = pending.take().unwrap();
+                        let mut bad = bytes.to_vec();
+                        *bad.last_mut().unwrap() ^= 1;
+                        submit(rpc.unwrap(), &bad, 1);
+                        submit(rpc.unwrap(), bytes, 0);
+                        println!("node0: bad signature rejected, signed replacement admitted");
+                    }
+                    if seen[i]
+                        || !log.contains("This node is a validator")
+                        || !committed(&log, "height=2")
+                    {
+                        continue;
+                    }
+                    let block = checkpoint(home, &app_hash, &state);
+                    assert_eq!(*common.get_or_insert(block), block);
+                    seen[i] = true;
+                    println!("node{i}: durable height 2, block {}", hex(&block));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
         }
         assert!(pending.is_none());
         drop(nodes);
@@ -277,19 +337,29 @@ timeout_commit = "{interval}"
                 );
             }
         }
-        (common.unwrap(), stopped)
+        (common, stopped)
     });
-    let head = crate::machine::checkpoint::Head {
+    let head = block.map(|block| crate::machine::checkpoint::Head {
         height: 2,
         block,
         app_hash,
-    };
+    });
     for (i, home) in homes.iter().enumerate() {
-        let head = if i < active { head } else { stopped.unwrap() };
+        let head = if stall || i >= active {
+            stopped.unwrap()
+        } else {
+            head.unwrap()
+        };
         let reopened = Store::reopen(&home.join("lab"), &keys, &entries, head).unwrap();
         assert_eq!(reopened.head(), head);
     }
     dir.close().unwrap();
+    if stall {
+        println!(
+            "PASS: 3/5 stalled for 12s, all five checkpoints reopened at height 1, Y still open"
+        );
+        return;
+    }
     if offline {
         println!("PASS: Y cancelled on four validators, node4 reopened unchanged at height 1");
         println!(

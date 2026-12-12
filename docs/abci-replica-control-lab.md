@@ -732,3 +732,29 @@ leaves a finite window for stopping node4 and submitting the operation.
 
 This tests a single engine process failure on one host. It does not
 test loss of quorum, validator restart, catch-up or physical host loss.
+
+## Two engines offline and bounded loss of progress
+
+Use the same trusted local environment. Run only the quorum-loss test.
+
+```
+cargo test --locked --offline --test abci_state network_quorum_loss -- --ignored --nocapture
+```
+
+All five validators must first agree on the block and exact durable state
+at height one. The harness stops node4 and node3, waits for both exits
+and checks their checkpoints. The original validator set still has five
+equal votes. Node0 must admit the signed height-two cancellation of Y
+through its loopback RPC endpoint.
+
+For 12 seconds after admission, the test samples the three surviving
+engines, their ABCI server threads and the durable checkpoints. Each
+engine must log a signed vote at height two. The test enables consensus
+debug logging for this scenario. A vote can be nil and does not imply
+approval of the transaction. No engine may report committing height two.
+The three checkpoints must still match the original block, AppHash and
+canonical state. After shutdown all five files must reopen at height one
+with Y open. Admission alone must never publish a cancellation.
+
+This is a bounded observation on one host. It does not independently
+verify the vote signatures or exercise recovery after quorum returns.
