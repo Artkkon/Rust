@@ -42,9 +42,10 @@ function showHardware(data, locale, translate) {
   const memory = mib => translate("memoryCapacity", { n: format.format(mib / 1024) });
   const free = memory(data.available_ram_mb);
   const total = memory(data.total_ram_mb);
-  const disk = translate("diskCapacity", {
+  const disk = data.volumes?.length === 0 ? "—" : translate("diskCapacity", {
     n: format.format(data.available_disk_mb * 1_048_576 / 1_000_000_000),
   });
+  monitor.render(data, locale, translate);
   setText("ram-value", free);
   setText("ram-foot", translate("memoryInfo", { free, total }));
   setText("disk-value", disk);

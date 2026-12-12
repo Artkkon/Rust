@@ -31,6 +31,19 @@ data does not establish that the computer has no GPU. RAM and VRAM use
 GiB. The readings are for display only and do not establish device
 eligibility, attestation, or available capacity for a placement.
 
+Resources plots CPU and GPU load and the percentages of occupied RAM and
+VRAM over the last minute. History stays in the window. NVIDIA temperature
+and power draw are optional, independent readings. Drivers that reject the
+extended query are retried with just the model and memory fields.
+Volumes are sorted by free space. Only drive letters or the root label
+are shown. Other mount points receive temporary numbers. Volumes may
+share physical storage and are never summed.
+
+The preview slider estimates a fraction of logical threads, free RAM,
+free space on the largest available volume, and free NVIDIA VRAM. It
+starts at zero, stays local, and does not reserve resources, configure
+runtime limits or publish a host offer.
+
 The preview exposes two workspaces. Host shows local resources. Tenant
 offers an in-memory five-copy storage estimate in decimal GB. Switching workspaces
 does not enable a role, create keys, upload data, or place an order.
@@ -73,8 +86,8 @@ The installer contains both the desktop shell and the node executable. The build
 
 ## Current integration status
 
-- Connected: CPU model and usage, NVIDIA GPU 0 model and VRAM, host telemetry, OS detection, local node process start / stop.
-- Pending: other GPU vendors, multi-GPU selection, GPU utilization, workload lifecycle, earnings, peer/network data, TEE verification, centralized logs, settings persistence, service installation, updater.
+- Connected: CPU model and usage, NVIDIA GPU 0 model, VRAM, load, temperature and power draw, host telemetry, OS detection, local node process start / stop.
+- Pending: other GPU vendors, multi-GPU selection, workload lifecycle, earnings, peer/network data, TEE verification, centralized logs, settings persistence, service installation, updater.
 - Planned: first-run and later role selection, tenant-only mode without a host service, tenant UI and owner-controlled backend, separate role permissions and secret custody, safe mobile device pairing and remote monitoring.
 
 The UI deliberately labels pending modules and does not invent metrics or workload records. The node currently runs as a child process of the desktop app and is stopped when the app exits; persistent background-service lifecycle is a separate planned integration.

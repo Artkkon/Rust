@@ -11,6 +11,9 @@ pub struct Gpu {
     model: String,
     total_mib: Option<u64>,
     free_mib: Option<u64>,
+    usage: Option<f32>,
+    temperature_c: Option<i16>,
+    power_w: Option<f32>,
 }
 
 pub struct Readings {
@@ -108,6 +111,22 @@ fn parse_gpu(output: &str) -> Option<Gpu> {
     let model = fields.next()?;
     let total = fields.next()?;
     let free = fields.next()?;
+    let (usage, temperature_c, power_w) = match fields.next() {
+        None => (None, None, None),
+        Some(load) => (
+            load.parse().ok().and_then(valid_usage),
+            fields
+                .next()?
+                .parse()
+                .ok()
+                .filter(|v| (-50..=150).contains(v)),
+            fields
+                .next()?
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0),
+        ),
+    };
     if model.is_empty() || model.len() > 200 || fields.next().is_some() || lines.next().is_some() {
         return None;
     }
@@ -120,10 +139,19 @@ fn parse_gpu(output: &str) -> Option<Gpu> {
         model: model.to_owned(),
         total_mib,
         free_mib,
+        usage,
+        temperature_c,
+        power_w,
     })
 }
 
 fn probe() -> Option<Gpu> {
+    let extended =
+        "--query-gpu=name,memory.total,memory.free,utilization.gpu,temperature.gpu,power.draw";
+    query(extended, true)
+}
+
+fn query(fields: &str, fallback: bool) -> Option<Gpu> {
     // Use fixed driver locations, never the working directory or a shell.
     #[cfg(windows)]
     let mut command = {
@@ -139,11 +167,7 @@ fn probe() -> Option<Gpu> {
     #[cfg(not(windows))]
     let mut command = Command::new("/usr/bin/nvidia-smi");
     let mut child = command
-        .args([
-            "--id=0",
-            "--query-gpu=name,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
+        .args(["--id=0", fields, "--format=csv,noheader,nounits"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -153,6 +177,10 @@ fn probe() -> Option<Gpu> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
+            // Older drivers may reject the entire query for one unsupported field.
+            Ok(Some(_)) if fallback => {
+                return query("--query-gpu=name,memory.total,memory.free", false)
+            }
             Ok(Some(_)) => return None,
             Ok(None) if start.elapsed() < Duration::from_secs(2) => {
                 thread::sleep(Duration::from_millis(40))
@@ -214,6 +242,23 @@ mod tests {
         let next = monitor.sample();
         assert!(next.threads > 0);
         assert!(next.usage.is_some());
+    }
+
+    #[test]
+    fn independent_gpu_metrics() {
+        let gpu = parse_gpu("RTX 4070, 12282, 10520, 0, 37, 23.45").unwrap();
+        assert_eq!(
+            (gpu.usage, gpu.temperature_c, gpu.power_w),
+            (Some(0.0), Some(37), Some(23.45))
+        );
+        let gpu = parse_gpu("GPU, 20, 0, 101, N/A, NaN").unwrap();
+        assert_eq!(
+            (gpu.usage, gpu.temperature_c, gpu.power_w),
+            (None, None, None)
+        );
+        assert_eq!(gpu.free_mib, Some(0));
+        assert_eq!(parse_gpu("GPU,20,5,50,40,[N/A]").unwrap().usage, Some(50.0));
+        assert!(parse_gpu("GPU,20,5,50,40").is_none());
     }
 
     #[test]

@@ -42,3 +42,19 @@
 #cpu-foot {margin-top:5px;color:var(--accent);font-variant-numeric:tabular-nums}
 #gpu-value,#resource-model,#resource-gpu {overflow-wrap:anywhere}
 #gpu-value {font-size:16px;line-height:1.25}
+
+.monitor-layout {display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+.monitor-column,.resource-panel {min-width:0}
+.monitor-column {display:grid;gap:16px}
+.monitor-box {padding:18px}
+.monitor-box h3 {margin:0 0 14px;font-size:15px}
+.monitor-box small {display:block;color:#a6b6c8;line-height:1.55;margin-top:12px}
+.trend-grid,.capacity-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.trend>div,.capacity-grid>div,.monitor-box label {display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:12px;color:#b1c2d2}
+.monitor-box strong,#share-value {color:var(--text);font-variant-numeric:tabular-nums}
+.trend svg {display:block;width:100%;height:64px;margin-top:6px;border-radius:6px;background:linear-gradient(transparent 49%,var(--line) 50%,transparent 51%),var(--bg)}
+.trend path {fill:none;stroke:var(--accent);stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.trend:nth-child(even) path {stroke:var(--blue)}
+#volume-list {white-space:pre-line;font-size:13px;line-height:2;font-variant-numeric:tabular-nums;max-height:160px;overflow:auto}
+#share {width:100%;margin:12px 0 18px;accent-color:var(--accent)}
+@media(max-width:1200px){.monitor-layout{grid-template-columns:1fr}.resource-panel{max-width:none}}

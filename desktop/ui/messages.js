@@ -1,5 +1,23 @@
 // Stable keys shared by both preview workspaces. Values are [ru, en].
 const messages = {
+  "trend": ["Загрузка за последнюю минуту","Usage over the last minute"],
+  "loadGPU": ["Загрузка GPU","GPU usage"],
+  "tempGPU": ["Температура GPU","GPU temperature"],
+  "powerGPU": ["Мощность GPU","GPU power draw"],
+  "watts": ["{n} Вт","{n} W"],
+  "drives": ["Дисковые тома","Disk volumes"],
+  "unnamed": ["Том {n}","Volume {n}"],
+  "budget": ["Оценка ресурсов для аренды","Hosting capacity estimate"],
+  "share": ["Доля свободных ресурсов","Share of available resources"],
+  "noteBudget": ["Расчёт обновляется по текущим показаниям. Диск — один том с наибольшим свободным местом. Узел ничего не резервирует.","Based on current readings and the volume with the most free space. No resources are reserved."],
+  "historyNote": ["Шкала 0–100 %. Пропуски означают отсутствие данных.","Scale 0–100%. Gaps indicate missing readings."],
+  "memoryUsed": ["Занято ОЗУ","RAM used"],
+  "videoUsed": ["Занято VRAM","VRAM used"],
+  "ramShort": ["ОЗУ","RAM"],
+  "diskShort": ["Диск","Disk"],
+  "videoShort": ["Видеопамять","VRAM"],
+  "cpuShort": ["Потоки CPU","CPU threads"],
+  "cpuBasis": ["Для CPU доля считается от всех логических потоков с округлением вниз.","The CPU share uses all logical threads, rounded down."],
   "workspace": [
     "УПРАВЛЕНИЕ УЗЛОМ",
     "NODE MANAGEMENT"

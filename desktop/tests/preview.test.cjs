@@ -4,12 +4,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function openConsole(preview, browser = false, storage, language = 'en-US', hardware = {}) {
+function openConsole(preview, browser = false, storage, language = 'en-US', hardware = {}, clock = Date) {
   const read = name => fs.readFileSync(path.join(__dirname, "../ui", name), "utf8");
   const elements = new Map();
   for (const [tag, id] of read("index.html").matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
     elements.set(id, {
-      disabled: tag.includes("disabled"), dataset: {}, value: "9001",
+      disabled: tag.includes("disabled"), dataset: {}, value: id === "share" ? "0" : "9001",
+      setAttribute(name, value) { this[name] = value; },
       classList: { add() {}, remove() {} },
       addEventListener(event, callback) { this[event] = callback; },
     });
@@ -25,9 +26,10 @@ function openConsole(preview, browser = false, storage, language = 'en-US', hard
       available_ram_mb: 4096, available_disk_mb: 20480, node_running: false, ...hardware,
     };
   };
-  const source = ["messages.js", "preview.js", "app.js"].map(read).join("\n");
+  const source = ["messages.js", "preview.js", "monitor.js", "app.js"].map(read).join("\n");
   const documentElement = { classList: { toggle() {} } };
   vm.runInNewContext(source, {
+    Date: clock,
     window: { navigator: { language }, localStorage: storage, __TAURI__: browser ? undefined : { core: { invoke } } },
     document: {
       documentElement,
@@ -184,4 +186,52 @@ test("browser preview explains missing memory telemetry", async () => {
   get("locale").value = "ru";
   get("locale").change();
   assert.equal(get("ram-foot").textContent, "Данные об ОЗУ недоступны");
+});
+
+test("live GPU fields, separate volumes and local capacity planning", async () => {
+  const hardware = {
+    volumes: [{ drive: "D:", free_mib: 20480, total_mib: 40960 }, { drive: null, free_mib: 1, total_mib: 2 }],
+    gpu: { model: "GPU", total_mib: 12288, free_mib: 10240, usage: 0, temperature_c: 37, power_w: 23.45 },
+  };
+  const { get, timers, calls } = openConsole(true, false, undefined, "en", hardware);
+  await new Promise(setImmediate);
+  assert.equal(get("loadGPU").textContent, "0%");
+  assert.equal(get("tempGPU").textContent, "37 °C");
+  assert.equal(get("powerGPU").textContent, "23.5 W");
+  assert.match(get("volume-list").textContent, /D: .*21.5 GB.*\nVolume 2/);
+  get("share").value = "50";
+  get("share").oninput();
+  assert.deepEqual([0,1,2,3].map(i => get("budget-" + i).textContent), ["6","2 GiB","10.7 GB","5 GiB"]);
+  assert.deepEqual(calls, ["get_host_snapshot"]);
+  hardware.volumes = [];
+  hardware.gpu = null;
+  await timers[0]();
+  for (const id of ["loadGPU","tempGPU","powerGPU","disk-value","budget-2","budget-3"]) {
+    assert.equal(get(id).textContent, "—", id);
+  }
+});
+
+test("trend skips gaps, ignores translation changes and expires old readings", async () => {
+  let now = 0;
+  class Clock extends Date { static now() { return now; } }
+  const hw = { cpu_usage: 10 };
+  const { get, timers } = openConsole(true, false, undefined, "en", hw, Clock);
+  await new Promise(setImmediate);
+  const first = get("curve-0").d;
+  now = 5000;
+  get("locale").value = "ru";
+  get("locale").change();
+  assert.equal(get("curve-0").d, first);
+  await timers[0]();
+  assert.match(get("curve-0").d, /L/);
+  now += 5000;
+  hw.cpu_usage = null;
+  await timers[0]();
+  now += 5000;
+  hw.cpu_usage = 50;
+  await timers[0]();
+  assert.equal(get("curve-0").d.split("M").length, 3);
+  now += 61000;
+  await timers[0]();
+  assert.match(get("curve-0").d, /^M[^ML]+$/);
 });

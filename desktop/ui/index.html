@@ -58,13 +58,58 @@
         </div>
       </section>
 
-      <section class="view" id="view-resources"><div class="section-intro"><h2><span data-msg="resources">Ресурсы оборудования</span></h2><p><span data-msg="readings">Показатели считываются с локальной операционной системы.</span></p></div><div class="panel resource-panel">
+      <section class="view" id="view-resources"><div class="section-intro"><h2><span data-msg="resources">Ресурсы оборудования</span></h2><p><span data-msg="readings">Показатели считываются с локальной операционной системы.</span></p></div><div class="monitor-layout">
+      <div class="panel resource-panel">
         <div class="status-line"><span data-msg="model">Модель процессора</span><strong id="resource-model">—</strong></div>
         <div class="status-line"><span data-msg="usage">Загрузка CPU</span><strong id="resource-usage">—</strong></div>
         <div class="status-line"><span><span data-msg="logical">Логические CPU</span></span><strong id="resource-cpu">—</strong></div><div class="status-line"><span><span data-msg="total">ОЗУ всего</span></span><strong id="resource-total-ram">—</strong></div><div class="status-line"><span><span data-msg="available">ОЗУ доступно</span></span><strong id="resource-free-ram">—</strong></div><div class="status-line"><span><span data-msg="storage">Свободное место на диске</span></span><strong id="resource-disk">—</strong></div><div class="status-line"><span>NVIDIA GPU 0</span><strong id="resource-gpu">—</strong></div>
         <div class="status-line"><span data-msg="vramTotal">Видеопамять всего</span><strong id="vram-total">—</strong></div>
         <div class="status-line"><span data-msg="vramFree">Видеопамять доступно</span><strong id="vram-free">—</strong></div>
+        <div class="status-line"><span data-msg="loadGPU">Загрузка GPU</span><strong id="loadGPU">—</strong></div>
+        <div class="status-line"><span data-msg="tempGPU">Температура GPU</span><strong id="tempGPU">—</strong></div>
+        <div class="status-line"><span data-msg="powerGPU">Мощность GPU</span><strong id="powerGPU">—</strong></div>
         <div class="panel-note" data-msg="units">ОЗУ измеряется в гибибайтах (1 ГиБ = 1 073 741 824 байта), диск — в гигабайтах (1 ГБ = 1 000 000 000 байт).</div>
+      </div>
+      <div class="monitor-column">
+        <article class="panel monitor-box">
+          <h3><span data-msg="trend">Загрузка за последнюю минуту</span></h3>
+          <div class="trend-grid">
+            <div class="trend">
+              <div><span data-msg="usage">Загрузка CPU</span><strong id="pct-0">—</strong></div>
+              <svg viewBox="0 0 240 64" preserveAspectRatio="none" aria-hidden="true"><path id="curve-0"/></svg>
+            </div>
+            <div class="trend">
+              <div><span data-msg="memoryUsed">Занято ОЗУ</span><strong id="pct-1">—</strong></div>
+              <svg viewBox="0 0 240 64" preserveAspectRatio="none" aria-hidden="true"><path id="curve-1"/></svg>
+            </div>
+            <div class="trend">
+              <div><span data-msg="loadGPU">Загрузка GPU</span><strong id="pct-2">—</strong></div>
+              <svg viewBox="0 0 240 64" preserveAspectRatio="none" aria-hidden="true"><path id="curve-2"/></svg>
+            </div>
+            <div class="trend">
+              <div><span data-msg="videoUsed">Занято VRAM</span><strong id="pct-3">—</strong></div>
+              <svg viewBox="0 0 240 64" preserveAspectRatio="none" aria-hidden="true"><path id="curve-3"/></svg>
+            </div>
+          </div>
+          <small><span data-msg="historyNote">Шкала 0–100 %. Пропуски означают отсутствие данных.</span></small>
+        </article>
+        <article class="panel monitor-box">
+          <h3><span data-msg="drives">Дисковые тома</span></h3>
+          <div id="volume-list">—</div>
+        </article>
+        <article id="capacity-plan" class="panel monitor-box" hidden>
+          <h3><span data-msg="budget">Оценка ресурсов для аренды</span></h3>
+          <label for="share"><span data-msg="share">Доля свободных ресурсов</span> <output id="share-value" for="share"></output></label>
+          <input type="range" min="0" max="100" step="5" value="0" id="share">
+          <div class="capacity-grid">
+            <div><span data-msg="cpuShort">Потоки CPU</span><strong id="budget-0">—</strong></div>
+            <div><span data-msg="ramShort">ОЗУ</span><strong id="budget-1">—</strong></div>
+            <div><span data-msg="diskShort">Диск</span><strong id="budget-2">—</strong></div>
+            <div><span data-msg="videoShort">Видеопамять</span><strong id="budget-3">—</strong></div>
+          </div>
+          <small><span data-msg="noteBudget">Расчёт обновляется по текущим показаниям. Диск — один том с наибольшим свободным местом. Узел ничего не резервирует.</span> <span data-msg="cpuBasis">Для CPU доля считается от всех логических потоков с округлением вниз.</span></small>
+        </article>
+      </div>
       </div></section>
       <section class="view" id="view-workloads"><div class="section-intro"><h2><span data-msg="workloads">Размещённые приложения</span></h2><p><span data-msg="kinds">Управление сайтами, ботами, парсерами, сервисами и AI-нагрузками.</span></p></div><div class="empty-state"><div class="empty-icon">▣</div><h3><span data-msg="manager">Менеджер workloads подключается</span></h3><p><span data-msg="queue">Здесь появятся запущенные задачи, очередь, лимиты CPU/RAM/GPU, журналы и действия запуска, остановки и перезапуска. Данные не подменяются фиктивными записями.</span></p></div></section>
       <section class="view" id="view-earnings"><div class="section-intro"><h2><span data-msg="earnings">Доходы и начисления</span></h2><p><span data-msg="receipts">Прозрачный учёт услуг, тарифов и подписанных квитанций.</span></p></div><div class="empty-state"><div class="empty-icon">◈</div><h3><span data-msg="billing">Экономический модуль ожидает подключение</span></h3><p><span data-msg="payouts">Будут отображаться начисления, история выплат, комиссии, тарифы и проверяемые квитанции.</span></p></div></section>
@@ -114,6 +159,7 @@
   <div id="toast" class="toast" role="status"></div>
   <script src="messages.js"></script>
   <script src="preview.js"></script>
+  <script src="monitor.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

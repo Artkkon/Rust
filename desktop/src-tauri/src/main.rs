@@ -37,6 +37,26 @@ struct ManagedNode {
 }
 
 #[derive(Serialize)]
+struct Volume {
+    drive: Option<String>,
+    total_mib: u64,
+    free_mib: u64,
+}
+
+// Avoid exposing account names, device names, network paths or mount directories.
+fn drive_label(mount: &std::path::Path) -> Option<String> {
+    let path = mount.to_str()?;
+    if path == "/" {
+        return Some("/".into());
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') {
+        return Some(path[..2].to_ascii_uppercase());
+    }
+    None
+}
+
+#[derive(Serialize)]
 struct HostSnapshot {
     preview: bool,
     platform: String,
@@ -44,6 +64,7 @@ struct HostSnapshot {
     total_ram_mb: u64,
     available_ram_mb: u64,
     available_disk_mb: u64,
+    volumes: Vec<Volume>,
     node_running: bool,
     node_pid: Option<u32>,
     cpu_model: Option<String>,
@@ -116,11 +137,16 @@ fn get_host_snapshot(
 ) -> Result<HostSnapshot, String> {
     let readings = monitor.lock().map_err(|_| "Hardware monitor unavailable")?.sample();
     let disks = Disks::new_with_refreshed_list();
-    let available_disk_mb = disks
-        .iter()
-        .map(|disk| disk.available_space() / (1024 * 1024))
-        .max()
-        .unwrap_or(0);
+    let mut volumes: Vec<_> = disks.iter()
+        .filter(|disk| disk.total_space() > 0 && disk.available_space() <= disk.total_space())
+        .map(|disk| Volume {
+            drive: drive_label(disk.mount_point()),
+            total_mib: disk.total_space() / (1024 * 1024),
+            free_mib: disk.available_space() / (1024 * 1024),
+        })
+        .collect();
+    volumes.sort_by_key(|volume| std::cmp::Reverse(volume.free_mib));
+    let available_disk_mb = volumes.first().map_or(0, |volume| volume.free_mib);
 
     let mut child = process.node.lock().map_err(|_| "Node process lock poisoned")?;
     let mut node_pid = None;
@@ -146,6 +172,7 @@ fn get_host_snapshot(
         total_ram_mb: readings.total_bytes / (1024 * 1024),
         available_ram_mb: readings.available_bytes / (1024 * 1024),
         available_disk_mb,
+        volumes,
         node_running: node_pid.is_some(),
         node_pid,
         cpu_model: readings.model,
@@ -340,4 +367,18 @@ fn main() {
             };
         }
     });
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+    #[test]
+    fn labels_do_not_leak_paths() {
+        for (path, label) in [
+            ("c:\\", Some("C:")), ("/", Some("/")), ("D:/", Some("D:")),
+            ("/home/test", None), ("D:/data", None), ("\\\\server\\share", None),
+        ] {
+            assert_eq!(drive_label(std::path::Path::new(path)).as_deref(), label);
+        }
+    }
 }
