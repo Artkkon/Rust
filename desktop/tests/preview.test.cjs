@@ -76,6 +76,7 @@ test("preview switches roles and locales without host commands", async () => {
   const { get, calls, timers } = openConsole(true, false, storage, "ru-RU");
   await new Promise(setImmediate);
   assert.equal(get("ram-value").textContent, "4,0 ГиБ");
+  assert.equal(get("disk-value").textContent, "21,5 ГБ");
   get("workspace").value = "tenant";
   get("workspace").change();
   assert.equal(get("planner").hidden, false);
@@ -87,12 +88,12 @@ test("preview switches roles and locales without host commands", async () => {
   }
   get("copy-size").value = "20";
   submit();
-  assert.match(get("estimate-result").textContent, /100 ГиБ/);
+  assert.match(get("estimate-result").textContent, /100 ГБ/);
   get("locale").value = "en";
   get("locale").change();
   for (const tick of timers) await tick();
   assert.equal(get("page-title").textContent, "Deployment plan");
-  assert.match(get("estimate-result").textContent, /100 GiB/);
+  assert.match(get("estimate-result").textContent, /100 GB/);
   get("workspace").value = "host";
   get("workspace").change();
   assert.equal(get("planner").hidden, true);
@@ -113,5 +114,20 @@ test("preview catalogue covers markup with matching parameters", () => {
     assert.ok(ru && en, key);
     const args = text => (text.match(/\{\w+\}/g) || []).sort();
     assert.deepEqual(args(ru), args(en), key);
+  }
+});
+
+test("host and preview agree on binary RAM and decimal disk readings", async () => {
+  for (const [mode, language, ram, disk] of [
+    [false, "en", "8,0 ГиБ", "21,5 ГБ"],
+    [true, "ru", "8,0 ГиБ", "21,5 ГБ"],
+    [true, "en", "8.0 GiB", "21.5 GB"],
+  ]) {
+    const { get } = openConsole(mode, false, undefined, language);
+    await new Promise(setImmediate);
+    assert.equal(get("resource-total-ram").textContent, ram);
+    assert.ok(get("ram-foot").textContent.includes(ram));
+    assert.equal(get("resource-disk").textContent, disk);
+    assert.equal(get("disk-value").textContent, disk);
   }
 });

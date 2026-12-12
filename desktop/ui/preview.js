@@ -13,9 +13,9 @@ const preview = (() => {
   let estimate = null;
   let failed = false;
 
-  function t(key, args = {}) {
+  function t(key, args = {}, language = locale) {
     const entry = messages[key];
-    const template = entry?.[languages.indexOf(locale)] || entry?.[0] || "—";
+    const template = entry?.[languages.indexOf(language)] || entry?.[0] || "—";
     return template.replace(/\{(\w+)\}/g, (_, name) => args[name] ?? "—");
   }
 
@@ -32,21 +32,11 @@ const preview = (() => {
       setText("last-updated", t("offline"));
       return;
     }
-    const format = new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-    const capacity = mb => t("capacity", { n: format.format(mb / 1024) });
-    const free = capacity(data.available_ram_mb);
-    const total = capacity(data.total_ram_mb);
-    const disk = capacity(data.available_disk_mb);
+    showCapacity(data, locale, t);
     setText("platform", data.platform.toUpperCase());
     setText("security-os", data.platform);
     setText("cpu-value", data.cpu_cores);
     setText("resource-cpu", data.cpu_cores);
-    setText("ram-value", free);
-    setText("ram-foot", t("memoryInfo", { free, total }));
-    setText("disk-value", disk);
-    setText("resource-free-ram", free);
-    setText("resource-total-ram", total);
-    setText("resource-disk", disk);
     setText("last-updated", t("updated", { time: timestamp.toLocaleTimeString(locale) }));
   }
 

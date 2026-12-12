@@ -73,8 +73,8 @@ const messages = {
     "MEMORY"
   ],
   "free": [
-    "ГБ свободно",
-    "GiB free"
+    "Свободно",
+    "Free"
   ],
   "disk": [
     "ДИСК",
@@ -365,8 +365,8 @@ const messages = {
     "Deployment plan"
   ],
   "size": [
-    "Размер одной копии, ГиБ",
-    "Size per copy, GiB"
+    "Размер одной копии, ГБ",
+    "Size per copy, GB"
   ],
   "estimate": [
     "Рассчитать объём",
@@ -377,8 +377,8 @@ const messages = {
     "Enter a whole number from 1 to 1,000,000."
   ],
   "result": [
-    "{size} ГиБ × 5 копий = {total} ГиБ",
-    "{size} GiB × 5 copies = {total} GiB"
+    "{size} ГБ × 5 копий = {total} ГБ",
+    "{size} GB × 5 copies = {total} GB"
   ],
   "hint": [
     "Пять копий на пяти узлах. Расчёт не учитывает служебные данные.",
@@ -424,7 +424,15 @@ const messages = {
     "Без изменений",
     "No change"
   ],
-  "capacity": [
+  "diskCapacity": [
+    "{n} ГБ",
+    "{n} GB"
+  ],
+  "units": [
+    "ОЗУ измеряется в гибибайтах (1 ГиБ = 1 073 741 824 байта), диск — в гигабайтах (1 ГБ = 1 000 000 000 байт).",
+    "Memory uses gibibytes (1 GiB = 1,073,741,824 bytes). Disk space uses gigabytes (1 GB = 1,000,000,000 bytes)."
+  ],
+  "memoryCapacity": [
     "{n} ГиБ",
     "{n} GiB"
   ],

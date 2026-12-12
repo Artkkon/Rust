@@ -35,7 +35,23 @@ function showToast(message) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => toast.classList.remove("show"), 4200);
 }
-function gb(mb) { return (mb / 1024).toFixed(1); }
+// HostSnapshot's legacy *_mb fields contain whole MiB (2^20 bytes).
+// Keep conversion at the display boundary, before locale-specific rounding.
+function showCapacity(data, locale, translate) {
+  const format = new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const memory = mib => translate("memoryCapacity", { n: format.format(mib / 1024) });
+  const free = memory(data.available_ram_mb);
+  const total = memory(data.total_ram_mb);
+  const disk = translate("diskCapacity", {
+    n: format.format(data.available_disk_mb * 1_048_576 / 1_000_000_000),
+  });
+  setText("ram-value", free);
+  setText("ram-foot", translate("memoryInfo", { free, total }));
+  setText("disk-value", disk);
+  setText("resource-free-ram", free);
+  setText("resource-total-ram", total);
+  setText("resource-disk", disk);
+}
 function setText(id, value) { const el = $(id); if (el) el.textContent = value; }
 
 function render(data) {
@@ -44,14 +60,9 @@ function render(data) {
   setText("platform", data.platform.toUpperCase());
   setText("security-os", data.platform);
   setText("cpu-value", data.cpu_cores);
-  setText("ram-value", gb(data.available_ram_mb) + " GB");
-  setText("ram-foot", gb(data.available_ram_mb) + " GB доступно из " + gb(data.total_ram_mb) + " GB");
-  setText("disk-value", gb(data.available_disk_mb) + " GB");
+  showCapacity(data, "ru", (key, args) => preview.t(key, args, "ru"));
   setText("gpu-value", data.gpu_status);
   setText("resource-cpu", data.cpu_cores + " логических потоков");
-  setText("resource-total-ram", gb(data.total_ram_mb) + " GB");
-  setText("resource-free-ram", gb(data.available_ram_mb) + " GB");
-  setText("resource-disk", gb(data.available_disk_mb) + " GB");
   setText("resource-gpu", data.gpu_status);
   setText("last-updated", "Обновлено: " + new Date().toLocaleTimeString());
   if (!controlsEnabled) return;
