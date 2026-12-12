@@ -33,7 +33,7 @@ pub struct Roles<'a> {
     cancel: VerifyingKey,
 }
 
-fn strict_key(bytes: &Id) -> Result<VerifyingKey, Error> {
+pub(super) fn strict_key(bytes: &Id) -> Result<VerifyingKey, Error> {
     let key = VerifyingKey::from_bytes(bytes).map_err(|_| Error::Key)?;
     let point = key.to_edwards();
     if point.compress().as_bytes() != bytes || key.is_weak() || !point.is_torsion_free() {

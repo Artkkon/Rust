@@ -1,6 +1,6 @@
 # Stage 1 draft — deterministic replica control experiment
 
-Status: lab wire codec and role signature checks implemented in tests only. No production
+Status: lab codec, role checks and in-memory execution implemented in tests only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -193,9 +193,21 @@ authorities against the fixture, then verifies each role over the exact
 unsigned input bytes with Ed25519 strict verification. The cancellation
 role signs alone. All test signing keys are disposable public fixtures.
 
-Success authenticates the bytes only. Genesis trust, cross-slot and
-validator key separation, current roster, epoch and height checks against
-committed state, cancellation ordering and replay rejection remain future
-work. The execution cases above remain future tests. No live
-node integration. Even verified membership would still require readiness,
+Signature verification authenticates the bytes only.
+
+Run `cargo test --locked --offline --test abci_state` for the
+[ordered execution cases](../tests/abci_state.rs). The
+[in-memory model](../tests/abci_state/machine.rs) accepts an independently
+supplied synthetic fixture and checks slot ordering, labels, and key
+separation across roles, slots and the five validator keys. It enforces
+successive heights and block bounds before evaluating transactions.
+A preview discards its working copy. Execution starts afresh and
+publishes the new in-memory state only after processing all transactions.
+A malformed in-bounds transaction returns code 1 without consuming the
+slot. An invalid envelope or height leaves the entire model unchanged.
+
+The tests exercise the five orderings above, including replays and races
+between cancellation and replacement. A terminal slot has no next
+transition in this experiment. No authenticated genesis loader, ABCI
+server, persistent snapshot, app hash, proof or live node integration. Even verified membership would still require readiness,
 exact data catch-up and [fencing at the write boundary](adr-durable-replica-membership-and-fencing.md).
