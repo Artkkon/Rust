@@ -610,3 +610,26 @@ on the spare connection. That client is outside the Rust suite. This check
 did not start a validator or establish consensus.
 
 Run `cargo test --locked --offline --test abci_state server_tests`.
+
+## Opt-in observer handshake
+
+Set DH_COMETBFT to the absolute path of a trusted local CometBFT binary
+and put Go on PATH. Run the following from the repository root.
+
+```
+cargo test --locked --offline --test abci_state observer_handshake -- --ignored --nocapture
+```
+
+The [test](../tests/abci_state/observer.rs) checks Go build metadata for
+the v0.38.27 module and checksum. Metadata is a compatibility check and
+cannot authenticate a binary. The engine starts with a fresh temporary
+home and cleared environment (except SystemRoot on Windows). RPC and
+peer exchange are disabled. P2P and ABCI bind to loopback. Use a trusted
+host. Keep the compact app_state bytes in the [genesis fixture](../tests/abci_state/observer_genesis.json)
+unchanged. All five validator keys there are public, with equal power.
+
+The test checks the engine log for completed handshake at height zero
+with the local DHAS hash and confirmation of non-validator status.
+It then terminates the child, waits for it and removes the temporary
+home including generated observer keys. No network of validators, block
+production, consensus finality or restart is exercised.

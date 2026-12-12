@@ -8,6 +8,8 @@ mod hash_tests;
 mod info_tests;
 #[path = "abci_state/machine.rs"]
 mod machine;
+#[path = "abci_state/observer.rs"]
+mod observer;
 #[path = "abci_state/proposal_tests.rs"]
 mod proposal_tests;
 #[path = "abci_state/recovery.rs"]

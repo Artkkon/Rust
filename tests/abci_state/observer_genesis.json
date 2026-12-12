@@ -1,0 +1,13 @@
+{
+  "genesis_time": "2023-11-14T22:13:20Z",
+  "chain_id": "dh-state",
+  "initial_height": "1",
+  "validators": [
+    {"pub_key":{"type":"tendermint/PubKeyEd25519","value":"6yzxO/euOl9hQWih+wknLTl3HsS4UjcngV5GbK+O4WM="},"power":"1"},
+    {"pub_key":{"type":"tendermint/PubKeyEd25519","value":"aPS2AX0Ph2pVyAqCuDiKVKrSZNNnJp4t6L4HnJNbX5Y="},"power":"1"},
+    {"pub_key":{"type":"tendermint/PubKeyEd25519","value":"F8t5+ytBIPKx7GXkGY1uCLKOgT/rAeSkAIObheGAgM4="},"power":"1"},
+    {"pub_key":{"type":"tendermint/PubKeyEd25519","value":"ptJFXqOldxq6n8sDeSQRTJL58yUEn2tCaec52QSLuGk="},"power":"1"},
+    {"pub_key":{"type":"tendermint/PubKeyEd25519","value":"XiEsCYDks5/AlyETSqAhCTdO39JgwNPQPLUByNZUV6k="},"power":"1"}
+  ],
+  "app_state":{"dhas_v1":"f4120e2d3834fae21567a69cc20baee20e10314e839987e9affd1c1f08096dd4"}
+}
