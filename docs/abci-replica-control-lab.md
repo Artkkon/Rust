@@ -1,6 +1,6 @@
 # Stage 1 draft — deterministic replica control experiment
 
-Status: proposed test contract only. No implementation, production
+Status: lab wire codec implemented in tests only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -64,7 +64,7 @@ lengths before allocating or verifying signatures.
 | ASCII DHAX, version 1, kind (1 replace, 2 cancel) | 6 |
 | Chain length u8 and exact chain bytes | 1 + n |
 | Group ID, slot handle | 64 |
-| K, R, A as three u32 | 12 |
+| K, R, A as three u32 (each 1 through 2^31 - 1 in this lab) | 12 |
 | Exact current sorted labels and current authority | 192 |
 | Nonzero operation ID | 32 |
 | First and last valid heights as two u64 | 16 |
@@ -168,6 +168,19 @@ Inject crashes before and after durable publication, replay and compare
 against uninterrupted execution. Test corrupt snapshots and stale proofs
 separately before claiming recovery or finality.
 
-Next increment: isolated Rust codec and negative fixtures only. No live
+## Implemented scope
+
+The [test target](../tests/abci_codec.rs) includes a standalone
+[wire codec](../tests/abci_codec/wire.rs). Run it with
+`cargo test --locked --offline --test abci_codec` with dependencies cached.
+Alternatively, from the repository root, compile just this target with
+`rustc --edition 2021 --test tests/abci_codec.rs -o abci-codec-tests`
+and run the resulting executable outside production.
+
+The decoder checks framing, roster shape, epoch bounds and height window
+shape without heap allocation. It returns only Unverified data. Key and
+signature bytes remain opaque. Even a successful round trip says nothing
+about authenticity, trusted pins, freshness at execution height or
+authorization. The execution cases above remain future tests. No live
 node integration. Even verified membership would still require readiness,
 exact data catch-up and [fencing at the write boundary](adr-durable-replica-membership-and-fencing.md).
