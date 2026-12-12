@@ -1,0 +1,271 @@
+use super::{
+    machine::checkpoint::{
+        session::{Error, Info, Session},
+        Head, Store,
+    },
+    pins, public, request, signed, validators, Id, Machine, LABELS, X,
+};
+use std::{fs, path::Path};
+
+fn create(root: &Path) -> Store<'static> {
+    Store::create(root, &validators(), &[(pins(X), LABELS)]).unwrap()
+}
+fn reopen(root: &Path, head: Head) -> Session<'static> {
+    Session::new(Store::reopen(root, &validators(), &[(pins(X), LABELS)], head).unwrap())
+}
+fn powers() -> [(Id, i64); 5] {
+    validators().map(|k| (k, 1))
+}
+fn init(s: &mut Session<'_>) -> Result<Id, Error> {
+    s.init_chain(b"dh-state", 1, &powers(), &[(pins(X), LABELS)])
+}
+fn ready(root: &Path) -> Session<'static> {
+    let mut s = Session::new(create(root));
+    init(&mut s).unwrap();
+    s
+}
+fn replacement() -> Vec<u8> {
+    let mut t = request(X, 6);
+    t.first = 1;
+    signed(t)
+}
+
+#[test]
+fn init_chain_is_repeatable_only_at_genesis() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let store = create(&root);
+    let initial = store.head();
+    drop(store);
+    let mut s = reopen(&root, initial);
+    assert_eq!(init(&mut s), Ok(initial.app_hash));
+    let mut v = powers();
+    v.reverse();
+    assert_eq!(
+        s.init_chain(b"dh-state", 1, &v, &[(pins(X), LABELS)]),
+        Ok(initial.app_hash)
+    );
+    s.finalize_block(1, &[1; 32], &[]).unwrap();
+    s.commit().unwrap();
+    assert_eq!(init(&mut s), Err(Error::Order));
+    assert_eq!(s.info(), Err(Error::Halted));
+}
+
+#[test]
+fn wrong_genesis_never_replaces_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let head = create(&root).head();
+    for case in 0..6 {
+        let mut s = reopen(&root, head);
+        let mut v = powers();
+        let mut p = pins(X);
+        let mut h = 1;
+        let mut chain: &[u8] = b"dh-state";
+        match case {
+            0 => v[0].1 = 2,
+            1 => v[0].0 = public(70),
+            2 => p.group = [22; 32],
+            3 => p.next = public(60),
+            4 => h = 0,
+            _ => chain = b"foreign",
+        }
+        assert_eq!(
+            s.init_chain(chain, h, &v, &[(p, LABELS)]),
+            Err(Error::Genesis)
+        );
+        assert_eq!(init(&mut s), Err(Error::Halted));
+    }
+    assert_eq!(init(&mut reopen(&root, head)), Ok(head.app_hash));
+}
+
+#[test]
+fn info_changes_only_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let mut s = ready(&root);
+    let before = s.info().unwrap();
+    let path = root.join("state.dhac");
+    let disk = fs::read(&path).unwrap();
+    let p = replacement();
+    let out = s.finalize_block(1, &[7; 32], &[b"bad", &p, &p]).unwrap();
+    assert_eq!(out.codes, [1, 0, 1]);
+    let mut reference = Machine::new(&validators(), &[(pins(X), LABELS)]).unwrap();
+    reference.execute(1, &[&p]).unwrap();
+    assert_eq!(out.app_hash, reference.app_hash());
+    assert_eq!(s.info().unwrap(), before);
+    assert_eq!(fs::read(path).unwrap(), disk);
+    assert_eq!(s.commit(), Ok(0));
+    assert_eq!(
+        s.info().unwrap(),
+        Info {
+            height: 1,
+            app_hash: out.app_hash
+        }
+    );
+}
+
+#[test]
+fn interrupted_finalize_replays_from_durable_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let store = create(&root);
+    let head = store.head();
+    let mut s = Session::new(store);
+    init(&mut s).unwrap();
+    let p = replacement();
+    let pending = s.finalize_block(1, &[7; 32], &[&p]).unwrap();
+    drop(s);
+    let mut restarted = reopen(&root, head);
+    init(&mut restarted).unwrap();
+    assert_eq!(
+        restarted.finalize_block(1, &[7; 32], &[&p]).unwrap(),
+        pending
+    );
+    restarted.commit().unwrap();
+    drop(restarted);
+    let mut durable = reopen(
+        &root,
+        Head {
+            height: 1,
+            block: [7; 32],
+            app_hash: pending.app_hash,
+        },
+    );
+    assert_eq!(durable.info().unwrap().height, 1);
+    let second = durable.finalize_block(2, &[8; 32], &[&p]).unwrap();
+    assert_eq!(second.codes, [1]);
+    durable.commit().unwrap();
+    assert_eq!(durable.info().unwrap().height, 2);
+}
+
+#[test]
+fn out_of_order_calls_halt_without_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let head = create(&root).head();
+    for case in 0..4 {
+        let mut s = reopen(&root, head);
+        if case != 0 {
+            init(&mut s).unwrap();
+        }
+        if case >= 2 {
+            s.finalize_block(1, &[1; 32], &[]).unwrap();
+        }
+        match case {
+            0 | 2 => assert_eq!(s.finalize_block(1, &[2; 32], &[]), Err(Error::Order)),
+            1 => assert_eq!(s.commit(), Err(Error::Order)),
+            _ => assert_eq!(init(&mut s), Err(Error::Order)),
+        }
+        assert_eq!(s.commit(), Err(Error::Halted));
+    }
+    assert_eq!(reopen(&root, head).info().unwrap().height, 0);
+}
+
+#[test]
+fn duplicate_commit_cannot_advance_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let mut s = ready(&root);
+    let out = s.finalize_block(1, &[1; 32], &[]).unwrap();
+    assert!(out.codes.is_empty());
+    assert_ne!(s.info().unwrap().app_hash, out.app_hash);
+    s.commit().unwrap();
+    assert_eq!(s.commit(), Err(Error::Order));
+    drop(s);
+    let head = Head {
+        height: 1,
+        block: [1; 32],
+        app_hash: out.app_hash,
+    };
+    let mut s = reopen(&root, head);
+    assert_eq!(s.finalize_block(2, &[1; 32], &[]), Err(Error::Block));
+}
+
+#[test]
+fn bad_block_or_envelope_cannot_be_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let head = create(&root).head();
+    for (h, len, n) in [
+        (-1, 32, 0),
+        (0, 32, 0),
+        (2, 32, 0),
+        (1, 31, 0),
+        (1, 33, 0),
+        (1, 32, 65),
+        (1, 32, 0),
+    ] {
+        let mut s = reopen(&root, head);
+        init(&mut s).unwrap();
+        let hash = vec![if (h, len, n) == (1, 32, 0) { 0 } else { 1 }; len];
+        assert_eq!(
+            s.finalize_block(h, &hash, &vec![&b"x"[..]; n]),
+            Err(Error::Block)
+        );
+        assert_eq!(s.commit(), Err(Error::Halted));
+    }
+    assert_eq!(reopen(&root, head).info().unwrap().height, 0);
+}
+
+#[test]
+fn changed_disk_state_blocks_commit_and_further_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let mut s = ready(&root);
+    s.finalize_block(1, &[7; 32], &[&replacement()]).unwrap();
+    let file = root.join("state.dhac");
+    let mut altered = fs::read(&file).unwrap();
+    altered[5] ^= 1;
+    fs::write(&file, &altered).unwrap();
+    assert_eq!(s.commit(), Err(Error::Storage));
+    assert_eq!(s.info(), Err(Error::Halted));
+    assert_eq!(s.commit(), Err(Error::Halted));
+    assert_eq!(fs::read(file).unwrap(), altered);
+}
+
+#[test]
+fn exit_after_replace_before_ack() {
+    const CHILD: &str = "DHAX_SESSION_EXIT_AFTER_REPLACE";
+    if std::env::var(CHILD).as_deref() == Ok("1") {
+        let mut s = ready(Path::new("lab"));
+        s.finalize_block(1, &[7; 32], &[&replacement()]).unwrap();
+        s.commit_observed(|published| {
+            if published {
+                std::process::exit(87);
+            }
+        })
+        .unwrap();
+        panic!("exit point not reached");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(dir.path())
+        .env(CHILD, "1")
+        .args(["--exact", "session_tests::exit_after_replace_before_ack"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(87), "{result:?}");
+    let root = dir.path().join("lab");
+    let mut m = Machine::new(&validators(), &[(pins(X), LABELS)]).unwrap();
+    let initial = Head {
+        height: 0,
+        block: [0; 32],
+        app_hash: m.app_hash(),
+    };
+    assert!(Store::reopen(&root, &validators(), &[(pins(X), LABELS)], initial).is_err());
+    m.execute(1, &[&replacement()]).unwrap();
+    let mut s = reopen(
+        &root,
+        Head {
+            height: 1,
+            block: [7; 32],
+            app_hash: m.app_hash(),
+        },
+    );
+    assert_eq!(s.info().unwrap().height, 1);
+    assert_eq!(
+        s.finalize_block(1, &[7; 32], &[&replacement()]),
+        Err(Error::Block)
+    );
+}

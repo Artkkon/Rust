@@ -7,6 +7,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+#[path = "session.rs"]
+pub mod session;
+
 const PREFIX: usize = 5 + 32 + 32;
 use super::commitment::{HEADER, RECORD};
 const NAME: &str = "state.dhac";

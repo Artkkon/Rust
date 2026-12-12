@@ -322,7 +322,7 @@ The ABCI Info response carries durable application height and AppHash.
 The extra block hash, retained history and engine state in this model
 are fixture inputs, unavailable from Info alone. FinalizeBlock supplies
 the decided block hash and height. Commit has an empty request, so a
-future adapter must bind it to a single pending execution and expose the
+local session binds it to a single pending execution and exposes the
 new height via Info only after successful publication. An ambiguous I/O
 failure must halt that session and require reconciliation.
 
@@ -335,3 +335,38 @@ Run `cargo test --locked --offline --test abci_state recovery_tests`.
 The [tests](../tests/abci_state/recovery_tests.rs) cover replay ranges,
 pruning, conflicting inputs and a reopened synthetic checkpoint. No
 ABCI transport, automatic restoration or live handshake is implemented.
+
+## Local ABCI lifecycle model
+
+The [session](../tests/abci_state/session.rs) owns a newly provisioned
+or independently reopened DHAC store. Calls are serialized. These are
+Rust methods on synthetic inputs, without protobuf, sockets or a running
+CometBFT instance.
+
+- Info returns the last published height and AppHash, including while
+  another block is pending. A halted session returns an error.
+- At height zero InitChain must succeed before execution. It accepts
+  initial height 1, the pinned chain, five distinct equal-power keys
+  (power 1 each) and matching decoded fixture entries. Repeating a
+  matching request at zero is safe. A positive-height reopen skips init.
+  No raw genesis parsing, timestamp or consensus parameter validation
+  is supplied by this model.
+- FinalizeBlock accepts one consecutive height, a nonzero 32-byte block
+  hash distinct from the previous one and a bounded transaction list.
+  It runs the state machine once on private in-memory state, returning
+  ordered codes and the candidate AppHash. The previous disk image stays
+  authoritative. Dropping this session discards the candidate.
+- Commit takes no block arguments. It checks the prior image, publishes
+  the pending state through DHAC, then advances Info and returns retain
+  height zero. No transaction is re-executed during Commit.
+
+Protocol, envelope or storage errors halt the session. Drop it to release
+the lock and reconcile externally before reopening. In-bounds invalid
+transactions instead return code 1. Publication can precede a lost
+acknowledgement. Never assume that a missing reply means the write failed.
+
+Run `cargo test --locked --offline --test abci_state session_tests`.
+The [tests](../tests/abci_state/session_tests.rs) include a subprocess
+exit after replacement before acknowledgement. The parent supplies an
+independently computed expected head. Real trust bootstrap, crash
+reconciliation with CometBFT and power-loss durability remain open.

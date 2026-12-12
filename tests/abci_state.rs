@@ -12,6 +12,8 @@ mod recovery;
 mod recovery_tests;
 #[path = "abci_auth/roles.rs"]
 mod roles;
+#[path = "abci_state/session_tests.rs"]
+mod session_tests;
 #[path = "abci_codec/wire.rs"]
 mod wire;
 
