@@ -111,3 +111,6 @@ mod dhac_sequence;
 
 #[path = "info.rs"]
 mod abci_info;
+
+#[path = "genesis.rs"]
+mod abci_init;

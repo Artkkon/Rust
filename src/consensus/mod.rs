@@ -1,7 +1,8 @@
-//! Synthetic DHAX lab boundary. Explicit loopback Info only. No activation.
+//! Synthetic DHAX lab boundary. Explicit loopback Info and InitChain only. No activation.
 #![forbid(unsafe_code)]
 mod durable;
 mod info;
+mod init_chain;
 mod transport;
 pub use durable::{checkpoint_command, CHECKPOINT_USAGE};
 mod machine {

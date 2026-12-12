@@ -2,7 +2,7 @@
 
 The node CLI shares the lab codec, role checks, deterministic machine and
 AppHash implementation and local checkpoint store with the tests.
-The explicit CLI Info endpoint is read-only. Stateful ABCI networking remains test-only. No production
+The explicit CLI Info and InitChain endpoints are read-only. Stateful ABCI networking remains test-only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -553,6 +553,31 @@ Do not start a full engine against this single-connection endpoint.
 Run `cargo test --locked --offline --test abci_auth abci_info`. A separate
 one-off Go socket client using proxy.RequestInfo also checked a height-one
 response. The Rust suite does not require that client or a Go installation.
+
+## One-shot InitChain against a pinned genesis
+
+```text
+demo-dhax-checkpoint abci-init <pins> <genesis> <directory> 0 <zero-block> <genesis-apphash>
+```
+
+Use the checkpoint created by init, 64 zero digits for the block ID and
+the separately retained genesis AppHash. The command refuses later
+heights before listening. It announces `ABCI_INIT 127.0.0.1:<port>` for
+a single InitChain and Flush batch with the same trusted-host requirement
+and bounds as abci-info. Never send live tenant data.
+
+The [shared decoder](../src/consensus/init_chain.rs) checks the canonical
+request, initial height one, fixed lab time and consensus parameters,
+exact compact DHAS app state and five Ed25519 validators with unit power.
+The CLI checks the chain ID and compares the sorted keys to the local
+validator set. The checkpoint must still match before either reply is
+sent. InitChain returns the pinned genesis hash. It cannot create a
+store, replace pins or persist a session. The full validator handshake
+still runs only in the multi-connection test harness.
+
+Run `cargo test --locked --offline --test abci_auth abci_init`. The tests
+include a Go-generated request vector. A separate local CometBFT v0.38.27
+Go socket client checked the response without starting a validator.
 
 ## Isolated socket transport probe
 

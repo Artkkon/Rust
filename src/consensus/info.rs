@@ -1,7 +1,7 @@
-//! One read-only Info + Flush batch from a trusted local CometBFT client.
+//! One pinned Info or InitChain batch from a trusted local CometBFT client.
 use super::{
     machine::checkpoint::Store,
-    transport::{invalid, respond_frame, Kind},
+    transport::{invalid, read_frame, respond_frame, respond_raw, Kind},
 };
 use std::{
     io::{self, Read, Write},
@@ -31,12 +31,26 @@ impl Read for RequestStream {
     }
 }
 
-pub(super) fn serve(store: &Store<'_>) -> io::Result<()> {
+pub(super) enum Endpoint<'a> {
+    Info,
+    InitChain {
+        chain: &'a [u8],
+        keys: [[u8; 32]; 5],
+    },
+}
+
+pub(super) fn serve(store: &Store<'_>, endpoint: Endpoint<'_>) -> io::Result<()> {
+    let head = store.verified_head()?;
+    let name = match &endpoint {
+        Endpoint::Info => "ABCI_INFO",
+        Endpoint::InitChain { .. } if head.height == 0 => "ABCI_INIT",
+        _ => return Err(invalid()),
+    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     {
         let mut out = io::stdout().lock();
-        writeln!(out, "ABCI_INFO {}", listener.local_addr()?)?;
+        writeln!(out, "{name} {}", listener.local_addr()?)?;
         out.flush()?;
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -58,15 +72,35 @@ pub(super) fn serve(store: &Store<'_>) -> io::Result<()> {
     }
     socket.set_nonblocking(false)?;
     let mut input = RequestStream { socket, deadline };
+    // Parse the entire batch before replying. No prefix escapes on failure.
+    let raw = read_frame(&mut input)?;
     let mut reply = Vec::new();
-    let head = store.head();
-    // Buffer both replies. Never return even the Info prefix for an invalid batch.
-    if respond_frame(&mut input, &mut reply, || Ok((head.height, head.app_hash)))? != Kind::Info
-        || respond_frame(&mut input, &mut reply, || Err(invalid()))? != Kind::Flush
-        || store.verified_head()? != head
-    {
+    let mut flush = Vec::new();
+    if respond_frame(&mut input, &mut flush, || Err(invalid()))? != Kind::Flush {
         return Err(invalid());
     }
+    match endpoint {
+        Endpoint::Info => {
+            if respond_raw(&raw, &mut reply, || Ok((head.height, head.app_hash)))? != Kind::Info {
+                return Err(invalid());
+            }
+        }
+        Endpoint::InitChain { chain, mut keys } => {
+            reply = super::init_chain::answer(&raw, head.app_hash, |received, members| {
+                let mut actual = members.map(|(key, _)| key);
+                actual.sort_unstable();
+                keys.sort_unstable();
+                if received != chain || actual != keys {
+                    return Err(invalid());
+                }
+                Ok(())
+            })?;
+        }
+    }
+    if store.verified_head()? != head {
+        return Err(invalid());
+    }
+    reply.extend(flush);
     input.socket.set_write_timeout(Some(input.remaining()?))?;
     input.socket.write_all(&reply)?;
     // Give the Go socket client time to consume Flush before the server closes.

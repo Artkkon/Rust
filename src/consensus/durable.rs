@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|check-at|abci-info|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|check-at|abci-info|abci-init|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -60,9 +60,26 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let root = Path::new(dir);
 
     match (mode.to_str(), params) {
+        (Some("abci-init"), [_, _, _]) => {
+            let current = head(params)?;
+            if current.height != 0 {
+                return Err(INVALID);
+            }
+            let store = Store::reopen(root, &keys, &entries, current).map_err(|_| STORAGE)?;
+            super::info::serve(
+                &store,
+                super::info::Endpoint::InitChain {
+                    chain: entries[0].0.chain,
+                    keys,
+                },
+            )
+            .map_err(|_| "ABCI InitChain exchange failed")?;
+            return Ok("ABCI InitChain and Flush completed. No activation.".to_owned());
+        }
         (Some("abci-info"), [_, _, _]) => {
             let store = Store::reopen(root, &keys, &entries, head(params)?).map_err(|_| STORAGE)?;
-            super::info::serve(&store).map_err(|_| "ABCI Info exchange failed")?;
+            super::info::serve(&store, super::info::Endpoint::Info)
+                .map_err(|_| "ABCI Info exchange failed")?;
             return Ok("ABCI Info and Flush completed. No activation.".to_owned());
         }
         (Some("init"), []) => {

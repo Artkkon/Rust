@@ -118,7 +118,15 @@ pub(crate) fn respond_frame(
     info: impl FnOnce() -> io::Result<(u64, [u8; 32])>,
 ) -> io::Result<Kind> {
     let raw = read_frame(input)?;
-    let req = Request::decode(raw.as_slice()).map_err(|_| invalid())?;
+    respond_raw(&raw, output, info)
+}
+
+pub(crate) fn respond_raw(
+    raw: &[u8],
+    output: &mut impl Write,
+    info: impl FnOnce() -> io::Result<(u64, [u8; 32])>,
+) -> io::Result<Kind> {
+    let req = Request::decode(raw).map_err(|_| invalid())?;
     // Deliberately narrow probe policy: no ignored fields or duplicate oneofs.
     if req.encode_to_vec() != raw {
         return Err(invalid());
