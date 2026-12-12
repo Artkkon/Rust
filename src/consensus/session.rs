@@ -40,6 +40,7 @@ pub struct Session<'a> {
     durable: Head,
     phase: Phase,
     expected: Option<Head>,
+    empty_lab: bool,
 }
 
 impl<'a> Session<'a> {
@@ -55,7 +56,18 @@ impl<'a> Session<'a> {
             durable,
             phase,
             expected: None,
+            empty_lab: false,
         }
+    }
+
+    /// Disposable five-process run. Only the engine knows the new block ID.
+    pub fn empty_lab(store: Store<'a>) -> Result<Self, Error> {
+        let mut app = Self::new(store);
+        if app.durable.height != 0 {
+            return Err(Error::Order);
+        }
+        app.empty_lab = true;
+        Ok(app)
     }
 
     /// Only the offline, externally pinned runner uses this restriction.
@@ -135,6 +147,9 @@ impl<'a> Session<'a> {
     ) -> Result<Finalized, Error> {
         if !matches!(self.begin()?, Phase::Ready) {
             return Err(Error::Order);
+        }
+        if self.empty_lab && (height != 1 || !txs.is_empty()) {
+            return Err(Error::Block);
         }
         let block: Id = hash.try_into().map_err(|_| Error::Block)?;
         if block == [0; 32] || block == self.durable.block {

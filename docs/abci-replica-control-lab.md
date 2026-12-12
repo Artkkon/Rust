@@ -2,7 +2,7 @@
 
 The node CLI shares the lab codec, role checks, deterministic machine and
 AppHash implementation and local checkpoint store with the tests.
-The explicit CLI Info, InitChain, CheckTx and proposal endpoints are read-only. Only the explicit one-block serving and resume modes can publish over ABCI. No production
+The explicit CLI Info, InitChain, CheckTx and proposal endpoints are read-only. The one-block serving and resume modes can publish to a supplied DHAC store. The validator lab uses only disposable stores. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -992,6 +992,46 @@ on the spare connection. That client is outside the Rust suite. This check
 did not start a validator or establish consensus.
 
 Run `cargo test --locked --offline --test abci_state server_tests`.
+
+## Node-managed five-validator lab
+
+```text
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256>
+```
+
+This opt-in experiment creates five temporary engine homes on one trusted
+host. Use only public synthetic pins, a private temporary directory and a
+trusted, immutable CometBFT v0.38.27 executable. Supply its independently
+verified SHA-256 digest in hex. The labels file contains exactly the five
+ordered `label=` lines from the one-slot genesis format. Do not include
+validator keys. The command accepts no existing engine home or DHAC path.
+
+Each engine generates a fresh identity. The node collects public keys and
+peer IDs, builds one genesis with unit voting power and reserves separate
+loopback endpoints. Peer exchange, UPnP and RPC are disabled. The ABCI
+sessions only allow publication of an empty first block. The validator
+set changes on every run, so the resulting AppHash can also change.
+
+After all five engines report a commit at height one, the supervisor stops
+and waits for the processes. Each server verifies its durable head. All
+five heads must agree on height, block ID and AppHash. The application hash
+must also match local execution of the empty block. The command reopens
+all five stores against the common head before removing the temporary
+homes. It does not independently verify vote signatures, activate replicas
+or reuse signing state. Forced termination of the parent may leave child
+processes or private temporary keys behind.
+
+The setup commands have individual ten-second limits. The supervisor
+allows 45 seconds for progress after starting the engines. Connection
+timeouts and cleanup are separate. A failed run cannot resume from these
+temporary homes. Use a fresh run for a new experiment.
+
+With DH_COMETBFT pointing to a trusted v0.38.27 executable, the focused
+tests build their own synthetic inputs and compute the local test digest.
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored managed_validators
+```
 
 ## Node-managed observer at genesis
 

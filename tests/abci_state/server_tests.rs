@@ -230,3 +230,9 @@ fn managed_observer_forbids_execution_even_after_init() {
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 }
+
+#[test]
+fn managed_validators_refuse_unrestricted_session() {
+    let (_dir, server) = lab();
+    assert!(server.serve_empty_lab(&AtomicBool::new(false)).is_err());
+}

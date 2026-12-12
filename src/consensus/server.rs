@@ -75,7 +75,7 @@ impl<'a> Server<'a> {
     /// Each worker reads its entire bounded frame before locking the session.
     #[cfg(test)]
     pub fn serve(self, count: usize) -> io::Result<()> {
-        self.serve_with_timeout(count, TIMEOUT, None)
+        self.serve_with_timeout(count, TIMEOUT, None).map(drop)
     }
 
     /// A supervised genesis handshake has no path to block execution.
@@ -85,12 +85,20 @@ impl<'a> Server<'a> {
             return Err(invalid());
         }
         state.observer = true;
-        self.serve_with_timeout(4, TIMEOUT, Some(stop))
+        self.serve_with_timeout(4, TIMEOUT, Some(stop)).map(drop)
     }
 
     /// The five-engine lab has idle channels during initial block sync.
     pub fn serve_network(self) -> io::Result<()> {
         self.serve_with_timeout(4, Duration::from_secs(35), None)
+            .map(drop)
+    }
+
+    pub fn serve_empty_lab(self, stop: &AtomicBool) -> io::Result<super::Head> {
+        if !self.shared.lock().map_err(|_| invalid())?.app.empty_lab {
+            return Err(invalid());
+        }
+        self.serve_with_timeout(4, Duration::from_secs(35), Some(stop))
     }
 
     fn serve_with_timeout(
@@ -98,7 +106,7 @@ impl<'a> Server<'a> {
         count: usize,
         io_timeout: Duration,
         stop: Option<&AtomicBool>,
-    ) -> io::Result<()> {
+    ) -> io::Result<super::Head> {
         if !(1..=4).contains(&count) {
             return Err(invalid());
         }
@@ -157,7 +165,15 @@ impl<'a> Server<'a> {
                     return Err(invalid());
                 }
             }
-            Ok(())
+            if state.app.empty_lab
+                && (!state.saw_info
+                    || state.app.durable.height != 1
+                    || !matches!(state.app.phase, Phase::Ready)
+                    || state.app.store.verified_head()? != state.app.durable)
+            {
+                return Err(invalid());
+            }
+            Ok(state.app.durable)
         })
     }
 }
@@ -183,7 +199,7 @@ fn connection(
     // Never hand a pending block to a different connection. A failed
     // consensus write may already have published a checkpoint.
     let mut state = shared.lock().map_err(|_| invalid())?;
-    if state.observer
+    if (state.observer || state.app.empty_lab)
         && result.as_ref().is_err_and(|e: &io::Error| {
             matches!(
                 e.kind(),
@@ -249,7 +265,7 @@ fn dispatch(
     if required == Some(Role::Consensus) && *state.consensus.get_or_insert(id) != id {
         return Err(invalid());
     }
-    let verify_disk = state.observer || state.app.expected.is_some();
+    let verify_disk = state.observer || state.app.empty_lab || state.app.expected.is_some();
     let app = &mut state.app;
     // A prepared block is private. Until Commit the prior image must remain on disk.
     if verify_disk {

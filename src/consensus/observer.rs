@@ -37,7 +37,7 @@ fn public_key(key: Id) -> String {
     result
 }
 
-struct Engine<'a>(Child, &'a AtomicBool);
+pub(super) struct Engine<'a>(pub(super) Child, pub(super) &'a AtomicBool);
 impl Drop for Engine<'_> {
     fn drop(&mut self) {
         self.1.store(true, Ordering::Release);
@@ -49,16 +49,8 @@ impl Drop for Engine<'_> {
 fn handshake(exe: &Path, home: &Path, server: Server<'_>, hash: &str) -> io::Result<()> {
     let path = home.join("observer.log");
     let log = fs::File::create(&path)?;
-    let mut cmd = Command::new(exe);
-    cmd.env_clear()
-        .current_dir(home)
-        .args(["start", "--home", "."])
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-    if let Some(root) = env::var_os("SystemRoot") {
-        cmd.env("SystemRoot", root);
-    }
+    let mut cmd = command(exe, home, "start");
+    cmd.stdout(log.try_clone()?).stderr(log);
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
         let mut child = Engine(cmd.spawn()?, &stop);
@@ -105,21 +97,7 @@ pub(super) fn run<'a>(
     keys: [Id; 5],
     entries: Vec<(Pins<'a>, [Id; 5])>,
 ) -> Result<(), &'static str> {
-    if !exe.is_absolute() || !exe.is_file() {
-        return Err(INVALID);
-    }
-    #[cfg(windows)]
-    if !exe
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        return Err(INVALID);
-    }
-    let mut sha = Sha256::new();
-    io::copy(&mut fs::File::open(exe).map_err(|_| INVALID)?, &mut sha).map_err(|_| INVALID)?;
-    if Id::from(sha.finalize()) != digest {
-        return Err("unexpected CometBFT executable digest");
-    }
+    verify(exe, digest)?;
     let hash: String = store
         .verified_head()
         .map_err(|_| ERROR)?
@@ -129,17 +107,7 @@ pub(super) fn run<'a>(
         .collect();
     // parse_pins restricts the chain ID to ASCII letters, digits and hyphens.
     let chain = std::str::from_utf8(entries[0].0.chain).map_err(|_| INVALID)?;
-    let members = keys
-        .map(|key| {
-            format!(
-                r#"{{"pub_key":{{"type":"tendermint/PubKeyEd25519","value":"{}"}},"power":"1"}}"#,
-                public_key(key)
-            )
-        })
-        .join(",");
-    let genesis = format!(
-        r#"{{"genesis_time":"2023-11-14T22:13:20Z","chain_id":"{chain}","initial_height":"1","validators":[{members}],"app_state":{{"dhas_v1":"{hash}"}}}}"#
-    );
+    let genesis = genesis(keys, chain, &hash);
     let dir = tempfile::tempdir().map_err(|_| ERROR)?;
     let config = dir.path().join("config");
     fs::create_dir(&config).map_err(|_| ERROR)?;
@@ -164,4 +132,51 @@ upnp = false
     dir.close()
         .map_err(|_| "observer cleanup failed; keep temporary engine keys private")?;
     result.map_err(|_| ERROR)
+}
+
+pub(super) fn command(exe: &Path, home: &Path, action: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env_clear()
+        .current_dir(home)
+        .args([action, "--home", "."])
+        .stdin(Stdio::null());
+    if let Some(root) = env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+
+    cmd
+}
+
+pub(super) fn verify(exe: &Path, digest: Id) -> Result<(), &'static str> {
+    if !exe.is_absolute() || !exe.is_file() {
+        return Err(INVALID);
+    }
+    #[cfg(windows)]
+    if !exe
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(INVALID);
+    }
+    let mut sha = Sha256::new();
+    io::copy(&mut fs::File::open(exe).map_err(|_| INVALID)?, &mut sha).map_err(|_| INVALID)?;
+    if Id::from(sha.finalize()) != digest {
+        return Err("unexpected CometBFT executable digest");
+    }
+
+    Ok(())
+}
+
+pub(super) fn genesis(keys: [Id; 5], chain: &str, hash: &str) -> String {
+    let members = keys
+        .map(|key| {
+            format!(
+                r#"{{"pub_key":{{"type":"tendermint/PubKeyEd25519","value":"{}"}},"power":"1"}}"#,
+                public_key(key)
+            )
+        })
+        .join(",");
+    format!(
+        r#"{{"genesis_time":"2023-11-14T22:13:20Z","chain_id":"{chain}","initial_height":"1","validators":[{members}],"app_state":{{"dhas_v1":"{hash}"}}}}"#
+    )
 }

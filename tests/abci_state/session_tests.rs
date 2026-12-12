@@ -285,3 +285,23 @@ fn abci_server_rejects_invalid_tx_even_when_hash_matches_empty_block() {
     drop(app);
     drop(reopen(&root, initial));
 }
+
+#[test]
+fn managed_validators_allow_only_one_empty_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let store = create(&root);
+    let initial = store.head();
+    let mut app = Session::empty_lab(store).unwrap();
+    init(&mut app).unwrap();
+    assert!(app.finalize_block(1, &[3; 32], &[&replacement()]).is_err());
+    assert!(app.commit().is_err());
+    drop(app);
+    let store = Store::reopen(&root, &validators(), &[(pins(X), LABELS)], initial).unwrap();
+    let mut app = Session::empty_lab(store).unwrap();
+    init(&mut app).unwrap();
+    app.finalize_block(1, &[3; 32], &[]).unwrap();
+    app.commit().unwrap();
+    assert!(app.finalize_block(2, &[4; 32], &[]).is_err());
+    assert!(app.commit().is_err());
+}

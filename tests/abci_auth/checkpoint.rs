@@ -123,3 +123,6 @@ mod abci_server;
 
 #[path = "observer.rs"]
 mod managed_observer;
+
+#[path = "validators.rs"]
+mod managed_validators;

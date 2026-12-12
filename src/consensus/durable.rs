@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256>\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -57,6 +57,8 @@ mod recovery {
 mod observer;
 #[path = "restart.rs"]
 mod restart;
+#[path = "validators.rs"]
+mod validators;
 
 fn run(args: &[OsString]) -> Result<String, &'static str> {
     let [mode, pins, config, dir, params @ ..] = args else {
@@ -65,6 +67,16 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let raw = read_file(Path::new(pins), 512)?;
     let pins = parse_pins(std::str::from_utf8(&raw).map_err(|_| INVALID)?).ok_or(INVALID)?;
     let config = read_file(Path::new(config), 768)?;
+    if mode == "abci-validator-lab" {
+        let [digest] = params else {
+            return Err(CHECKPOINT_USAGE);
+        };
+        let labels =
+            super::preview::labels(&mut std::str::from_utf8(&config).map_err(|_| INVALID)?.lines())
+                .ok_or(INVALID)?;
+        let result = validators::run(Path::new(dir), id(digest)?, pins, labels)?;
+        return Ok(report("five-validators-reopened", result));
+    }
     let (keys, labels) =
         genesis(std::str::from_utf8(&config).map_err(|_| INVALID)?).ok_or(INVALID)?;
     let entries = [(pins, labels)];

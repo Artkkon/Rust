@@ -14,14 +14,18 @@ type Set = [[u8; 32]; 5];
 pub(super) fn genesis(text: &str) -> Option<(Set, Set)> {
     let mut lines = text.lines();
     let mut validators = [[0; 32]; 5];
-    let mut labels = [[0; 32]; 5];
     for key in &mut validators {
         *key = field(&mut lines, "validator=")?;
     }
+    Some((validators, labels(&mut lines)?))
+}
+
+pub(super) fn labels(lines: &mut std::str::Lines<'_>) -> Option<Set> {
+    let mut labels = [[0; 32]; 5];
     for label in &mut labels {
-        *label = field(&mut lines, "label=")?;
+        *label = field(lines, "label=")?;
     }
-    lines.next().is_none().then_some((validators, labels))
+    lines.next().is_none().then_some(labels)
 }
 
 fn preview(pins: &Path, config: &Path, transaction: &Path) -> Result<String, &'static str> {
