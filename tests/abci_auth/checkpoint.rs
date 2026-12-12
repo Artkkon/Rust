@@ -117,3 +117,6 @@ mod abci_init;
 
 #[path = "admission.rs"]
 mod abci_admission;
+
+#[path = "server.rs"]
+mod abci_server;

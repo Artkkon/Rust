@@ -7,14 +7,6 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn respond(
-    input: &mut impl Read,
-    output: &mut impl Write,
-    info: impl FnOnce() -> io::Result<(u64, [u8; 32])>,
-) -> io::Result<()> {
-    respond_frame(input, output, info).map(drop)
-}
-
 pub(crate) fn pair() -> io::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let client = TcpStream::connect_timeout(&listener.local_addr()?, TIMEOUT)?;

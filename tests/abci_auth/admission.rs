@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-fn ready() -> tempfile::TempDir {
+pub(super) fn ready() -> tempfile::TempDir {
     let dir = setup(true);
     call(dir.path(), "init", [], Some(0));
     advance(dir.path(), 0, head(1), "--empty", Some(1));
@@ -47,7 +47,7 @@ fn start(root: &Path, h: usize, proposal: bool) -> (Child, SocketAddr) {
     (child, addr)
 }
 
-fn field(tag: &[u8], bytes: &[u8]) -> Vec<u8> {
+pub(super) fn field(tag: &[u8], bytes: &[u8]) -> Vec<u8> {
     let mut out = tag.to_vec();
     prost::encode_length_delimiter(bytes.len(), &mut out).unwrap();
     out.extend(bytes);
@@ -76,14 +76,17 @@ fn exchange(root: &Path, height: usize, proposal: bool, req: Vec<u8>, want: &[u8
     assert_eq!(fs::read(root.join(STATE)).unwrap(), before);
 }
 
-fn check(tx: &[u8], mode: u8) -> Vec<u8> {
+pub(super) fn check(tx: &[u8], mode: u8) -> Vec<u8> {
     let mut data = field(&[10], tx);
     if mode != 0 {
         data.extend([16, mode]);
     }
     field(&[66], &data)
 }
-fn proposal(prepare: bool, txs: &[&[u8]], height: u8) -> Vec<u8> {
+pub(super) fn proposal(prepare: bool, txs: &[&[u8]], height: u8) -> Vec<u8> {
+    proposal_with_hash(prepare, txs, height, 13)
+}
+pub(super) fn proposal_with_hash(prepare: bool, txs: &[&[u8]], height: u8, block: u8) -> Vec<u8> {
     let mut p = if prepare {
         vec![8, 128, 16]
     } else {
@@ -96,7 +99,7 @@ fn proposal(prepare: bool, txs: &[&[u8]], height: u8) -> Vec<u8> {
         p.extend([26, 0]);
     } else {
         p.extend([18, 0]);
-        p.extend(field(&[34], &[13; 32]));
+        p.extend(field(&[34], &[block; 32]));
     }
     p.extend([40, height, 50, 6, 8, 128, 226, 207, 170, 6]);
     p.extend(field(&[58], &[12; 32]));

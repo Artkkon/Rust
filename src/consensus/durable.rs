@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-serve|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -60,6 +60,27 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let root = Path::new(dir);
 
     match (mode.to_str(), params) {
+        (Some("abci-serve"), [_, _, _, _, _, _]) => {
+            use super::machine::checkpoint::session::{server::Server, Session};
+            use std::io::Write;
+            let current = head(&params[..3])?;
+            let next = head(&params[3..])?;
+            let store = Store::reopen(root, &keys, &entries, current).map_err(|_| STORAGE)?;
+            let session = Session::pinned(store, next).map_err(|_| INVALID)?;
+            let server = Server::bind(session, entries.into()).map_err(|_| STORAGE)?;
+            {
+                let mut out = std::io::stdout().lock();
+                writeln!(
+                    out,
+                    "ABCI_SERVER {}",
+                    server.address().map_err(|_| STORAGE)?
+                )
+                .map_err(|_| STORAGE)?;
+                out.flush().map_err(|_| STORAGE)?;
+            }
+            server.serve_network().map_err(|_| STORAGE)?;
+            return Ok(report("committed", next));
+        }
         (Some(action @ ("abci-check" | "abci-proposal")), [_, _, _]) => {
             let store = Store::reopen(root, &keys, &entries, head(params)?).map_err(|_| STORAGE)?;
             let endpoint = if action == "abci-check" {

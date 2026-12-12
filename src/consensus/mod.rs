@@ -1,4 +1,4 @@
-//! Synthetic DHAX lab boundary. Read-only loopback endpoints. No activation.
+//! Synthetic DHAX lab boundary. Explicit local endpoints. No activation.
 #![forbid(unsafe_code)]
 mod check_tx;
 mod proposal_wire {
@@ -12,7 +12,19 @@ mod transport;
 pub use durable::{checkpoint_command, CHECKPOINT_USAGE};
 mod machine {
     include!("machine.rs");
-    pub(super) mod checkpoint;
+    pub(super) mod checkpoint {
+        include!("machine/checkpoint.rs");
+        pub mod session {
+            use crate::consensus::{check_tx, init_chain, proposal_wire, transport};
+            include!("session.rs");
+            mod execution_wire {
+                include!("execution_wire.rs");
+            }
+            pub mod server {
+                include!("server.rs");
+            }
+        }
+    }
 }
 mod preview;
 mod roles;

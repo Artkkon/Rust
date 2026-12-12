@@ -161,3 +161,11 @@ pub(crate) fn respond_raw(
         None => Err(invalid()),
     }
 }
+
+pub(crate) fn respond(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    info: impl FnOnce() -> io::Result<(u64, [u8; 32])>,
+) -> io::Result<()> {
+    respond_frame(input, output, info).map(drop)
+}

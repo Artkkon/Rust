@@ -269,3 +269,19 @@ fn exit_after_replace_before_ack() {
         Err(Error::Block)
     );
 }
+
+#[test]
+fn abci_server_rejects_invalid_tx_even_when_hash_matches_empty_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let store = create(&root);
+    let initial = store.head();
+    let expected = store.preview_next([11; 32], &[]).unwrap();
+    let store = Store::reopen(&root, &validators(), &[(pins(X), LABELS)], initial).unwrap();
+    let mut app = Session::pinned(store, expected).unwrap();
+    init(&mut app).unwrap();
+    assert!(app.finalize_block(1, &[11; 32], &[b"invalid"]).is_err());
+    assert!(app.commit().is_err());
+    drop(app);
+    drop(reopen(&root, initial));
+}

@@ -2,7 +2,7 @@
 
 The node CLI shares the lab codec, role checks, deterministic machine and
 AppHash implementation and local checkpoint store with the tests.
-The explicit CLI Info, InitChain, CheckTx and proposal endpoints are read-only. Stateful ABCI networking remains test-only. No production
+The explicit CLI Info, InitChain, CheckTx and proposal endpoints are read-only. Only the explicit abci-serve lab can publish over ABCI. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -465,7 +465,7 @@ automatic restoration or live handshake is implemented by the planner.
 
 ## Local ABCI lifecycle model
 
-The [session](../tests/abci_state/session.rs) owns a newly provisioned
+The [session](../src/consensus/session.rs) owns a newly provisioned
 or independently reopened DHAC store. Calls are serialized. These are
 Rust methods on synthetic inputs. The read-only subset, InitChain, CheckTx and
 proposal and execution methods have separate socket tests. There is no running CometBFT instance.
@@ -609,6 +609,34 @@ for the grouped CLI checks. A separate local CometBFT v0.38.27 Go socket
 client also exercised all three methods. No Go installation is required
 for the grouped Rust tests.
 
+## One pinned ABCI block in the node CLI
+
+```text
+demo-dhax-checkpoint abci-serve <pins> <genesis> <directory> <height> <block> <apphash> <next-height> <next-block> <next-apphash>
+```
+
+Use a disposable synthetic checkpoint on a trusted machine. Supply both
+heads independently. The server verifies the current checkpoint before
+printing `ABCI_SERVER 127.0.0.1:<port>`. Connect four sockets within ten
+seconds and close all four after the exchange. Each has a 35-second
+per-I/O timeout and a limit of 256 frames. One socket can remain idle.
+At height zero send InitChain on the consensus connection first.
+
+FinalizeBlock requires the declared successor height and block ID, all
+successful transaction results and the exact computed AppHash. The ID
+is supplied by the caller. The application cannot reconstruct the full
+block or verify validator votes. Local clients are unauthenticated.
+This mode does not start validators or activate replicas.
+
+Until Commit, Info and CheckTx still see the previous checkpoint.
+Commit publishes once. A successful process exit requires the expected
+next head on disk. A lost reply or another socket error can occur after
+publication. Preserve the directory and use check-at with independently
+known heads before retrying.
+
+Run the admission and one-block CLI tests together with
+`cargo test --locked --offline --test abci_auth --test abci_state -- abci_admission abci_server`.
+
 ## Isolated socket transport probe
 
 The [Cargo example](../examples/dh_abci_probe.rs) is a first wire
@@ -645,7 +673,7 @@ self-test executable to CometBFT as a working proxy application.
 The [shared frame handler](../src/consensus/transport.rs) provides
 Echo, Flush and an optional Info callback. The standalone Cargo example
 still rejects Info because it has no session. The test target wires the
-callback to the durable view of [Session](../tests/abci_state/session.rs).
+callback to the durable view of [Session](../src/consensus/session.rs).
 It borrows the session immutably. State-changing requests are rejected.
 
 This v0.38.27 lab expects ABCI 2.0.0, block protocol 11 and P2P protocol
@@ -669,7 +697,7 @@ checkpoint. There is no persistent server or live validator handshake.
 
 ## Pinned InitChain exchange over loopback
 
-The [consensus handler](../tests/abci_state/init_chain.rs) accepts one
+The [consensus handler](../src/consensus/init_chain.rs) accepts one
 bounded InitChain frame on an explicitly selected path. The read-only
 handler continues to reject it. A caller must supply independently trusted
 slot entries. Neither the message nor the peer can enroll role keys.
@@ -699,7 +727,7 @@ loader must independently verify the expected profile before accepting it.
 
 ## CheckTx on the laboratory mempool connection
 
-The [CheckTx handler](../tests/abci_state/check_tx.rs) accepts one
+The [CheckTx handler](../src/consensus/check_tx.rs) accepts one
 bounded frame at a time. Request tags 8 and 2 select CheckTx and Flush.
 Response tags 9 and 3 carry their replies. The shared 4096-byte frame
 limit still applies. Flush drains buffered responses in request order.
@@ -727,7 +755,7 @@ A separate loopback test sends several requests followed by Flush.
 
 ## Proposal exchanges on the lab consensus connection
 
-The [proposal handler](../tests/abci_state/proposal_wire.rs) decodes
+The [proposal handler](../src/consensus/proposal_wire.rs) decodes
 PrepareProposal and ProcessProposal from the pinned v0.38.27 schema.
 The caller selects this path and handles Flush separately. There is no
 persistent server, method dispatcher or live engine connection here.
@@ -761,7 +789,7 @@ a three-byte frame length and rejection without state changes.
 
 ## FinalizeBlock and Commit on the lab consensus connection
 
-The [execution handler](../tests/abci_state/execution_wire.rs) accepts
+The [execution handler](../src/consensus/execution_wire.rs) accepts
 one bounded v0.38.27 frame on a dedicated, serialized path. It requires
 an initialized session. The caller still selects the handler and handles
 ABCI Flush separately. There is no live validator connection or persistent
@@ -796,9 +824,9 @@ AppHash as the independent DHAS reference case.
 
 ## Shared session on loopback
 
-The [test server](../tests/abci_state/server.rs) binds 127.0.0.1 on an
+The [shared server](../src/consensus/server.rs) binds 127.0.0.1 on an
 ephemeral port. It accepts a configured one to four connections with a
-ten-second accept deadline, then drops the listener. Each worker has
+ten-second accept deadline, then drops the listener. The small test harness uses
 ten-second socket timeouts and stops at 256 frames. These are per-I/O
 limits, not a total session deadline. Each frame is read before locking
 the session and the reply is sent after unlocking it.
