@@ -340,8 +340,8 @@ automatic restoration or live handshake is implemented by the planner.
 
 The [session](../tests/abci_state/session.rs) owns a newly provisioned
 or independently reopened DHAC store. Calls are serialized. These are
-Rust methods on synthetic inputs. Only the read-only subset described
-below has a socket test. There is no running CometBFT instance.
+Rust methods on synthetic inputs. The read-only subset and InitChain have
+separate socket tests. There is no running CometBFT instance.
 
 - Info returns the last published height and AppHash, including while
   another block is pending. A halted session returns an error.
@@ -349,8 +349,8 @@ below has a socket test. There is no running CometBFT instance.
   initial height 1, the pinned chain, five distinct equal-power keys
   (power 1 each) and matching decoded fixture entries. Repeating a
   matching request at zero is safe. A positive-height reopen skips init.
-  No raw genesis parsing, timestamp or consensus parameter validation
-  is supplied by this model.
+  The local method accepts decoded inputs. The separate wire handler
+  below pins the time and consensus parameters for one test profile.
 - FinalizeBlock accepts one consecutive height, a nonzero 32-byte block
   hash distinct from the previous one and a bounded transaction list.
   It runs the state machine once on private in-memory state, returning
@@ -459,3 +459,33 @@ The [tests](../tests/abci_state/info_tests.rs) use a v0.38.27
 Go `abci/types.WriteMessage`. They exercise Info followed by Flush on
 an ephemeral loopback socket, fragmented reads and reopening a committed
 checkpoint. There is no persistent server or live validator handshake.
+
+## Pinned InitChain exchange over loopback
+
+The [consensus handler](../tests/abci_state/init_chain.rs) accepts one
+bounded InitChain frame on an explicitly selected path. The read-only
+handler continues to reject it. A caller must supply independently trusted
+slot entries. Neither the message nor the peer can enroll role keys.
+
+This synthetic profile uses initial height 1, chain `dh-state` in the
+reference test, Unix time 1700000000 UTC and the exact encoded default
+consensus parameters from CometBFT v0.38.27. Compare the embedded time
+and parameter bytes directly without applying local defaults. Require
+five Ed25519 keys with unit power. Rebuild the fixture with the local
+entries and compare its initial AppHash against the durable genesis view.
+Validator order is immaterial. The exact application state bytes must
+be compact ASCII JSON of the form `{"dhas_v1":"<64 lowercase hex digits>"}`
+using that independently derived height-zero hash. Other formatting is
+rejected. This profile does not parse or authenticate a full genesis file.
+
+The response contains only the initial AppHash, without validator or
+consensus parameter updates. Flush is separate. A failed initialization
+exchange, including a failed response write, halts this session and
+requires explicit reopen. Initialization never rewrites the checkpoint.
+
+Run `cargo test --locked --offline --test abci_state init_chain_tests`.
+The [reference vectors](../tests/abci_state/init_chain_tests.rs) use
+CometBFT v0.38.27 Go validator ordering and message serialization. They
+test a local socket pair, not a live consensus connection. Fresh generated
+genesis files are not automatically compatible. A future configuration
+loader must independently verify the expected profile before accepting it.
