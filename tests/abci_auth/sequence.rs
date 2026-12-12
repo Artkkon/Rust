@@ -8,14 +8,19 @@ const HASHES: [&str; 4] = [
     "a9b35eb21daa36a73f558ce53d790813b313f5da82e31378d057774bd6816678",
     "02ef590623c69dbe6a084d5ce60b842f417946954b1af4bfbb77ebf39ff7539d",
 ];
-fn head(n: usize) -> [String; 3] {
+pub(super) fn head(n: usize) -> [String; 3] {
     [
         n.to_string(),
         format!("{n:02x}").repeat(32),
         HASHES[n].to_owned(),
     ]
 }
-fn call(root: &Path, mode: &str, args: impl IntoIterator<Item = String>, expected: Option<usize>) {
+pub(super) fn call(
+    root: &Path,
+    mode: &str,
+    args: impl IntoIterator<Item = String>,
+    expected: Option<usize>,
+) {
     let before = fs::read(root.join(STATE)).ok();
     let out = Command::new(env!("CARGO_BIN_EXE_rust"))
         .current_dir(root)
@@ -37,7 +42,13 @@ fn call(root: &Path, mode: &str, args: impl IntoIterator<Item = String>, expecte
         assert_eq!(fs::read(root.join(STATE)).ok(), before);
     }
 }
-fn advance(root: &Path, old: usize, new: [String; 3], payload: &str, expected: Option<usize>) {
+pub(super) fn advance(
+    root: &Path,
+    old: usize,
+    new: [String; 3],
+    payload: &str,
+    expected: Option<usize>,
+) {
     call(
         root,
         "advance",

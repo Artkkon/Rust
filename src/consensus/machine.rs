@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "commitment.rs"]
 mod commitment;
 
-const MAX_TXS: usize = 64;
+pub(crate) const MAX_TXS: usize = 64;
 const MAX_PAYLOAD: usize = 48 * 1024;
 
 type Id = [u8; 32];
@@ -109,6 +109,41 @@ impl<'a> Machine<'a> {
     }
     pub fn height(&self) -> u64 {
         self.height
+    }
+
+    /// Evaluate only a bounded prefix against private scratch state.
+    pub fn select<'t>(
+        &self,
+        height: i64,
+        max_tx_bytes: i64,
+        candidates: &[&'t [u8]],
+    ) -> Result<Vec<&'t [u8]>, Error> {
+        let h = u64::try_from(height).map_err(|_| Error::Height)?;
+        if self.height.checked_add(1) != Some(h) {
+            return Err(Error::Height);
+        }
+        let mut budget = u64::try_from(max_tx_bytes).map_err(|_| Error::Envelope)?;
+        let mut remaining = MAX_PAYLOAD;
+        let machine = self;
+        let mut working = machine.slots.clone();
+        let mut selected = Vec::new();
+        for &tx in candidates.iter().take(MAX_TXS) {
+            if tx.len() > wire::MAX_BYTES || tx.len() > remaining {
+                continue;
+            }
+            // CometBFT Data.txs field 1: one tag and a length varint.
+            // At most 743 bytes per transaction, hence at most two length bytes.
+            let cost = tx.len() as u64 + if tx.len() < 128 { 2 } else { 3 };
+            if cost > budget {
+                continue;
+            }
+            if apply(&machine.roles, &mut working, h, tx).is_some() {
+                budget -= cost;
+                remaining -= tx.len();
+                selected.push(tx);
+            }
+        }
+        Ok(selected)
     }
 
     fn stage(&self, h: u64, txs: &[&[u8]]) -> Result<(BTreeMap<Id, Slot>, Vec<u32>), Error> {

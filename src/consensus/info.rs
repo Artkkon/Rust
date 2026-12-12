@@ -1,7 +1,7 @@
-//! One pinned Info or InitChain batch from a trusted local CometBFT client.
+//! One pinned read-only batch from a trusted local CometBFT client.
 use super::{
     machine::checkpoint::Store,
-    transport::{invalid, read_frame, respond_frame, respond_raw, Kind},
+    transport::{invalid, read_bounded, respond_frame, respond_raw, Kind, LIMIT},
 };
 use std::{
     io::{self, Read, Write},
@@ -33,6 +33,8 @@ impl Read for RequestStream {
 
 pub(super) enum Endpoint<'a> {
     Info,
+    CheckTx,
+    Proposal,
     InitChain {
         chain: &'a [u8],
         keys: [[u8; 32]; 5],
@@ -43,6 +45,8 @@ pub(super) fn serve(store: &Store<'_>, endpoint: Endpoint<'_>) -> io::Result<()>
     let head = store.verified_head()?;
     let name = match &endpoint {
         Endpoint::Info => "ABCI_INFO",
+        Endpoint::CheckTx if head.height > 0 && head.height < i64::MAX as u64 => "ABCI_CHECK",
+        Endpoint::Proposal if head.height > 0 && head.height < i64::MAX as u64 => "ABCI_PROPOSAL",
         Endpoint::InitChain { .. } if head.height == 0 => "ABCI_INIT",
         _ => return Err(invalid()),
     };
@@ -73,13 +77,30 @@ pub(super) fn serve(store: &Store<'_>, endpoint: Endpoint<'_>) -> io::Result<()>
     socket.set_nonblocking(false)?;
     let mut input = RequestStream { socket, deadline };
     // Parse the entire batch before replying. No prefix escapes on failure.
-    let raw = read_frame(&mut input)?;
+    let limit = if matches!(endpoint, Endpoint::Proposal) {
+        super::proposal_wire::MAX_FRAME
+    } else {
+        LIMIT
+    };
+    let raw = read_bounded(&mut input, limit)?;
     let mut reply = Vec::new();
     let mut flush = Vec::new();
     if respond_frame(&mut input, &mut flush, || Err(invalid()))? != Kind::Flush {
         return Err(invalid());
     }
     match endpoint {
+        Endpoint::CheckTx => {
+            let (bytes, is_flush) = super::check_tx::answer(&raw, |tx| {
+                Ok(u32::from(
+                    !store.view().accepts_proposal(head.height + 1, &[tx]),
+                ))
+            })?;
+            if is_flush {
+                return Err(invalid());
+            }
+            reply = bytes;
+        }
+        Endpoint::Proposal => reply = super::proposal_wire::answer(&raw, store.view())?,
         Endpoint::Info => {
             if respond_raw(&raw, &mut reply, || Ok((head.height, head.app_hash)))? != Kind::Info {
                 return Err(invalid());

@@ -2,7 +2,7 @@
 
 The node CLI shares the lab codec, role checks, deterministic machine and
 AppHash implementation and local checkpoint store with the tests.
-The explicit CLI Info and InitChain endpoints are read-only. Stateful ABCI networking remains test-only. No production
+The explicit CLI Info, InitChain, CheckTx and proposal endpoints are read-only. Stateful ABCI networking remains test-only. No production
 authorization or change to [project policy](../PROJECT_VISION.md).
 See the [control plane ADR](adr-cometbft-replica-control.md) and
 [engine observations](cometbft-smoke-results.md).
@@ -578,6 +578,36 @@ still runs only in the multi-connection test harness.
 Run `cargo test --locked --offline --test abci_auth abci_init`. The tests
 include a Go-generated request vector. A separate local CometBFT v0.38.27
 Go socket client checked the response without starting a validator.
+
+## One-shot transaction admission and proposal decisions
+
+```text
+demo-dhax-checkpoint abci-check <pins> <genesis> <directory> <height> <block> <apphash>
+demo-dhax-checkpoint abci-proposal <pins> <genesis> <directory> <height> <block> <apphash>
+```
+
+Both commands require the independently pinned head of an existing
+checkpoint at a positive height with a representable successor.
+They share the local-only, unauthenticated single-client limits of
+abci-info. The first stdout line starts with ABCI_CHECK or ABCI_PROPOSAL.
+Send one request and Flush. Each invocation verifies the saved state
+again before releasing either reply. Neither command reserves a slot,
+enqueues transactions, commits a block or starts a validator.
+
+- [CheckTx](../src/consensus/check_tx.rs) evaluates NEW and RECHECK
+  against the next height. An invalid transaction receives code one.
+  Invalid framing or an unknown mode closes the connection without a
+  decision. The request cap is 4096 bytes.
+- [PrepareProposal and ProcessProposal](../src/consensus/proposal_wire.rs)
+  accept frames up to 65536 bytes. Prepare selects valid transactions in
+  order under the supplied budget. Process evaluates the entire proposal
+  against the original state. A conflict rejects that proposal even when
+  Prepare could have selected a valid subset.
+
+Run `cargo test --locked --offline --test abci_auth abci_admission`
+for the grouped CLI checks. A separate local CometBFT v0.38.27 Go socket
+client also exercised all three methods. No Go installation is required
+for the grouped Rust tests.
 
 ## Isolated socket transport probe
 

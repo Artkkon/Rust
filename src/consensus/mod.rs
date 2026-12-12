@@ -1,5 +1,10 @@
-//! Synthetic DHAX lab boundary. Explicit loopback Info and InitChain only. No activation.
+//! Synthetic DHAX lab boundary. Read-only loopback endpoints. No activation.
 #![forbid(unsafe_code)]
+mod check_tx;
+mod proposal_wire {
+    use super::machine::{Machine, MAX_TXS};
+    include!("proposal_wire.rs");
+}
 mod durable;
 mod info;
 mod init_chain;

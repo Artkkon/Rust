@@ -114,3 +114,6 @@ mod abci_info;
 
 #[path = "genesis.rs"]
 mod abci_init;
+
+#[path = "admission.rs"]
+mod abci_admission;

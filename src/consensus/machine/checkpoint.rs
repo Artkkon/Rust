@@ -84,6 +84,10 @@ impl<'a> Store<'a> {
         Ok(store)
     }
 
+    pub fn view(&self) -> &Machine<'a> {
+        &self.machine
+    }
+
     pub fn head(&self) -> Head {
         Head {
             height: self.machine.height(),

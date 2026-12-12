@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|check-at|abci-info|abci-init|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -60,6 +60,16 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let root = Path::new(dir);
 
     match (mode.to_str(), params) {
+        (Some(action @ ("abci-check" | "abci-proposal")), [_, _, _]) => {
+            let store = Store::reopen(root, &keys, &entries, head(params)?).map_err(|_| STORAGE)?;
+            let endpoint = if action == "abci-check" {
+                super::info::Endpoint::CheckTx
+            } else {
+                super::info::Endpoint::Proposal
+            };
+            super::info::serve(&store, endpoint).map_err(|_| "ABCI admission exchange failed")?;
+            return Ok("ABCI admission exchange completed. No activation.".to_owned());
+        }
         (Some("abci-init"), [_, _, _]) => {
             let current = head(params)?;
             if current.height != 0 {

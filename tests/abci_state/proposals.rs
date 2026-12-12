@@ -1,5 +1,5 @@
 //! In-process proposal policy. All scratch state is private to one call.
-use super::super::super::{apply, wire, MAX_PAYLOAD, MAX_TXS};
+use super::super::super::{apply, wire};
 use super::{Error, Phase, Session};
 
 impl Session<'_> {
@@ -51,29 +51,11 @@ impl Session<'_> {
         max_tx_bytes: i64,
         candidates: &[&'t [u8]],
     ) -> Result<Vec<&'t [u8]>, Error> {
-        let h = self.proposal_height(height)?;
-        let mut budget = u64::try_from(max_tx_bytes).map_err(|_| Error::Block)?;
-        let mut remaining = MAX_PAYLOAD;
-        let machine = &self.store.machine;
-        let mut working = machine.slots.clone();
-        let mut selected = Vec::new();
-        for &tx in candidates.iter().take(MAX_TXS) {
-            if tx.len() > wire::MAX_BYTES || tx.len() > remaining {
-                continue;
-            }
-            // CometBFT Data.txs field 1: one tag and a length varint.
-            // At most 743 bytes per transaction, hence at most two length bytes.
-            let cost = tx.len() as u64 + if tx.len() < 128 { 2 } else { 3 };
-            if cost > budget {
-                continue;
-            }
-            if apply(&machine.roles, &mut working, h, tx).is_some() {
-                budget -= cost;
-                remaining -= tx.len();
-                selected.push(tx);
-            }
-        }
-        Ok(selected)
+        self.proposal_height(height)?;
+        self.store
+            .machine
+            .select(height, max_tx_bytes, candidates)
+            .map_err(|_| Error::Block)
     }
 
     /// The engine validates its own block budget. ProcessProposal carries no max_tx_bytes.
