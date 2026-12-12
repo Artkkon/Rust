@@ -996,7 +996,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256>
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1008,16 +1008,27 @@ validator keys. The command accepts no existing engine home or DHAC path.
 
 Each engine generates a fresh identity. The node collects public keys and
 peer IDs, builds one genesis with unit voting power and reserves separate
-loopback endpoints. Peer exchange, UPnP and RPC are disabled. The ABCI
-sessions only allow publication of an empty first block. The validator
+loopback endpoints. Peer exchange, UPnP and RPC are disabled. The validator
 set changes on every run, so the resulting AppHash can also change.
+Without a transaction the run stops at the first empty block.
 
-After all five engines report a commit at height one, the supervisor stops
+With a signed synthetic DHAX replacement the supervisor first verifies
+the three role signatures, previous roster, epochs and validity at height
+two. It reads the file once before starting any engine. Each application
+receives the same bytes. PrepareProposal selects an empty first block
+and then the replacement within the engine's byte budget. ProcessProposal
+and FinalizeBlock require the exact planned transaction list at each
+height. This exercises an application-supplied proposal, without RPC
+submission or mempool propagation. No third block can be published.
+
+After all five engines report the target commit, the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
 five heads must agree on height, block ID and AppHash. The application hash
-must also match local execution of the empty block. The command reopens
+must also match local execution of the planned blocks. The command reopens
 all five stores against the common head before removing the temporary
-homes. It does not independently verify vote signatures, activate replicas
+homes. For a replacement, every reopened slot must match the reference at
+replica epoch two with the successor authority and reject a replay at
+height three. This does not independently verify vote signatures, activate replicas
 or reuse signing state. Forced termination of the parent may leave child
 processes or private temporary keys behind.
 
@@ -1030,7 +1041,7 @@ With DH_COMETBFT pointing to a trusted v0.38.27 executable, the focused
 tests build their own synthetic inputs and compute the local test digest.
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored managed_validators
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement
 ```
 
 ## Node-managed observer at genesis

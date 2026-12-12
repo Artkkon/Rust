@@ -83,6 +83,14 @@ struct Processed {
 }
 
 pub(super) fn answer(raw: &[u8], machine: &Machine<'_>) -> io::Result<Vec<u8>> {
+    answer_with_plan(raw, machine, None)
+}
+
+pub(super) fn answer_with_plan(
+    raw: &[u8],
+    machine: &Machine<'_>,
+    plan: Option<&[&[u8]]>,
+) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let req = Request::decode(raw).map_err(|_| invalid())?;
     if req.encode_to_vec() != raw {
@@ -99,8 +107,11 @@ pub(super) fn answer(raw: &[u8], machine: &Machine<'_>) -> io::Result<Vec<u8>> {
             }
             let txs: Vec<_> = p.txs.iter().take(MAX_TXS).map(Vec::as_slice).collect();
             let selected = machine
-                .select(p.height, p.budget, &txs)
+                .select(p.height, p.budget, plan.unwrap_or(&txs))
                 .map_err(|_| invalid())?;
+            if plan.is_some_and(|required| selected != required) {
+                return Err(invalid());
+            }
             Reply::Prepared(Prepared {
                 txs: selected.into_iter().map(<[u8]>::to_vec).collect(),
             })
@@ -116,7 +127,8 @@ pub(super) fn answer(raw: &[u8], machine: &Machine<'_>) -> io::Result<Vec<u8>> {
             }
             // One extra entry guarantees rejection rather than truncated acceptance.
             let txs: Vec<_> = p.txs.iter().take(MAX_TXS + 1).map(Vec::as_slice).collect();
-            let accept = u64::try_from(p.height).is_ok_and(|h| machine.accepts_proposal(h, &txs));
+            let accept = plan.is_none_or(|required| txs == required)
+                && u64::try_from(p.height).is_ok_and(|h| machine.accepts_proposal(h, &txs));
             Reply::Processed(Processed {
                 status: if accept { 1 } else { 2 },
             })

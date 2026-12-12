@@ -292,16 +292,40 @@ fn managed_validators_allow_only_one_empty_block() {
     let root = dir.path().join("lab");
     let store = create(&root);
     let initial = store.head();
-    let mut app = Session::empty_lab(store).unwrap();
+    let mut app = Session::validator_lab(store, None).unwrap();
     init(&mut app).unwrap();
     assert!(app.finalize_block(1, &[3; 32], &[&replacement()]).is_err());
     assert!(app.commit().is_err());
     drop(app);
     let store = Store::reopen(&root, &validators(), &[(pins(X), LABELS)], initial).unwrap();
-    let mut app = Session::empty_lab(store).unwrap();
+    let mut app = Session::validator_lab(store, None).unwrap();
     init(&mut app).unwrap();
     app.finalize_block(1, &[3; 32], &[]).unwrap();
     app.commit().unwrap();
     assert!(app.finalize_block(2, &[4; 32], &[]).is_err());
     assert!(app.commit().is_err());
+}
+
+#[test]
+fn managed_replacement_cannot_swap_or_omit_at_execution() {
+    let expected = replacement();
+    let mut other = request(X, 9);
+    other.first = 1;
+    let other = signed(other);
+    for block in [
+        vec![],
+        vec![other.as_slice()],
+        vec![expected.as_slice(), expected.as_slice()],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lab");
+        let mut app = Session::validator_lab(create(&root), Some(&expected)).unwrap();
+        init(&mut app).unwrap();
+        app.finalize_block(1, &[1; 32], &[]).unwrap();
+        app.commit().unwrap();
+        let before = fs::read(root.join("state.dhac")).unwrap();
+        assert!(app.finalize_block(2, &[2; 32], &block).is_err());
+        assert!(app.commit().is_err());
+        assert_eq!(fs::read(root.join("state.dhac")).unwrap(), before);
+    }
 }

@@ -94,8 +94,8 @@ impl<'a> Server<'a> {
             .map(drop)
     }
 
-    pub fn serve_empty_lab(self, stop: &AtomicBool) -> io::Result<super::Head> {
-        if !self.shared.lock().map_err(|_| invalid())?.app.empty_lab {
+    pub fn serve_validator_lab(self, stop: &AtomicBool) -> io::Result<super::Head> {
+        if self.shared.lock().map_err(|_| invalid())?.app.lab.is_none() {
             return Err(invalid());
         }
         self.serve_with_timeout(4, Duration::from_secs(35), Some(stop))
@@ -165,13 +165,14 @@ impl<'a> Server<'a> {
                     return Err(invalid());
                 }
             }
-            if state.app.empty_lab
-                && (!state.saw_info
-                    || state.app.durable.height != 1
+            if let Some(lab) = &state.app.lab {
+                if !state.saw_info
+                    || state.app.durable.height != lab.target()
                     || !matches!(state.app.phase, Phase::Ready)
-                    || state.app.store.verified_head()? != state.app.durable)
-            {
-                return Err(invalid());
+                    || state.app.store.verified_head()? != state.app.durable
+                {
+                    return Err(invalid());
+                }
             }
             Ok(state.app.durable)
         })
@@ -199,7 +200,7 @@ fn connection(
     // Never hand a pending block to a different connection. A failed
     // consensus write may already have published a checkpoint.
     let mut state = shared.lock().map_err(|_| invalid())?;
-    if (state.observer || state.app.empty_lab)
+    if (state.observer || state.app.lab.is_some())
         && result.as_ref().is_err_and(|e: &io::Error| {
             matches!(
                 e.kind(),
@@ -265,7 +266,7 @@ fn dispatch(
     if required == Some(Role::Consensus) && *state.consensus.get_or_insert(id) != id {
         return Err(invalid());
     }
-    let verify_disk = state.observer || state.app.empty_lab || state.app.expected.is_some();
+    let verify_disk = state.observer || state.app.lab.is_some() || state.app.expected.is_some();
     let app = &mut state.app;
     // A prepared block is private. Until Commit the prior image must remain on disk.
     if verify_disk {

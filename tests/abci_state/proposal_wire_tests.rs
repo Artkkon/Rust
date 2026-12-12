@@ -227,3 +227,48 @@ fn proposal_limit_is_separate_from_other_connections() {
         );
     }
 }
+
+#[test]
+fn managed_replacement_pins_proposal_and_obeys_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = [(pins(X), LABELS)];
+    let store = Store::create(&dir.path().join("lab"), &validators(), &entries).unwrap();
+    let expected = tx(6);
+    let mut app = Session::validator_lab(store, Some(&expected)).unwrap();
+    app.init_chain(b"dh-state", 1, &validators().map(|k| (k, 1)), &entries)
+        .unwrap();
+    assert!(selected(run(&app, prepare(vec![expected.clone()], 2048))).is_empty());
+    assert_eq!(run(&app, process(vec![expected.clone()])), REJECT);
+    app.finalize_block(1, &[1; 32], &[]).unwrap();
+    app.commit().unwrap();
+    let second = |mut c: Call| {
+        match &mut c {
+            Call::Prepare(p) => p.height = 2,
+            Call::Process(p) => p.height = 2,
+        }
+        c
+    };
+    let budget = expected.len() as i64 + 3;
+    let low = frame(second(prepare(vec![], budget - 1)));
+    let mut reply = Vec::new();
+    assert!(app
+        .respond_proposal(&mut low.as_slice(), &mut reply)
+        .is_err());
+    assert!(reply.is_empty());
+    assert_eq!(
+        selected(run(&app, second(prepare(vec![tx(9)], budget)))),
+        vec![expected.clone()]
+    );
+    for candidates in [
+        vec![],
+        vec![tx(9)],
+        vec![expected.clone(), expected.clone()],
+    ] {
+        assert_eq!(run(&app, second(process(candidates))), REJECT);
+    }
+    assert_eq!(run(&app, second(process(vec![expected.clone()]))), ACCEPT);
+    app.finalize_block(2, &[2; 32], &[&expected]).unwrap();
+    app.commit().unwrap();
+    assert_eq!(app.check_tx(&expected).unwrap(), 1);
+    assert!(app.finalize_block(3, &[3; 32], &[]).is_err());
+}

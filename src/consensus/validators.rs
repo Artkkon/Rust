@@ -1,11 +1,13 @@
-//! One empty block in five fresh, loopback-only CometBFT homes.
+//! An empty block and optional signed replacement in five fresh, loopback-only CometBFT homes.
 use super::{
     observer::{command, genesis, verify, Engine},
     Head, Machine, Store,
 };
 use crate::consensus::{
     machine::checkpoint::session::{server::Server, Session},
-    roles::Pins,
+    machine::Status,
+    roles::{Pins, Roles},
+    wire::{self, Action},
 };
 use std::{
     fs,
@@ -58,7 +60,7 @@ fn setup(exe: &Path, home: &Path, action: &str) -> io::Result<String> {
     Ok(output.trim_end().to_owned())
 }
 
-fn committed(home: &Path) -> io::Result<bool> {
+fn committed(home: &Path, target: &str) -> io::Result<bool> {
     let mut bytes = Vec::new();
     fs::File::open(home.join("engine.log"))?
         .take(262145)
@@ -68,9 +70,9 @@ fn committed(home: &Path) -> io::Result<bool> {
     }
     let text = String::from_utf8_lossy(&bytes);
     Ok(text.contains("This node is a validator")
-        && text.lines().any(|l| {
-            l.contains("committed state") && l.split_whitespace().any(|w| w == "height=1")
-        }))
+        && text
+            .lines()
+            .any(|l| l.contains("committed state") && l.split_whitespace().any(|w| w == target)))
 }
 
 pub(super) fn run(
@@ -78,16 +80,39 @@ pub(super) fn run(
     digest: Id,
     pins: Pins<'_>,
     labels: [Id; 5],
+    replacement: Option<&[u8]>,
 ) -> Result<Head, &'static str> {
+    if let Some(bytes) = replacement {
+        const BAD: &str = "invalid signed replacement for lab height 2";
+        let tx = wire::decode(bytes).map_err(|_| BAD)?;
+        if !matches!(tx.action, Action::Replace { .. })
+            || tx.previous.labels != labels
+            || tx.replica_epoch != 1
+            || tx.authorization_epoch != 1
+            || tx.key_epoch != 1
+            || !(tx.first..=tx.last).contains(&2)
+        {
+            return Err(BAD);
+        }
+        Roles::new(pins.clone())
+            .and_then(|r| r.verify_signatures(bytes))
+            .map_err(|_| BAD)?;
+    }
     verify(exe, digest)?;
     let root = tempfile::tempdir().map_err(|_| ERROR)?;
-    let result = network(exe, root.path(), pins, labels);
+    let result = network(exe, root.path(), pins, labels, replacement);
     root.close()
         .map_err(|_| "validator cleanup failed; keep temporary keys private")?;
     result.map_err(|_| ERROR)
 }
 
-fn network(exe: &Path, root: &Path, pins: Pins<'_>, labels: [Id; 5]) -> io::Result<Head> {
+fn network(
+    exe: &Path,
+    root: &Path,
+    pins: Pins<'_>,
+    labels: [Id; 5],
+    replacement: Option<&[u8]>,
+) -> io::Result<Head> {
     let homes: [PathBuf; 5] = std::array::from_fn(|i| root.join(format!("node{i}")));
     let mut keys = [[0; 32]; 5];
     let mut peers = Vec::new();
@@ -105,6 +130,7 @@ fn network(exe: &Path, root: &Path, pins: Pins<'_>, labels: [Id; 5]) -> io::Resu
         ports.push(port);
     }
     let chain = std::str::from_utf8(pins.chain).map_err(|_| fail())?;
+    let slot = pins.slot;
     let entries = vec![(pins, labels)];
     let mut reference = Machine::new(&keys, &entries).map_err(|_| fail())?;
     let initial: String = reference
@@ -114,10 +140,25 @@ fn network(exe: &Path, root: &Path, pins: Pins<'_>, labels: [Id; 5]) -> io::Resu
         .collect();
     let genesis = genesis(keys, chain, &initial);
     reference.execute(1, &[]).map_err(|_| fail())?;
+    let target = if let Some(tx) = replacement {
+        if reference.execute(2, &[tx]).map_err(|_| fail())? != [0] {
+            return Err(fail());
+        }
+        let result = reference.slot(&slot).ok_or_else(fail)?;
+        if result.replica_epoch != 2
+            || result.authority != entries[0].0.next
+            || !matches!(result.status, Status::Replaced(_))
+        {
+            return Err(fail());
+        }
+        "height=2"
+    } else {
+        "height=1"
+    };
     let mut servers = Vec::new();
     for (i, home) in homes.iter().enumerate() {
         let store = Store::create(&home.join("lab"), &keys, &entries)?;
-        let app = Session::empty_lab(store).map_err(|_| fail())?;
+        let app = Session::validator_lab(store, replacement).map_err(|_| fail())?;
         let server = Server::bind(app, entries.clone())?;
         let abci = server.address()?;
         let addr = ports[i].local_addr()?;
@@ -160,7 +201,7 @@ timeout_commit = "5s"
             drop(port);
             nodes.push(Engine(cmd.spawn()?, &stop));
             let cancel = &stop;
-            workers.push(scope.spawn(move || server.serve_empty_lab(cancel)));
+            workers.push(scope.spawn(move || server.serve_validator_lab(cancel)));
         }
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
@@ -172,7 +213,7 @@ timeout_commit = "5s"
                 if node.0.try_wait()?.is_some() {
                     return Err(fail());
                 }
-                done &= committed(home)?;
+                done &= committed(home, target)?;
             }
             if done {
                 break;
@@ -191,7 +232,10 @@ timeout_commit = "5s"
     })?;
     for home in &homes {
         let store = Store::reopen(&home.join("lab"), &keys, &entries, head)?;
-        if store.verified_head()? != head {
+        if store.verified_head()? != head
+            || store.view().slot(&slot) != reference.slot(&slot)
+            || replacement.is_some_and(|tx| store.view().accepts_proposal(3, &[tx]))
+        {
             return Err(fail());
         }
     }

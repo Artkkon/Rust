@@ -35,12 +35,35 @@ enum Phase {
     Halted,
 }
 
+// The disposable lab proposes an empty genesis block, optionally followed
+// by exactly one externally signed replacement at height two.
+struct Lab {
+    replacement: Option<Vec<u8>>,
+}
+
+impl Lab {
+    fn target(&self) -> u64 {
+        if self.replacement.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+    fn block(&self, h: i64) -> Result<Option<&[u8]>, Error> {
+        match h {
+            1 => Ok(None),
+            2 if self.replacement.is_some() => Ok(self.replacement.as_deref()),
+            _ => Err(Error::Block),
+        }
+    }
+}
+
 pub struct Session<'a> {
     store: Store<'a>,
     durable: Head,
     phase: Phase,
     expected: Option<Head>,
-    empty_lab: bool,
+    lab: Option<Lab>,
 }
 
 impl<'a> Session<'a> {
@@ -56,17 +79,27 @@ impl<'a> Session<'a> {
             durable,
             phase,
             expected: None,
-            empty_lab: false,
+            lab: None,
         }
     }
 
     /// Disposable five-process run. Only the engine knows the new block ID.
-    pub fn empty_lab(store: Store<'a>) -> Result<Self, Error> {
+    pub fn validator_lab(store: Store<'a>, replacement: Option<&[u8]>) -> Result<Self, Error> {
         let mut app = Self::new(store);
         if app.durable.height != 0 {
             return Err(Error::Order);
         }
-        app.empty_lab = true;
+        if let Some(tx) = replacement {
+            if !matches!(
+                wire::decode(tx).map_err(|_| Error::Block)?.action,
+                wire::Action::Replace { .. }
+            ) {
+                return Err(Error::Block);
+            }
+        }
+        app.lab = Some(Lab {
+            replacement: replacement.map(<[u8]>::to_vec),
+        });
         Ok(app)
     }
 
@@ -148,8 +181,10 @@ impl<'a> Session<'a> {
         if !matches!(self.begin()?, Phase::Ready) {
             return Err(Error::Order);
         }
-        if self.empty_lab && (height != 1 || !txs.is_empty()) {
-            return Err(Error::Block);
+        if let Some(lab) = &self.lab {
+            if lab.block(height)?.as_slice() != txs {
+                return Err(Error::Block);
+            }
         }
         let block: Id = hash.try_into().map_err(|_| Error::Block)?;
         if block == [0; 32] || block == self.durable.block {
@@ -165,6 +200,9 @@ impl<'a> Session<'a> {
             .map_err(|_| Error::Block)?;
         self.store.block = block;
         let app_hash = self.store.machine.app_hash();
+        if self.lab.is_some() && codes.iter().any(|&code| code != 0) {
+            return Err(Error::Block);
+        }
         if let Some(expected) = self.expected {
             if self.store.head() != expected || codes.iter().any(|&code| code != 0) {
                 return Err(Error::Block);
@@ -288,6 +326,15 @@ impl Session<'_> {
         if !matches!(self.phase, Phase::Ready) {
             return Err(invalid());
         }
-        output.write_all(&proposal_wire::answer(&raw, self.store.view())?)
+        let machine = self.store.view();
+        let reply = if let Some(lab) = &self.lab {
+            let tx = lab
+                .block(self.durable.height as i64 + 1)
+                .map_err(|_| invalid())?;
+            proposal_wire::answer_with_plan(&raw, machine, Some(tx.as_slice()))?
+        } else {
+            proposal_wire::answer(&raw, machine)?
+        };
+        output.write_all(&reply)
     }
 }

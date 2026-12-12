@@ -7,6 +7,9 @@ use std::{
 };
 
 fn lab(root: &Path, exe: &Path, hash: &str) -> Output {
+    run(root, exe, hash, false)
+}
+fn run(root: &Path, exe: &Path, hash: &str, signed: bool) -> Output {
     let temp = root.join("private-temp");
     fs::create_dir_all(&temp).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_rust"))
@@ -22,6 +25,7 @@ fn lab(root: &Path, exe: &Path, hash: &str) -> Output {
         ])
         .arg(exe)
         .arg(hash)
+        .args(signed.then_some("tx"))
         .output()
         .unwrap();
     assert!(fs::read_dir(temp).unwrap().next().is_none());
@@ -84,4 +88,43 @@ fn five_processes_commit_reopen_and_exit() {
         .unwrap();
     assert_eq!(hash.len(), 64);
     assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[test]
+fn managed_replacement_rejects_bad_signatures_actions_and_windows_before_spawn() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let mut damaged = fs::read(root.join("tx")).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    let pins = crate::fixture();
+    let mut expired = crate::unsigned(&pins, true);
+    expired.last = 1;
+    for bytes in [
+        damaged,
+        crate::signed(crate::unsigned(&pins, false)),
+        crate::signed(expired),
+    ] {
+        fs::write(root.join("tx"), bytes).unwrap();
+        let out = run(root, Path::new("absent"), &"00".repeat(32), true);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid signed replacement"));
+    }
+}
+
+#[test]
+#[ignore = "requires DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn managed_replacement_commits_on_all_five_and_rejects_replay() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let before = fs::read(root.join("tx")).unwrap();
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let out = run(root, &exe, &digest(&exe), true);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("DHAC lab five-validators-reopened height=2 AppHash="));
+    assert_eq!(fs::read(root.join("tx")).unwrap(), before);
 }
