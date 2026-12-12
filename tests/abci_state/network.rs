@@ -43,6 +43,12 @@ fn network_restore_quorum() {
     run(Scenario::Restore);
 }
 
+#[test]
+#[ignore = "requires Go on PATH, DH_COMETBFT and DH_DHRE_EXPORT pointing to trusted lab binaries"]
+fn network_engine_summary() {
+    run(Scenario::Export);
+}
+
 fn finish_worker(worker: thread::ScopedJoinHandle<'_, std::io::Result<()>>) {
     if let Err(e) = worker.join().unwrap() {
         assert!(
@@ -58,6 +64,7 @@ fn finish_worker(worker: thread::ScopedJoinHandle<'_, std::io::Result<()>>) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Empty,
+    Export,
     Replace,
     CancelAfterStop,
     QuorumLoss,
@@ -119,7 +126,7 @@ fn run(scenario: Scenario) {
     let offline = active < 5;
     let signed = match scenario {
         Scenario::Empty => None,
-        Scenario::Replace => Some(crate::request(X, 6)),
+        Scenario::Replace | Scenario::Export => Some(crate::request(X, 6)),
         Scenario::CancelAfterStop | Scenario::QuorumLoss | Scenario::Restore => {
             Some(crate::request(Y, 9))
         }
@@ -427,6 +434,26 @@ timeout_commit = "{interval}"
         };
         let reopened = Store::reopen(&home.join("lab"), &keys, &entries, head).unwrap();
         assert_eq!(reopened.head(), head);
+    }
+    if scenario == Scenario::Export {
+        let exporter =
+            fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").expect("set DH_DHRE_EXPORT"))
+                .unwrap();
+        let tip = hex(&head.unwrap().block).to_ascii_lowercase();
+        let hash = hex(&app_hash).to_ascii_lowercase();
+        let expected = format!("DHRE1\nbase=1\nstored=2\ntip={tip}\nstate-height=2\nstate-block={tip}\nstate-apphash={hash}\nresponse=2,{hash}\n");
+        for home in &homes {
+            let out = std::process::Command::new(&exporter)
+                .arg(home.join("data"))
+                .arg("dh-state")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+        }
+        println!(
+            "PASS: all five stopped engine summaries match independently reopened checkpoints"
+        );
     }
     dir.close().unwrap();
     if restore {

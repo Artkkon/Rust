@@ -659,6 +659,47 @@ Run `cargo test --locked --offline --test abci_auth --test abci_state dhac_recon
 Run the admission and one-block CLI tests together with
 `cargo test --locked --offline --test abci_auth --test abci_state -- abci_admission abci_server`.
 
+### Export a stopped engine summary
+
+The optional [Go helper](../tools/dhre-export/main.go) targets the
+CometBFT v0.38.27 GoLevelDB layout. It uses a separate module with
+Go 1.25 or newer. The Rust node does not invoke it automatically.
+Build from the repository root in PowerShell with a trusted Go toolchain.
+
+```powershell
+$env:DH_DHRE_EXPORT = Join-Path $env:TEMP ("dhre-" + [guid]::NewGuid() + ".exe")
+go -C tools/dhre-export test -mod=readonly ./...
+go -C tools/dhre-export build -mod=readonly -o $env:DH_DHRE_EXPORT .
+```
+
+Use a trusted private directory from a stopped, disposable lab node.
+Keep the engine stopped throughout export. Pass the data directory
+containing both blockstore.db and state.db, plus the independently known
+chain ID. Use a fresh output path outside the data directory. For example,
+with the lab data directory in $data and output path in $summary:
+
+```powershell
+$lines = & $env:DH_DHRE_EXPORT $data dh-state
+if ($LASTEXITCODE -ne 0) { throw "Engine export failed" }
+[IO.File]::WriteAllLines($summary, [string[]]$lines, [Text.UTF8Encoding]::new($false))
+```
+
+The exporter opens existing stores read-only, checks the tip header hash
+and matches the engine state to that tip or its direct predecessor.
+A retained result at the previous state height produces response=none
+when the tip is one block ahead. Only a response for the tip can supply
+its AppHash. The summary contains no transactions or keys. It does not
+verify signatures, block parts, quorum, freshness or the authenticity of
+the source directory. Keep both application pins independent of this file.
+
+The opt-in test below uses five fresh engines on one host. Set DH_COMETBFT
+to the trusted executable as in the validator lab. The test stops all
+engines and checks each export against independently reopened DHAC state.
+
+```powershell
+cargo test --locked --offline --test abci_state network_engine_summary -- --ignored --nocapture
+```
+
 ### Restart a one-block session
 
 ```text
