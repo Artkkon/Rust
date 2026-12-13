@@ -277,3 +277,82 @@ fn managed_catch_up_receives_missing_cancellation_from_peers() {
         .unwrap()
         .starts_with("DHAC lab node4-caught-up-five-cancelled height=2 AppHash="));
 }
+
+fn stale_cancel(root: &Path) {
+    let pins = crate::fixture();
+    let mut candidate = crate::unsigned(&pins, false);
+    candidate.operation = [44; 32];
+    candidate.first = 3;
+    candidate.last = 3;
+    fs::write(root.join("probe"), crate::signed(candidate)).unwrap();
+}
+
+#[test]
+#[ignore = "requires DH_COMETBFT pointing to a trusted v0.38.27 binary"]
+fn managed_rejoin_replace_recovers_authority_and_rejects_stale_cancel() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    stale_cancel(root);
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let out = launch(
+        root,
+        &exe,
+        &digest(&exe),
+        &["--catch-up-replace", "tx", "probe"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let hash = stdout
+        .trim_end()
+        .strip_prefix(
+            "DHAC lab node4-caught-up-five-replaced-stale-cancel-rejected height=2 AppHash=",
+        )
+        .unwrap();
+    let hash = hash.strip_suffix(". No activation.").unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[test]
+fn managed_rejoin_replace_requires_two_independently_valid_operations() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    stale_cancel(root);
+    let pins = crate::fixture();
+    let mut invalid = fs::read(root.join("probe")).unwrap();
+    *invalid.last_mut().unwrap() ^= 1;
+    let mut expired = crate::unsigned(&pins, false);
+    expired.last = 2;
+    let mut short = crate::unsigned(&pins, true);
+    short.last = 2;
+    let tx = fs::read(root.join("tx")).unwrap();
+    let probe = fs::read(root.join("probe")).unwrap();
+    let check = |replacement: &[u8], cancellation: &[u8], reason: &str| {
+        fs::write(root.join("tx"), replacement).unwrap();
+        fs::write(root.join("probe"), cancellation).unwrap();
+        let out = launch(
+            root,
+            Path::new("absent"),
+            &"00".repeat(32),
+            &["--catch-up-replace", "tx", "probe"],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    };
+    check(&probe, &tx, "invalid signed replacement");
+    for bad in [&invalid, &tx, &crate::signed(expired)] {
+        check(&tx, bad, "invalid signed cancellation probe");
+    }
+    check(
+        &tx,
+        &crate::signed(crate::unsigned(&pins, false)),
+        "distinct probe ID",
+    );
+    check(&crate::signed(short), &probe, "remain valid at height 3");
+}

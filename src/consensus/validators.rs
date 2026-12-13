@@ -83,6 +83,10 @@ pub(super) enum Fifth {
 pub(super) enum Plan {
     Empty,
     Replace(Vec<u8>),
+    RejoinReplace {
+        bytes: Vec<u8>,
+        cancellation: Vec<u8>,
+    },
     Cancel {
         bytes: Vec<u8>,
         fifth: Fifth,
@@ -94,13 +98,16 @@ impl Plan {
     fn operation(&self) -> Option<&[u8]> {
         match self {
             Self::Empty => None,
-            Self::Replace(bytes) | Self::Cancel { bytes, .. } => Some(bytes),
+            Self::Replace(bytes)
+            | Self::RejoinReplace { bytes, .. }
+            | Self::Cancel { bytes, .. } => Some(bytes),
         }
     }
 
     fn probe(&self) -> Option<&[u8]> {
         match self {
             Self::Cancel { probe, .. } => probe.as_deref(),
+            Self::RejoinReplace { cancellation, .. } => Some(cancellation),
             _ => None,
         }
     }
@@ -131,6 +138,29 @@ impl Plan {
                 2,
                 "invalid signed replacement for lab height 2",
             ),
+            Self::RejoinReplace {
+                bytes,
+                cancellation,
+            } => {
+                check(
+                    bytes,
+                    false,
+                    2,
+                    "invalid signed replacement for lab height 2",
+                )?;
+                check(
+                    cancellation,
+                    true,
+                    3,
+                    "invalid signed cancellation probe for lab height 3",
+                )?;
+                let replacement = wire::decode(bytes).map_err(|_| ERROR)?;
+                let probe = wire::decode(cancellation).map_err(|_| ERROR)?;
+                if replacement.last < 3 || replacement.operation == probe.operation {
+                    return Err("replacement must remain valid at height 3 with distinct probe ID");
+                }
+                Ok(())
+            }
             Self::Cancel { bytes, probe, .. } => {
                 check(
                     bytes,
@@ -206,10 +236,11 @@ fn network(
     let first_slot = reference.slot(&slot);
     let rejoin = matches!(
         plan,
-        Plan::Cancel {
-            fifth: Fifth::Rejoin,
-            ..
-        }
+        Plan::RejoinReplace { .. }
+            | Plan::Cancel {
+                fifth: Fifth::Rejoin,
+                ..
+            }
     );
     let offline = rejoin
         || matches!(
@@ -228,6 +259,11 @@ fn network(
         for h in 1..=2 {
             control.execute(h, &[]).map_err(|_| fail())?;
         }
+        if matches!(plan, Plan::RejoinReplace { .. })
+            && !control.accepts_proposal(3, &[plan.operation().ok_or_else(fail)?])
+        {
+            return Err(fail());
+        }
         if !control.accepts_proposal(3, &[probe]) {
             return Err(fail());
         }
@@ -237,9 +273,15 @@ fn network(
             return Err(fail());
         }
         let result = reference.slot(&slot).ok_or_else(fail)?;
-        let operation = wire::decode(tx).map_err(|_| fail())?.operation;
+        let signed = wire::decode(tx).map_err(|_| fail())?;
+        let operation = signed.operation;
+        if let Action::Replace { next, .. } = signed.action {
+            if result.labels != next.labels || result.key_epoch != signed.key_epoch {
+                return Err(fail());
+            }
+        }
         match plan {
-            Plan::Replace(_)
+            Plan::Replace(_) | Plan::RejoinReplace { .. }
                 if result.replica_epoch == 2
                     && result.authorization_epoch == 1
                     && result.authority == entries[0].0.next

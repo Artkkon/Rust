@@ -996,7 +996,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1066,6 +1066,22 @@ All five stores must reopen at that head with the terminal slot and reject
 replay and any supplied probe. This covers a single missing block on
 loopback. It does not cover snapshot sync or a physical host outage.
 
+Use `--catch-up-replace` for the complementary case. The four online
+validators commit a signed replacement at height two. The fifth starts
+again with its original keys, first checkpoint and engine state. It gets
+the same second-head pins as in the cancellation experiment, without
+the transaction plan. Each reopened checkpoint must match the new roster,
+successor authority, operation ID and replica epoch two. The validator
+set itself stays fixed.
+
+This mode requires a separate signed cancellation against the old roster
+with a different operation ID. Both the replacement and cancellation must
+be valid individually at height three on a control machine that executed
+two empty blocks. The replacement must also be valid at height two. All
+five reopened stores must reject both the replay and stale cancellation
+at height three. Neither probe commits a third block. No workload is copied
+and no writer is activated.
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1079,7 +1095,7 @@ or reuse signing state. Forced termination of the parent may leave child
 processes or private temporary keys behind.
 
 The setup commands have individual ten-second limits. The supervisor
-allows 45 seconds for progress after starting the engines. Connection
+allows 65 seconds for catch-up modes and 45 seconds otherwise. Connection
 timeouts and cleanup are separate. A failed run cannot resume from these
 temporary homes. Use a fresh run for a new experiment.
 
@@ -1087,7 +1103,7 @@ With DH_COMETBFT pointing to a trusted v0.38.27 executable, the focused
 tests build their own synthetic inputs and compute the local test digest.
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace
 ```
 
 ## Node-managed observer at genesis
