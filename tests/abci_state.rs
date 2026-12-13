@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #[path = "abci_state/checkpoint_tests.rs"]
 mod checkpoint_tests;
+#[path = "abci_state/freshness_model.rs"]
+mod freshness_model;
 #[path = "abci_state/hash_tests.rs"]
 mod hash_tests;
 #[path = "abci_state/info_tests.rs"]

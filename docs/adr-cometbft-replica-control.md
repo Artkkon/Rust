@@ -93,6 +93,12 @@ a bounded three-node stall observation, then restart and catch-up.
 It does not prove Byzantine safety, partition behavior, independent
 failure domains, crash-atomicity of a DH application or production trust.
 
+## Proposed recovery experiment
+
+The [recovery freshness model](replica-recovery-freshness-model.md)
+studies a separate observation quorum for offline recovery. It leaves
+the accepted decision, validator voting and DHA1 requirements unchanged.
+
 ## Later integration gates
 
 1. Confirm the isolated engine experiment on Windows and Linux.
