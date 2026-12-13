@@ -1,7 +1,10 @@
 //! Disposable process boundary for the synthetic five-observer lab.
 #[path = "observer_noise.rs"]
 mod noise;
-use super::observer_fixture;
+use super::{
+    observer_fixture,
+    observer_keys::{self, Keys, Wraps},
+};
 use crate::freshness::{Decision, Observer};
 use std::{
     fs,
@@ -38,8 +41,9 @@ fn worker(slot: u8) {
     // Trusted provisioning data precedes the independently signed query.
     let mut setup = [0; 173];
     input.read_exact(&mut setup).unwrap();
-    let (trust, head) = observer_fixture(&setup[..172]);
-    let key = crate::key(81 + slot);
+    let (identity, signing, client_pin) = observer_keys::receive(slot as usize, &mut input);
+    let (trust, head) = observer_fixture(&setup[..172], &signing);
+    let key = identity.signing;
     let observer = match setup[172] {
         0 => Observer::create(Path::new("state"), &trust, &key, head),
         1 | 3 | 4 | 6 | 7 | 8 | 9 => Observer::reopen(Path::new("state"), &trust, &key),
@@ -66,7 +70,13 @@ fn worker(slot: u8) {
         .unwrap();
     let mut first = [0; noise::HELLO];
     stream.read_exact(&mut first).unwrap();
-    let Some((mut session, second)) = noise::respond(slot, &setup[36..68], &first) else {
+    let Some((mut session, second)) = noise::respond(
+        slot,
+        &setup[36..68],
+        &first,
+        &identity.transport,
+        &client_pin,
+    ) else {
         return;
     };
     stream.write_all(&second).unwrap();
@@ -132,6 +142,7 @@ impl Drop for Workers {
 }
 
 pub(super) fn collect(
+    identities: &Keys,
     root: &Path,
     original: &[u8],
     round: Round,
@@ -176,6 +187,7 @@ pub(super) fn collect(
                 _ => 1,
             }])
             .unwrap();
+        identities.provision(slot, input);
     }
     for (slot, child) in workers.0.iter_mut().enumerate() {
         while !dir(slot).join("exchange/ready").is_dir() {
@@ -209,7 +221,12 @@ pub(super) fn collect(
         stream
             .set_write_timeout(Some(cutoff.checked_duration_since(Instant::now()).unwrap()))
             .unwrap();
-        let (handshake, first) = noise::start(slot as u8, &original[36..68]);
+        let (handshake, first) = noise::start(
+            slot as u8,
+            &original[36..68],
+            &identities.client.transport,
+            &identities.transport[slot],
+        );
         stream.write_all(&first).unwrap();
         stream.set_nonblocking(true).unwrap();
         streams.push(Some((stream, Vec::new(), Some(handshake), None)));
@@ -347,12 +364,14 @@ fn observer_process_quorum() {
     let root = tempfile::tempdir().unwrap();
     let mut fixture = [1; 172];
     fixture[140..].fill(2);
-    let (trust, head) = observer_fixture(&fixture);
-    let client = crate::key(80);
+    let identities = Keys::create(root.path(), Wraps::fresh()).unwrap();
+    let (trust, head) = observer_fixture(&fixture, &identities.signing);
+    let client = &identities.client.signing;
     let storage = trust
-        .begin_storage(&client, head, Duration::from_secs(30))
+        .begin_storage(client, head, Duration::from_secs(30))
         .unwrap();
     let receipts = collect(
+        &identities,
         root.path(),
         &fixture,
         Round::Bootstrap,
@@ -361,8 +380,15 @@ fn observer_process_quorum() {
     );
     storage.finish(&receipts).unwrap();
     for missing in [&[0u8][..], &[1], &[2], &[3], &[4], &[0, 4], &[]] {
-        let read = trust.begin(&client, head, Duration::from_secs(30)).unwrap();
-        let frames = collect(root.path(), &fixture, Round::Read, missing, read.query());
+        let read = trust.begin(client, head, Duration::from_secs(30)).unwrap();
+        let frames = collect(
+            &identities,
+            root.path(),
+            &fixture,
+            Round::Read,
+            missing,
+            read.query(),
+        );
         assert_eq!(frames.len(), 5 - missing.len());
         assert_eq!(
             read.finish(&frames),
@@ -385,8 +411,15 @@ fn observer_process_quorum() {
         (Round::SlowFourth, &[1][..], Decision::Confirmed),
         (Round::Read, &[][..], Decision::Confirmed),
     ] {
-        let read = trust.begin(&client, head, Duration::from_secs(30)).unwrap();
-        let frames = collect(root.path(), &fixture, round, missing, read.query());
+        let read = trust.begin(client, head, Duration::from_secs(30)).unwrap();
+        let frames = collect(
+            &identities,
+            root.path(),
+            &fixture,
+            round,
+            missing,
+            read.query(),
+        );
         assert_eq!(read.finish(&frames), expected);
     }
 }

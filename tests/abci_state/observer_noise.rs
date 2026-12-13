@@ -1,28 +1,20 @@
-//! Test-only Noise KK. These deterministic fixtures are public, not credentials.
-use sha2::{Digest, Sha256};
+//! Test-only Noise KK with independent local credentials.
 use snow::{Builder, HandshakeState, TransportState};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub(super) const HELLO: usize = 48;
 pub(super) const QUERY: usize = 232 + 16;
 pub(super) const REPLY: usize = 201 + 16;
-const CLIENT: u8 = 5;
-
-fn fixture(id: u8) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(b"DecentralHost/RecoveryLab/test-only/noise-key/v1")
-        .chain_update([id])
-        .finalize()
-        .into()
-}
-
 // No keys or algorithm choices come from the peer.
-fn handshake(slot: u8, roster: &[u8], initiator: bool, local: u8) -> HandshakeState {
+fn handshake(
+    slot: u8,
+    roster: &[u8],
+    initiator: bool,
+    local: &StaticSecret,
+    pin: &[u8; 32],
+) -> HandshakeState {
     assert!(slot < 5);
     assert_eq!(roster.len(), 32);
-    let remote = if initiator { slot } else { CLIENT };
-    let pin = PublicKey::from(&StaticSecret::from(fixture(remote)));
-    let secret = fixture(local);
     let prologue = [
         b"DecentralHost/RecoveryLab/observer/v1\0".as_slice(),
         roster,
@@ -31,8 +23,8 @@ fn handshake(slot: u8, roster: &[u8], initiator: bool, local: u8) -> HandshakeSt
     .concat();
     let builder = Builder::new("Noise_KK_25519_ChaChaPoly_SHA256".parse().unwrap())
         .prologue(&prologue)
-        .local_private_key(&secret)
-        .remote_public_key(pin.as_bytes());
+        .local_private_key(local.as_bytes())
+        .remote_public_key(pin);
     if initiator {
         builder.build_initiator()
     } else {
@@ -47,8 +39,13 @@ fn hello(state: &mut HandshakeState) -> [u8; HELLO] {
     buf
 }
 
-pub(super) fn start(slot: u8, roster: &[u8]) -> (HandshakeState, [u8; HELLO]) {
-    let mut state = handshake(slot, roster, true, CLIENT);
+pub(super) fn start(
+    slot: u8,
+    roster: &[u8],
+    local: &StaticSecret,
+    pin: &[u8; 32],
+) -> (HandshakeState, [u8; HELLO]) {
+    let mut state = handshake(slot, roster, true, local, pin);
     let first = hello(&mut state);
     (state, first)
 }
@@ -57,8 +54,10 @@ pub(super) fn respond(
     slot: u8,
     roster: &[u8],
     first: &[u8; HELLO],
+    local: &StaticSecret,
+    pin: &[u8; 32],
 ) -> Option<(TransportState, [u8; HELLO])> {
-    let mut state = handshake(slot, roster, false, slot);
+    let mut state = handshake(slot, roster, false, local, pin);
     state.read_message(first, &mut []).ok()?;
     let second = hello(&mut state);
     Some((state.into_transport_mode().ok()?, second))
@@ -93,10 +92,17 @@ pub(super) fn open(session: &mut TransportState, frame: &[u8], expected: usize) 
 #[test]
 fn rejects_unpinned_keys_wrong_context_and_forged_response() {
     let roster = [7; 32];
-    let mut alien = handshake(0, &roster, true, 6);
+    let client_key = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let server_key = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let wrong = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let cp = PublicKey::from(&client_key).to_bytes();
+    let sp = PublicKey::from(&server_key).to_bytes();
+    let respond =
+        |slot, r: &[u8], first: &[u8; HELLO]| self::respond(slot, r, first, &server_key, &cp);
+    let mut alien = handshake(0, &roster, true, &wrong, &sp);
     assert!(respond(0, &roster, &hello(&mut alien)).is_none());
-    let (client, first) = start(0, &roster);
-    let mut fake_server = handshake(0, &roster, false, 6);
+    let (client, first) = start(0, &roster, &client_key, &sp);
+    let mut fake_server = handshake(0, &roster, false, &wrong, &cp);
     assert!(fake_server.read_message(&first, &mut []).is_err());
     assert!(respond(1, &roster, &first).is_none());
     assert!(respond(0, &[8; 32], &first).is_none());
@@ -107,9 +113,12 @@ fn rejects_unpinned_keys_wrong_context_and_forged_response() {
 
 #[test]
 fn encrypted_frames_are_bound_to_session_direction_and_counter() {
+    let ck = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
     let pair = || {
-        let (client, first) = start(1, &[3; 32]);
-        let (server, second) = respond(1, &[3; 32], &first).unwrap();
+        let (client, first) = start(1, &[3; 32], &ck, PublicKey::from(&sk).as_bytes());
+        let (server, second) =
+            respond(1, &[3; 32], &first, &sk, PublicKey::from(&ck).as_bytes()).unwrap();
         (finish(client, &second).unwrap(), server)
     };
     let (mut client, mut server) = pair();

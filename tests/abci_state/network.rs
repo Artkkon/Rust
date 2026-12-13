@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "observer_keys.rs"]
+mod observer_keys;
+use observer_keys::{Keys, Wraps};
 #[path = "observer_process.rs"]
 mod observer_process;
 use observer_process::{collect, Round};
@@ -122,6 +125,7 @@ fn run(scenario: Scenario) {
     let stall = scenario == Scenario::QuorumLoss;
     let restore = scenario == Scenario::Restore;
     let history = scenario == Scenario::History;
+    let wraps = history.then(|| Wraps::receive(std::io::stdin().lock()));
     let target = if restore { 3 } else { 2 };
     let target_field = format!("height={target}");
     let active = match scenario {
@@ -521,16 +525,18 @@ timeout_commit = "{interval}"
             .unwrap();
         assert!(saved.status.success(), "{saved:?}");
         let original = fs::read("anchor/head.bin").unwrap();
-        let (trust, head) = observer_fixture(&original);
+        let identities = Keys::create(std::path::Path::new("."), wraps.unwrap()).unwrap();
+        let (trust, head) = observer_fixture(&original, &identities.signing);
         assert!(
             head.block == second.block
                 && head.app == second.app_hash
                 && head.successor == tip.block
         );
         let round = trust
-            .begin_storage(&crate::key(80), head, Duration::from_secs(60))
+            .begin_storage(&identities.client.signing, head, Duration::from_secs(60))
             .unwrap();
         let receipts = collect(
+            &identities,
             std::path::Path::new("."),
             &original,
             Round::Bootstrap,
@@ -542,8 +548,9 @@ timeout_commit = "{interval}"
         fs::write("storage-pin", hex(&archive.archive_digest())).unwrap();
         let mut config = b"DHO1".to_vec();
         config.extend(1u64.to_be_bytes());
-        for i in 80..=85 {
-            config.extend(crate::public(i));
+        config.extend(identities.signing[5]);
+        for key in &identities.signing[..5] {
+            config.extend(key);
         }
         fs::write("observers", config).unwrap();
         fs::rename(dir.keep(), "engines").unwrap();
@@ -624,15 +631,18 @@ timeout_commit = "{interval}"
 }
 
 // The original DHA1 comes from the trusted run before fault injection.
-fn observer_fixture(record: &[u8]) -> (crate::freshness::Trust, crate::freshness::Observation) {
+fn observer_fixture(
+    record: &[u8],
+    signing: &[Id; 6],
+) -> (crate::freshness::Trust, crate::freshness::Observation) {
     use sha2::{Digest, Sha256};
     let trust = crate::freshness::Trust::new(
         Sha256::digest(b"dh-state").into(),
         pins(X).group,
         1,
         record[36..68].try_into().unwrap(),
-        crate::public(80),
-        [81, 82, 83, 84, 85].map(crate::public),
+        signing[5],
+        signing[..5].try_into().unwrap(),
     )
     .unwrap();
     let head = crate::freshness::Observation {
@@ -663,7 +673,11 @@ fn network_supervisor_history() {
     let root = dir.path();
     let helper = fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").unwrap()).unwrap();
     let digest = format!("{:x}", Sha256::digest(fs::read(&helper).unwrap()));
-    let child = Command::new(std::env::current_exe().unwrap())
+    let wraps = Wraps::fresh();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .current_dir(root)
         .env(CHILD, root)
         .env("DH_DHRE_EXPORT", &helper)
@@ -673,8 +687,10 @@ fn network_supervisor_history() {
             "--exact",
             "observer::validator_lab::network::network_supervisor_history",
         ])
-        .output()
+        .spawn()
         .unwrap();
+    wraps.send(child.stdin.take().unwrap());
+    let child = child.wait_with_output().unwrap();
     assert_eq!(child.status.code(), Some(89), "{child:?}");
     let heads = fs::read_to_string(root.join("heads")).unwrap();
     let args = heads.split_whitespace().collect::<Vec<_>>();
@@ -691,7 +707,8 @@ fn network_supervisor_history() {
         io::{BufRead, BufReader, Write},
         process::Stdio,
     };
-    let (trust, head) = observer_fixture(&original);
+    let identities = Keys::reopen(root, wraps).unwrap();
+    let (trust, head) = observer_fixture(&original, &identities.signing);
     let pin = fs::read_to_string(root.join("storage-pin")).unwrap();
     let later = Observation {
         height: 3,
@@ -702,7 +719,7 @@ fn network_supervisor_history() {
     Observer::create(
         &root.join("observer4/later"),
         &trust,
-        &crate::key(85),
+        &identities.observer(root, 4).signing,
         later,
     )
     .unwrap();
@@ -762,7 +779,7 @@ fn network_supervisor_history() {
             assert_eq!(raw.len(), 64);
             let nonce =
                 std::array::from_fn(|i| u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).unwrap());
-            let query = trust.sign_read(&crate::key(80), head, nonce);
+            let query = trust.sign_read(&identities.client.signing, head, nonce);
             let mut batch = query.clone();
             match mode.get() {
                 ReadMode::Replay => batch = captured.borrow().clone(),
@@ -781,7 +798,7 @@ fn network_supervisor_history() {
                         ReadMode::Veto => (Round::Veto, &[]),
                         _ => (Round::Read, &[]),
                     };
-                    let replies = collect(root, &original, round, missing, &query);
+                    let replies = collect(&identities, root, &original, round, missing, &query);
                     let expected = match m {
                         ReadMode::StallOne | ReadMode::CutReply => 4,
                         ReadMode::StallTwo

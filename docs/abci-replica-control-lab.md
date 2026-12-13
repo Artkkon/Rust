@@ -823,9 +823,36 @@ rounds reopen the same stores and must reacquire their locks.
 Truncation here uses orderly TCP half-close, without simulating a reset.
 The transport tests exercise wrong client and observer keys, changed
 roster and slot, handshake tampering, ciphertext modification and replay
-within and across sessions. All deterministic test secrets can be
-reconstructed from source. Keep this synthetic fixture on loopback.
-It provides no independent key custody or real-machine provisioning.
+within and across sessions. Keep this fixture on loopback.
+
+#### Per-run observer identities
+
+The [key store](../tests/abci_state/observer_keys.rs) generates fresh
+Ed25519 signing seeds and X25519 transport secrets from OS randomness
+for slots 0 through 4 and client 5. Each role has a separate random
+256-bit wrapping key. The controller retains all six in memory and
+passes them to the trusted history setup child via stdin. Each worker
+gets only its own wrapping key and public pins on a separate inherited
+pipe. The recovery CLI receives no secrets. DHO1 contains the client
+signing public key first, then the five observer signing public keys.
+Noise pins come from the authenticated identities, never from TCP.
+
+Each 97-byte DHK1 file holds magic (4), slot (1), random nonce (12),
+ciphertext (64) and authentication tag (16). ChaCha20-Poly1305 binds
+the domain, magic and slot to the encrypted signing seed and transport
+secret. Creation uses a synced temporary file and no-clobber publication.
+Reopening is strict and never creates missing identities. The parent
+reopens the same files after the setup child exits at the third write.
+Losing the controller's wrapping keys requires a fresh disposable run.
+
+Use a trusted private temporary tree. Unix tests check file permissions,
+hard links and symlinks. This fixture has no Windows ACL enforcement,
+hostile directory race protection or persistent OS key vault. A trusted
+controller can recover every identity. Do not copy the files to another
+host as a provisioning mechanism. Run the key tests with
+`cargo test --locked --offline --test abci_state observer_keys`.
+
+#### Timing and fault injection
 
 The delayed workers wait for the required number of other replies and
 then sleep another 100 ms. The two-second collection window is a test
