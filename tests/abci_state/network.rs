@@ -9,6 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "observer_process.rs"]
+mod observer_process;
+use observer_process::{collect, Round};
+
 fn hex(id: &Id) -> String {
     id.iter().map(|b| format!("{b:02X}")).collect()
 }
@@ -516,7 +520,8 @@ timeout_commit = "{interval}"
             .output()
             .unwrap();
         assert!(saved.status.success(), "{saved:?}");
-        let (trust, head) = observer_fixture(&fs::read("anchor/head.bin").unwrap());
+        let original = fs::read("anchor/head.bin").unwrap();
+        let (trust, head) = observer_fixture(&original);
         assert!(
             head.block == second.block
                 && head.app == second.app_hash
@@ -525,20 +530,13 @@ timeout_commit = "{interval}"
         let round = trust
             .begin_storage(&crate::key(80), head, Duration::from_secs(60))
             .unwrap();
-        let mut receipts = Vec::new();
-        for i in 0..5 {
-            let key = crate::key(81 + i);
-            let observer = crate::freshness::Observer::create(
-                &std::path::PathBuf::from(format!("observer{i}")),
-                &trust,
-                &key,
-                head,
-            )
-            .unwrap();
-            if i < 4 {
-                receipts.push(observer.receipt(round.query()).unwrap());
-            }
-        }
+        let receipts = collect(
+            std::path::Path::new("."),
+            &original,
+            Round::Bootstrap,
+            &[4],
+            round.query(),
+        );
         let archive = round.finish(&receipts).unwrap();
         archive.save(std::path::Path::new("storage")).unwrap();
         fs::write("storage-pin", hex(&archive.archive_digest())).unwrap();
@@ -701,9 +699,16 @@ fn network_supervisor_history() {
         app: [9; 32],
         successor: [10; 32],
     };
-    Observer::create(&root.join("later"), &trust, &crate::key(85), later).unwrap();
+    Observer::create(
+        &root.join("observer4/later"),
+        &trust,
+        &crate::key(85),
+        later,
+    )
+    .unwrap();
     #[derive(Clone, Copy, PartialEq)]
     enum ReadMode {
+        Five,
         Four,
         Three,
         Veto,
@@ -751,26 +756,23 @@ fn network_supervisor_history() {
                 std::array::from_fn(|i| u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).unwrap());
             let query = trust.sign_read(&crate::key(80), head, nonce);
             let mut batch = query.clone();
-            for i in 0..4 {
-                let key = crate::key(81 + i);
-                let observer =
-                    Observer::reopen(&root.join(format!("observer{i}")), &trust, &key).unwrap();
-                batch.extend(observer.answer(&query).unwrap());
-            }
             match mode.get() {
-                ReadMode::Three => {
-                    captured.replace(batch.clone());
-                    batch.truncate(batch.len() - 201);
-                }
-                ReadMode::Veto => batch.extend(
-                    Observer::reopen(&root.join("later"), &trust, &crate::key(85))
-                        .unwrap()
-                        .answer(&query)
-                        .unwrap(),
-                ),
                 ReadMode::Replay => batch = captured.borrow().clone(),
-                ReadMode::Truncated => batch.push(0),
-                ReadMode::Four => {}
+                m => {
+                    let (round, missing): (_, &[u8]) = match m {
+                        ReadMode::Three => (Round::Read, &[1, 4]),
+                        ReadMode::Four => (Round::Read, &[1]),
+                        ReadMode::Veto => (Round::Veto, &[]),
+                        _ => (Round::Read, &[]),
+                    };
+                    let replies = collect(root, &original, round, missing, &query);
+                    assert_eq!(replies.len(), 5 - missing.len());
+                    batch.extend(replies.into_iter().flatten());
+                    if m == ReadMode::Truncated {
+                        captured.replace(batch.clone());
+                        batch.push(0);
+                    }
+                }
             }
             process.stdin.take().unwrap().write_all(&batch).unwrap();
         }
@@ -861,8 +863,8 @@ fn network_supervisor_history() {
     fs::write(&config, good).unwrap();
     for fault in [
         ReadMode::Three,
-        ReadMode::Replay,
         ReadMode::Truncated,
+        ReadMode::Replay,
         ReadMode::Veto,
     ] {
         mode.set(fault);
@@ -872,6 +874,7 @@ fn network_supervisor_history() {
     mode.set(ReadMode::Four);
     check(&args, Some(2), "");
     assert_eq!(snapshot(), vec![before[0].clone(); 5]);
+    mode.set(ReadMode::Five);
     check(&args, Some(0), "");
     fs::write(&record, &newer).unwrap();
     reject_anchor();

@@ -767,15 +767,35 @@ then exits without cleanup after publishing three standalone checkpoints.
 Fresh CLI processes reject a missing fifth blockstore, a wrong first
 block and a re-signed transaction. They also reject a busy or missing
 anchor and simulated checksummed records for a later height or conflicting
-successor. Local test observers exercise a damaged archive, role-key reuse,
+successor. The test also rejects a damaged archive, role-key reuse,
 three matches, replay, incomplete framing and a fifth higher reply.
-All refusals preserve the five checkpoint images. Four matching replies
-permit two writes, then zero on a fresh retry. The observers and client
-are fixtures on the same host.
+All refusals preserve the five checkpoint images.
+
+The [observer harness](../tests/abci_state/observer_process.rs) launches
+five one-shot children per round, each in its own directory. Each opens
+its signed state and acquires its lock before signaling readiness.
+The parent kills selected children at this barrier and waits for their
+exit before sending the signed query through the surviving stdin pipes.
+It reads a separate reply file after each successful exit and checks
+that killed children left no reply. An unexpected child error or timeout
+fails the test. The next round reopens the existing stores.
+
+* Storage receipts come from slots 0 through 3 with slot 4 stopped.
+* With slots 1 and 4 stopped, recovery refuses to write.
+* With slot 1 stopped, slots 0, 2, 3 and 4 authorize two missing writes.
+* With all five back, a fresh retry writes zero checkpoints.
+
+The fast test below rotates the single failure through every slot and
+checks loss of two processes and full return without requiring CometBFT.
+Both tests use synthetic keys and one trusted host. They exercise process
+exit and lock release, without independent key custody, network partitions
+or automatic detection of unresponsive peers.
+
 The Go test `TestAnchorRestart` separately exercises signed advancement
 and refusal of an older signed history.
 
 ```text
+cargo test --locked --offline --test abci_state observer_process_quorum
 cargo test --locked --offline --test abci_state -- --ignored network_supervisor_history
 ```
 
