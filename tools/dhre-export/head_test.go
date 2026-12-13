@@ -8,6 +8,7 @@ import (
 	"time"
 
 	ed "github.com/cometbft/cometbft/crypto/ed25519"
+	store "github.com/cometbft/cometbft/proto/tendermint/store"
 	"github.com/cometbft/cometbft/types"
 	"github.com/cometbft/cometbft/version"
 	"github.com/syndtr/goleveldb/leveldb"
@@ -152,5 +153,62 @@ func TestOfflineHead(t *testing.T) {
 	rejectOffline(args)
 	for _, mode := range []string{"five", "three", "nil", "four", "corrupt"} {
 		rejectOffline(headFixture(t, mode, true))
+	}
+}
+
+func TestPinnedTip(t *testing.T) {
+	for _, mode := range []string{"five", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			args := append(headFixture(t, mode, true), "3")
+			policy := headPolicy{tip: true, offline: mode == "offline"}
+			reject := func(a []string) {
+				t.Helper()
+				if out, err := checkHead(a, policy); err == nil || out != "" {
+					t.Fatalf("unexpected success %q", out)
+				}
+			}
+			setIndex := func(base, height int64) {
+				t.Helper()
+				db, err := leveldb.OpenFile(filepath.Join(args[0], "blockstore.db"), nil)
+				check(t, err)
+				put(t, db, "blockStore", &store.BlockStoreState{Base: base, Height: height})
+				check(t, db.Close())
+			}
+			reject(args) // a valid commit without a blockstore index
+			setIndex(1, 3)
+			before := digest(t, args[0])
+			out, err := checkHead(args, policy)
+			check(t, err)
+			vals, err := fixedSet(args[5:10])
+			check(t, err)
+			tag, absent := "DHTIP1", ""
+			if policy.offline {
+				tag, absent = "DHFOURTIP1", " absent="+args[9]
+			}
+			want := fmt.Sprintf("%s height=2 block=%s app=%s signed-height=3 successor=%s%s validators=%x\n", tag, args[3], args[4], args[10], absent, vals.Hash())
+			if out != want {
+				t.Fatal(out)
+			}
+			reject(args[:11])
+			reject(append(append([]string{}, args...), "extra"))
+			for _, pin := range []string{"2", "4", "03", "-1", "9223372036854775808"} {
+				bad := append([]string{}, args...)
+				bad[11] = pin
+				reject(bad)
+			}
+			wrong := append([]string{}, args...)
+			wrong[10] = args[3]
+			reject(wrong)
+			if !reflect.DeepEqual(before, digest(t, args[0])) {
+				t.Fatal("store changed")
+			}
+			for _, index := range [][2]int64{{0, 3}, {4, 3}, {1, 2}, {1, 4}} {
+				setIndex(index[0], index[1])
+				reject(args)
+			}
+			// The identical signed header remains valid for historical audit.
+			_, err = verifyHead(args[:10])
+			check(t, err)
+		})
 	}
 }

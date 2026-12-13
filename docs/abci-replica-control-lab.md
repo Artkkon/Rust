@@ -729,7 +729,34 @@ slot without a separate state check, or authorize writer activation.
 Keep the database local and trusted as a file format. No remote database
 ingestion is supported. The DHRE1 recovery path does not consume DHHEAD1.
 
+### Signed tip checks for supervised runs
+
+Rebuild the helper and pin its new digest before using the managed proof
+modes. They require a separate report format and never fall back to a
+historical report.
+
 ```text
+dhre-export --verify-tip-head DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR SIGNED_HEIGHT
+dhre-export --verify-offline-tip-head DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR SIGNED_HEIGHT
+```
+
+The supervisor supplies the common final block hash and height observed
+by the participating applications. SIGNED_HEIGHT must be canonical decimal
+H+1. The blockstore index must have a valid retained range ending exactly
+there. Under the same read lock the helper checks the signed block ID
+against SUCCESSOR and performs the usual quorum checks. The offline mode
+additionally requires the absence of KEY4 and commit votes from every
+other key. DHTIP1 and DHFOURTIP1 echo the signed height and hash.
+
+A later tip makes an otherwise valid old proof ineligible for these runs.
+Historical checks remain available through `--verify-head` and
+`--verify-offline-head` (the latter takes SUCCESSOR without SIGNED_HEIGHT).
+The tip check is relative to independent local observations. It cannot
+detect simultaneous rollback of the trusted pins and stores, determine
+network-wide freshness or prevent reuse of the same proof at the same tip.
+
+```text
+go -C tools/dhre-export test -mod=readonly -run TestPinnedTip -count=1
 go -C tools/dhre-export test -mod=readonly -run TestVerifyHead -count=1
 ```
 
@@ -1064,10 +1091,10 @@ execution of the signed replacement. The successor changes the height-bound
 AppHash while preserving the replacement slot. No fourth block is allowed.
 
 Once the engines have stopped and the five height-three checkpoints
-have reopened successfully, the supervisor invokes `--verify-head` on
+have reopened successfully, the supervisor invokes `--verify-tip-head` on
 each blockstore with the original five validator keys and the agreed
-height-two block hash and AppHash. Each call has a 15-second deadline
-and a 512-byte output limit. All five DHHEAD1 reports must match the
+height-two block hash and AppHash plus the common third block hash and height. Each call has a 15-second deadline
+and a 512-byte output limit. All five DHTIP1 reports must match the
 requested head and agree on the validator hash. Any failure suppresses
 the success report. The output names the authenticated height **two**.
 The signed third header authenticates the preceding state. Its own
@@ -1148,12 +1175,12 @@ match the reference slot and reject replay.
 
 Rebuild the pinned helper for this mode. For each of the four stopped
 blockstores the supervisor calls
-`--verify-offline-head DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR`.
+`--verify-offline-tip-head DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR SIGNED_HEIGHT`.
 The last key identifies node4 regardless of the order in CometBFT.
 In addition to the ordinary signed-header checks, the successor block hash
 must match the common height-three block. The commit must contain four
 commit votes and an absent entry for node4. This stricter condition tests
-the planned outage. All four DHFOUR1 reports must agree. The authenticated
+the planned outage. All four DHFOURTIP1 reports must agree. The authenticated
 AppHash is still for height two. The offline checkpoint remains behind.
 
 With the same trusted executables as below, run just this scenario and its

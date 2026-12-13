@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	ed "github.com/cometbft/cometbft/crypto/ed25519"
+	store "github.com/cometbft/cometbft/proto/tendermint/store"
 	pb "github.com/cometbft/cometbft/proto/tendermint/types"
 	"github.com/cometbft/cometbft/types"
 	"github.com/oasisprotocol/curve25519-voi/curve"
@@ -54,8 +55,27 @@ func verifyHead(args []string) (string, error) {
 }
 
 func verifyHeadMode(args []string, offline bool) (string, error) {
+	return checkHead(args, headPolicy{offline: offline})
+}
+
+type headPolicy struct {
+	offline bool
+	tip     bool
+}
+
+// The signed tip must match both the supervisor's independent observation
+// and the blockstore index read under the same lock as the commit.
+func checkHead(args []string, policy headPolicy) (string, error) {
+	var expectedHeight string
+	if policy.tip {
+		if len(args) != 12 {
+			return "", invalid
+		}
+		expectedHeight = args[11]
+		args = args[:11]
+	}
 	var successor []byte
-	if offline {
+	if policy.offline || policy.tip {
 		if len(args) != 11 || len(args[10]) != 64 {
 			return "", invalid
 		}
@@ -92,6 +112,14 @@ func verifyHeadMode(args []string, offline bool) (string, error) {
 		return "", invalid
 	}
 	defer db.Close()
+	if policy.tip {
+		var index store.BlockStoreState
+		if expectedHeight != strconv.FormatInt(h+1, 10) ||
+			read(db, "blockStore", &index) != nil || index.Base < 1 ||
+			index.Base > index.Height || index.Height != h+1 {
+			return "", invalid
+		}
+	}
 	var raw pb.BlockMeta
 	var votes pb.Commit
 	if read(db, fmt.Sprintf("H:%d", h+1), &raw) != nil ||
@@ -115,10 +143,10 @@ func verifyHeadMode(args []string, offline bool) (string, error) {
 		vals.VerifyCommit(chain, meta.BlockID, h+1, commit) != nil {
 		return "", invalid
 	}
-	if offline {
-		if !bytes.Equal(meta.BlockID.Hash, successor) {
-			return "", invalid
-		}
+	if successor != nil && !bytes.Equal(meta.BlockID.Hash, successor) {
+		return "", invalid
+	}
+	if policy.offline {
 		// The last input key is node4, not necessarily the last validator
 		// in CometBFT's voting-power/address ordering.
 		key, err := hex.DecodeString(args[9])
@@ -134,8 +162,15 @@ func verifyHeadMode(args []string, offline bool) (string, error) {
 				return "", invalid
 			}
 		}
-		return fmt.Sprintf("DHFOUR1 height=%d block=%x app=%x signed-height=%d successor=%x absent=%x validators=%x\n",
-			h, block, app, h+1, successor, key, roster), nil
+		tag := "DHFOUR1"
+		if policy.tip {
+			tag = "DHFOURTIP1"
+		}
+		return fmt.Sprintf("%s height=%d block=%x app=%x signed-height=%d successor=%x absent=%x validators=%x\n",
+			tag, h, block, app, h+1, successor, key, roster), nil
+	}
+	if policy.tip {
+		return fmt.Sprintf("DHTIP1 height=%d block=%x app=%x signed-height=%d successor=%x validators=%x\n", h, block, app, h+1, successor, roster), nil
 	}
 	return fmt.Sprintf("DHHEAD1 height=%d block=%x app=%x signed-height=%d validators=%x\n",
 		h, block, app, h+1, roster), nil

@@ -643,7 +643,8 @@ timeout_commit = "{interval}"
             chain,
             &keys,
             second,
-            offline_proof.then_some(head.block),
+            head,
+            offline_proof,
         )?;
         // Only after every stopped blockstore passed verification. Replay
         // locally, without importing another application's checkpoint.
@@ -688,14 +689,23 @@ fn verify_stopped_heads(
     chain: &str,
     keys: &[Id; 5],
     second: Head,
-    successor: Option<Id>,
+    tip: Head,
+    offline: bool,
 ) -> io::Result<()> {
     let hex = |id: Id| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let block = hex(second.block);
     let app = hex(second.app_hash);
-    let (mode,prefix) = match successor {
-        Some(id) => ("--verify-offline-head",format!("DHFOUR1 height=2 block={block} app={app} signed-height=3 successor={} absent={} validators=",hex(id),hex(keys[4]))),
-        None => ("--verify-head",format!("DHHEAD1 height=2 block={block} app={app} signed-height=3 validators=")),
+    let successor = hex(tip.block);
+    let signed = tip.height.to_string();
+    let fields =
+        format!("height=2 block={block} app={app} signed-height={signed} successor={successor}");
+    let (mode, prefix) = if offline {
+        (
+            "--verify-offline-tip-head",
+            format!("DHFOURTIP1 {fields} absent={} validators=", hex(keys[4])),
+        )
+    } else {
+        ("--verify-tip-head", format!("DHTIP1 {fields} validators="))
     };
     let mut agreed = None;
     for home in homes {
@@ -706,10 +716,9 @@ fn verify_stopped_heads(
             .arg("2")
             .arg(&block)
             .arg(&app)
-            .args(keys.map(hex));
-        if let Some(id) = successor {
-            cmd.arg(hex(id));
-        }
+            .args(keys.map(hex))
+            .arg(&successor)
+            .arg(&signed);
         let out = super::restart::bounded_output(&mut cmd).map_err(|_| fail())?;
         let roster = std::str::from_utf8(&out)
             .ok()

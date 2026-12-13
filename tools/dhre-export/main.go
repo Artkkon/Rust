@@ -159,8 +159,21 @@ func export(data, chain string, prior ...string) (string, error) {
 }
 
 func main() {
-	if len(os.Args) > 1 && (os.Args[1] == "--verify-head" || os.Args[1] == "--verify-offline-head") {
-		out, err := verifyHeadMode(os.Args[2:], os.Args[1] == "--verify-offline-head")
+	if len(os.Args) > 1 {
+		var policy headPolicy
+		switch os.Args[1] {
+		case "--verify-head":
+		case "--verify-offline-head":
+			policy.offline = true
+		case "--verify-tip-head":
+			policy.tip = true
+		case "--verify-offline-tip-head":
+			policy = headPolicy{tip: true, offline: true}
+		default:
+			runExport()
+			return
+		}
+		out, err := checkHead(os.Args[2:], policy)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "head verification failed")
 			os.Exit(1)
@@ -170,6 +183,10 @@ func main() {
 		}
 		return
 	}
+	runExport()
+}
+
+func runExport() {
 	if len(os.Args) != 3 && len(os.Args) != 5 {
 		fmt.Fprintln(os.Stderr, "usage: dhre-export <stopped-data-directory> <expected-chain-id> [prior-block prior-apphash]")
 		os.Exit(2)
