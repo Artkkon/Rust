@@ -12,6 +12,8 @@ pub(super) use store::Observer;
 type Id = [u8; 32];
 const QUERY: &[u8] = b"DecentralHost/RecoveryLab/query/v1\0";
 const REPLY: &[u8] = b"DecentralHost/RecoveryLab/reply/v1\0";
+const STORAGE_QUERY: &[u8] = b"DecentralHost/RecoveryLab/storage-query/v1\0";
+const STORAGE_RECEIPT: &[u8] = b"DecentralHost/RecoveryLab/storage-receipt/v1\0";
 const HEAD: usize = 8 + 3 * 32;
 const QUERY_BODY: usize = 32 + 32 + HEAD;
 const REPLY_BODY: usize = 32 + 1 + HEAD;
@@ -121,6 +123,26 @@ impl Trust {
         candidate: Observation,
         window: Duration,
     ) -> Option<Attempt<'_>> {
+        self.begin_signed(client, candidate, window, QUERY)
+    }
+
+    pub fn begin_storage(
+        &self,
+        client: &SigningKey,
+        candidate: Observation,
+        window: Duration,
+    ) -> Option<StorageRound<'_>> {
+        self.begin_signed(client, candidate, window, STORAGE_QUERY)
+            .map(StorageRound)
+    }
+
+    fn begin_signed(
+        &self,
+        client: &SigningKey,
+        candidate: Observation,
+        window: Duration,
+        domain: &[u8],
+    ) -> Option<Attempt<'_>> {
         if client.verifying_key() != self.client || !candidate.valid() || window.is_zero() {
             return None;
         }
@@ -133,7 +155,7 @@ impl Trust {
         let mut body = self.context.to_vec();
         body.extend(challenge);
         candidate.append(&mut body);
-        let query = seal(client, QUERY, body);
+        let query = seal(client, domain, body);
         Some(Attempt {
             trust: self,
             query,
@@ -142,21 +164,12 @@ impl Trust {
         })
     }
 
-    // Only the locked observer supplies a head to the signing primitive.
-    fn sign_reply(&self, query: &[u8], key: &SigningKey, local: Observation) -> Option<Vec<u8>> {
-        let body = verify(&self.client, QUERY, query, QUERY_BODY)?;
-        if body[..32] != self.context || body[32..64] == [0; 32] || !local.valid() {
+    fn requested(&self, domain: &[u8], query: &[u8]) -> Option<Observation> {
+        let body = verify(&self.client, domain, query, QUERY_BODY)?;
+        if body[..32] != self.context || body[32..64] == [0; 32] {
             return None;
         }
-        Observation::decode(&body[64..])?;
-        let slot = self
-            .operators
-            .iter()
-            .position(|k| *k == key.verifying_key())?;
-        let mut response = Sha256::digest(query).to_vec();
-        response.push(slot as u8);
-        local.append(&mut response);
-        Some(seal(key, REPLY, response))
+        Observation::decode(&body[64..])
     }
 }
 
@@ -183,15 +196,19 @@ impl Attempt<'_> {
     }
 
     pub fn finish(self, replies: &[Vec<u8>]) -> Decision {
+        self.collect(replies, REPLY).0
+    }
+
+    fn collect(self, replies: &[Vec<u8>], domain: &[u8]) -> (Decision, u8) {
         if replies.len() > LIMIT {
-            return Decision::Overflow;
+            return (Decision::Overflow, 0);
         }
         let expected = Sha256::digest(&self.query);
         let mut matches = 0u8;
         let mut veto = false;
         for frame in replies {
             if Instant::now() >= self.deadline {
-                return Decision::Expired;
+                return (Decision::Expired, 0);
             }
             if frame.len() != REPLY_BODY + 64 || frame[..32] != expected[..] {
                 continue;
@@ -200,7 +217,7 @@ impl Attempt<'_> {
             let Some(key) = self.trust.operators.get(slot) else {
                 continue;
             };
-            let Some(body) = verify(key, REPLY, frame, REPLY_BODY) else {
+            let Some(body) = verify(key, domain, frame, REPLY_BODY) else {
                 continue;
             };
             let Some(observed) = Observation::decode(&body[33..]) else {
@@ -212,7 +229,7 @@ impl Attempt<'_> {
                 veto = true;
             }
         }
-        if Instant::now() >= self.deadline {
+        let result = if Instant::now() >= self.deadline {
             Decision::Expired
         } else if veto {
             Decision::Conflict
@@ -220,6 +237,38 @@ impl Attempt<'_> {
             Decision::Confirmed
         } else {
             Decision::Insufficient
+        };
+        (result, matches)
+    }
+}
+
+// A historical acknowledgment is never a successful live read.
+pub(super) struct StorageRound<'a>(Attempt<'a>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct StorageQuorum {
+    request: Id,
+    signers: u8,
+}
+
+impl StorageQuorum {
+    // Low five bits in pinned operator order, only for this exact query.
+    pub fn signers_for(&self, query: &[u8]) -> Option<u8> {
+        (query.len() == QUERY_BODY + 64 && Sha256::digest(query)[..] == self.request)
+            .then_some(self.signers)
+    }
+}
+
+impl StorageRound<'_> {
+    pub fn query(&self) -> &[u8] {
+        self.0.query()
+    }
+
+    pub fn finish(self, receipts: &[Vec<u8>]) -> Result<StorageQuorum, Decision> {
+        let request = Sha256::digest(self.query()).into();
+        match self.0.collect(receipts, STORAGE_RECEIPT) {
+            (Decision::Confirmed, signers) => Ok(StorageQuorum { request, signers }),
+            (failure, _) => Err(failure),
         }
     }
 }

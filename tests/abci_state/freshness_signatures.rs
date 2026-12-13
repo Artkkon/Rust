@@ -346,8 +346,14 @@ fn durable_observer_process_exit_at_publication() {
             Decision::Confirmed
         };
         assert_eq!(a.finish(&replies), expected);
+        // A crash cannot acknowledge a head that never reached the named file.
+        let round = t
+            .begin_storage(&key(10), next_head(), Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(observer.receipt(round.query()).is_ok(), stage == "after");
         // Retry either completes the pending advance or recognizes it.
         let observer = observer.advance(next_head()).unwrap();
+        assert!(observer.receipt(round.query()).is_ok());
         let stale = start(&t);
         let veto = observer.answer(stale.query()).unwrap();
         assert_eq!(stale.finish(&[veto]), Decision::Conflict);
@@ -383,4 +389,129 @@ fn durable_observer_quorum_survives_reopen() {
             .collect();
         assert_eq!(a.finish(&replies), expected);
     }
+}
+
+fn storage(t: &Trust) -> super::freshness::StorageRound<'_> {
+    t.begin_storage(&key(10), head(), Duration::from_secs(60))
+        .unwrap()
+}
+
+fn receipts(t: &Trust, query: &[u8]) -> Vec<Vec<u8>> {
+    let dir = tempfile::tempdir().unwrap();
+    [11, 12, 14, 15]
+        .into_iter()
+        .map(|i| {
+            let path = dir.path().join(i.to_string());
+            let signer = key(i);
+            drop(Observer::create(&path, t, &signer, head()).unwrap());
+            Observer::reopen(&path, t, &signer)
+                .unwrap()
+                .receipt(query)
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn storage_receipts_require_four_unique_pinned_operators() {
+    let t = trust(1);
+    let round = storage(&t);
+    let query = round.query().to_vec();
+    let mut batch = receipts(&t, &query);
+    assert_eq!(query.len(), 232);
+    assert!(batch.iter().all(|r| r.len() == 201));
+    batch.push(batch[0].clone());
+    batch.reverse();
+    let quorum = round.finish(&batch).unwrap();
+    assert_eq!(quorum.signers_for(&query), Some(0b11011));
+    let retry = storage(&t);
+    assert_eq!(quorum.signers_for(retry.query()), None);
+    assert_eq!(retry.finish(&batch), Err(Decision::Insufficient));
+    let duplicate = storage(&t);
+    let one = receipts(&t, duplicate.query()).remove(0);
+    assert_eq!(duplicate.finish(&vec![one; 4]), Err(Decision::Insufficient));
+}
+
+#[test]
+fn storage_receipts_reject_substitutions_and_cross_domain_signatures() {
+    let t = trust(1);
+    let round = storage(&t);
+    let mut batch = receipts(&t, round.query());
+    let fourth = batch.pop().unwrap();
+    for index in [0, 32, 41, 200] {
+        let mut damaged = fourth.clone();
+        damaged[index] ^= 1;
+        batch.push(damaged);
+    }
+    // Same exact body and correct operator, but signed as a read reply.
+    let mut wrong = fourth[..137].to_vec();
+    let sig = key(15).sign(&[b"DecentralHost/RecoveryLab/reply/v1\0".as_slice(), &wrong].concat());
+    wrong.extend(sig.to_bytes());
+    batch.push(wrong);
+    batch.push(fourth[..200].to_vec());
+    batch.push([fourth.as_slice(), &[0]].concat());
+    assert_eq!(round.finish(&batch), Err(Decision::Insufficient));
+}
+
+#[test]
+fn storage_receipt_requires_current_record_and_cannot_advance_it() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("observer");
+    let file = root.join("observation.bin");
+    let t = trust(1);
+    let signer = key(11);
+    let observer = Observer::create(&root, &t, &signer, head()).unwrap();
+    let saved = fs::read(&file).unwrap();
+    let read = start(&t);
+    let round = storage(&t);
+    assert!(observer.answer(round.query()).is_err());
+    assert!(observer.receipt(read.query()).is_err());
+    assert!(observer.receipt(storage(&trust(2)).query()).is_err());
+    let next = t
+        .begin_storage(&key(10), next_head(), Duration::from_secs(60))
+        .unwrap();
+    assert!(observer.receipt(next.query()).is_err());
+    let receipt = observer.receipt(round.query()).unwrap();
+    assert_eq!(receipt, observer.receipt(round.query()).unwrap());
+    assert_eq!(fs::read(&file).unwrap(), saved);
+    assert_eq!(read.finish(&[receipt]), Decision::Insufficient);
+    let observer = observer.advance(next_head()).unwrap();
+    assert!(observer.receipt(round.query()).is_err());
+    assert!(observer.receipt(next.query()).is_ok());
+    fs::write(&file, &saved).unwrap();
+    assert!(observer.receipt(next.query()).is_err());
+    assert!(observer.receipt(round.query()).is_err());
+    fs::remove_file(file).unwrap();
+    assert!(observer.receipt(next.query()).is_err());
+}
+
+#[test]
+fn storage_receipts_check_the_entire_batch_and_deadline() {
+    let t = trust(1);
+    let round = storage(&t);
+    let mut batch = receipts(&t, round.query());
+    // Simulate a pinned operator signing a conflicting successor.
+    let mut conflict = batch[0][..137].to_vec();
+    conflict[105] ^= 1;
+    let sig = key(11).sign(
+        &[
+            b"DecentralHost/RecoveryLab/storage-receipt/v1\0".as_slice(),
+            &conflict,
+        ]
+        .concat(),
+    );
+    conflict.extend(sig.to_bytes());
+    batch.push(conflict);
+    assert_eq!(round.finish(&batch), Err(Decision::Conflict));
+    let round = storage(&t);
+    let mut batch = receipts(&t, round.query());
+    batch.resize(11, vec![]);
+    assert_eq!(round.finish(&batch), Err(Decision::Overflow));
+    let round = t
+        .begin_storage(&key(10), head(), Duration::from_millis(1))
+        .unwrap();
+    let batch = receipts(&t, round.query());
+    std::thread::sleep(Duration::from_millis(2));
+    assert_eq!(round.finish(&batch), Err(Decision::Expired));
 }

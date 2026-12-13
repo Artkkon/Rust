@@ -1,5 +1,6 @@
 //! One local observer in a private, trusted directory. No secret key is stored.
 use super::{seal, verify, Observation, SigningKey, Trust, HEAD};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -124,11 +125,40 @@ impl<'a> Observer<'a> {
         Ok(())
     }
 
-    pub fn answer(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+    fn sign_current(&self, query: &[u8], domain: &[u8]) -> io::Result<Vec<u8>> {
         self.check()?;
+        let mut response = Sha256::digest(query).to_vec();
+        response.push(self.slot);
+        self.current.append(&mut response);
+        Ok(seal(self.key, domain, response))
+    }
+
+    pub fn answer(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         self.trust
-            .sign_reply(query, self.key, self.current)
-            .ok_or_else(invalid)
+            .requested(super::QUERY, query)
+            .ok_or_else(invalid)?;
+        self.sign_current(query, super::REPLY)
+    }
+
+    /// Attest only to an exact, previously provisioned observation. No writes
+    /// or automatic advancement are authorized by a client challenge.
+    pub fn receipt(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+        if self.trust.requested(super::STORAGE_QUERY, query) != Some(self.current) {
+            return Err(invalid());
+        }
+        // A restart may follow a rename that never reached directory sync.
+        self.check()?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.root.join(FILE))?
+            .sync_all()?;
+        #[cfg(unix)]
+        {
+            File::open(&self.root)?.sync_all()?;
+            File::open(self.root.parent().ok_or_else(invalid)?)?.sync_all()?;
+        }
+        self.sign_current(query, super::STORAGE_RECEIPT)
     }
 
     // Consume on failure, including when a rename succeeded but sync failed.

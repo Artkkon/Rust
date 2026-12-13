@@ -1,7 +1,7 @@
 # Recovery freshness with five independent observers
 
 Status: proposed isolated experiment, 2026-12-13. The finite model, signed
-reads and observer storage run in the test harness. [CometBFT control plane](adr-cometbft-replica-control.md)
+reads, storage receipts and observer storage run in the test harness. [CometBFT control plane](adr-cometbft-replica-control.md)
 and [anchored recovery](abci-replica-control-lab.md) remain unchanged.
 
 ## What this can detect
@@ -157,7 +157,7 @@ and define when collection closes.
 A captured signed query can still elicit another
 reply. Its replies cannot count toward a new query. This test does not
 provide responder replay suppression, rate limiting, key custody,
-persistent storage receipts or network delivery.
+persistent receipt archives or network delivery.
 
 Run `cargo test --locked --offline --test abci_state freshness` for the
 model and [signed tests](../tests/abci_state/freshness_signatures.rs).
@@ -194,7 +194,44 @@ tests cover a busy writer, swapped operator, changed context, malformed
 images and a five-store quorum after reopen. This covers process exit,
 not power loss. An authentic older image restored while the observer is
 closed can still pass local signature verification. Such rollback counts
-as lost state in the finite model. Independent storage receipts and
-external rollback detection remain separate work.
+as lost state in the finite model. External rollback detection remains separate work.
+
+## Storage acknowledgments v1
+
+The client starts a separate single-use storage round for one exact
+observation. It uses a fresh OS challenge and the same pinned context,
+framing and deadline rules as reads. The labels below use the signature
+prefix and zero terminator defined above.
+
+| Frame | Label | Body in wire order | Total bytes |
+| --- | --- | --- | --- |
+| Storage query | `storage-query/v1` | Context ID, challenge, exact requested head | 232 |
+| Receipt | `storage-receipt/v1` | SHA-256 of the entire signed storage query, operator slot, stored head | 201 |
+
+Provision or advance each observer separately with independently verified
+inputs. A storage query cannot authorize that step. Under its exclusive
+lock the observer verifies the query and requires an exact match to its
+current observation. It checks the signed file, syncs it again and on
+Unix syncs the directory and its parent. It then verifies the record
+again before signing. This also covers a retry after an exit between
+rename and directory sync. Missing, damaged, older or conflicting images
+cannot satisfy the check against the open handle. A newer observation
+does not issue a receipt for an older candidate.
+
+Four distinct valid receipts for the same query produce an in-memory
+result. Its five-bit signer mask is available only for that signed query.
+The verifier checks the entire bounded batch, including any authenticated
+higher or conflicting statement. A new round cannot reuse the previous
+receipts. Reissuing the same query to an unchanged observer can reproduce
+the same receipt, which counts once.
+
+A receipt attests to an operator's statement about storage at signing
+time. A dishonest operator can lie. The client must still perform a
+fresh read during recovery. The result does not prove independent
+hardware, continued retention or finality. The lab does not persist the
+quorum result, distribute requests or release any execution authority.
+
+Run `cargo test --locked --offline --test abci_state freshness_signatures`
+for both exchanges, including the process-exit cases.
 
 Keep this experiment disconnected from live recovery until reviewed.
