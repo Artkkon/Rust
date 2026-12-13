@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -97,10 +97,20 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 Plan::RejoinReplace {
                     bytes: transaction(tx)?,
                     cancellation: transaction(probe)?,
+                    exporter: None,
+                },
+            ),
+            [digest, flag, tx, probe, helper, sha] if flag == "--checked-rejoin" => (
+                digest,
+                Plan::RejoinReplace {
+                    bytes: transaction(tx)?,
+                    cancellation: transaction(probe)?,
+                    exporter: Some((helper.into(), id(sha)?)),
                 },
             ),
             [digest, tx]
-                if tx != "--prove-replay-replace"
+                if tx != "--checked-rejoin"
+                    && tx != "--prove-replay-replace"
                     && tx != "--prove-offline-replace"
                     && tx != "--prove-replace"
                     && tx != "--catch-up-replace"
@@ -146,6 +156,9 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 ..
             } => "four-replaced-verified-by-height-3-node4-at-1",
             Plan::ProveReplace { .. } => "five-replaced-verified-by-height-3",
+            Plan::RejoinReplace {
+                exporter: Some(_), ..
+            } => "node4-engine-app-aligned-after-rejoin",
             Plan::RejoinReplace { .. } => "node4-caught-up-five-replaced-stale-cancel-rejected",
             Plan::Cancel {
                 fifth: Fifth::Rejoin,

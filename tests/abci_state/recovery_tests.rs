@@ -204,3 +204,50 @@ fn replay_range_near_signed_height_limit_is_constant_space() {
     assert_eq!(p.historical, Some((2, last - 1)));
     assert_eq!(p.last, LastBlock::RealApplication);
 }
+
+#[test]
+fn managed_aligned_rejoin_refuses_divergent_or_pending_engine() {
+    let first = head(1);
+    let aligned = engine(1, 1);
+    assert!(aligned.aligned_with(first));
+    assert!(Engine {
+        saved_response: None,
+        ..aligned
+    }
+    .aligned_with(first));
+    assert!(!aligned.aligned_with(head(2)));
+    assert!(!engine(2, 2).aligned_with(first));
+    assert!(!engine(1, 2).aligned_with(first));
+    assert!(!engine(1, 2).aligned_with(head(2)));
+    for bad in [
+        Engine { base: 0, ..aligned },
+        Engine {
+            tip_block: [33; 32],
+            ..aligned
+        },
+        Engine {
+            state: Head {
+                app_hash: [33; 32],
+                ..first
+            },
+            ..aligned
+        },
+        Engine {
+            state: Head {
+                block: [33; 32],
+                ..first
+            },
+            ..aligned
+        },
+        Engine {
+            saved_response: Some((1, [33; 32])),
+            ..aligned
+        },
+        Engine {
+            saved_response: Some((2, first.app_hash)),
+            ..aligned
+        },
+    ] {
+        assert!(!bad.aligned_with(first));
+    }
+}

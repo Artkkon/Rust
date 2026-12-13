@@ -85,3 +85,18 @@ pub fn plan(app: Head, engine: Engine) -> Result<Plan, Halt> {
         last,
     })
 }
+
+/// A stopped validator in the checked rejoin lab must have no recovery
+/// work left. Even a recoverable pending tip is outside this protocol.
+impl Engine {
+    pub fn aligned_with(self, app: Head) -> bool {
+        app.height > 0
+            && self.state == app
+            && self.stored == app.height
+            && self.tip_block == app.block
+            && self
+                .saved_response
+                .is_none_or(|r| r == (app.height, app.app_hash))
+            && plan(app, self).is_ok()
+    }
+}

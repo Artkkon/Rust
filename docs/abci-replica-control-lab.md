@@ -1029,7 +1029,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1182,6 +1182,27 @@ the same executable settings as the previous scenario.
 cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_verified_replay
 ```
 
+Use `--checked-rejoin` for a fresh network catch-up with the same signed
+inputs as `--catch-up-replace`. The supervisor checks the pinned exporter
+before setup and before each read of node4's stopped databases. Before
+rebinding ABCI it requires a reopened height-one application, matching
+engine state and blockstore tip, and a first header linked to genesis.
+A pending block, a conflicting retained result or any recovery work
+prevents restart. The fifth engine then obtains block two from its peers.
+The application is pinned to the four matching reports and local reference
+execution. After shutdown the supervisor checks the reopened applications
+and re-exports node4's databases at height two, binding the second header
+to the original first block and AppHash. Failure suppresses success.
+
+This checks local consistency across an actual loopback restart. It does
+not independently authenticate the height-two AppHash with a third header
+or repair a home from the application-only replay experiment. Use the same
+trusted executables as above.
+
+```
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_aligned_rejoin
+```
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1210,7 +1231,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- --include-ig
 For the combined validator suite:
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin
 ```
 
 ## Node-managed observer at genesis

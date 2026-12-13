@@ -97,6 +97,7 @@ pub(super) enum Plan {
     RejoinReplace {
         bytes: Vec<u8>,
         cancellation: Vec<u8>,
+        exporter: Option<(PathBuf, Id)>,
     },
     Cancel {
         bytes: Vec<u8>,
@@ -106,6 +107,13 @@ pub(super) enum Plan {
 }
 
 impl Plan {
+    fn exporter(&self) -> Option<&(PathBuf, Id)> {
+        match self {
+            Self::RejoinReplace { exporter, .. } => exporter.as_ref(),
+            _ => None,
+        }
+    }
+
     fn operation(&self) -> Option<&[u8]> {
         match self {
             Self::Empty => None,
@@ -153,6 +161,7 @@ impl Plan {
             Self::RejoinReplace {
                 bytes,
                 cancellation,
+                ..
             } => {
                 check(
                     bytes,
@@ -205,6 +214,9 @@ pub(super) fn run(
     if let Plan::ProveReplace { helper, digest, .. } = plan {
         verify(helper, *digest).map_err(|_| "invalid head verifier path or digest")?;
     }
+    if let Some((helper, sha)) = plan.exporter() {
+        verify(helper, *sha).map_err(|_| "invalid alignment exporter path or digest")?;
+    }
     verify(exe, digest)?;
     let root = tempfile::tempdir().map_err(|_| ERROR)?;
     let result = network(exe, root.path(), pins, labels, plan);
@@ -240,6 +252,23 @@ fn network(
     let slot = pins.slot;
     let entries = vec![(pins, labels)];
     let mut reference = Machine::new(&keys, &entries).map_err(|_| fail())?;
+    let genesis_head = Head {
+        height: 0,
+        block: [0; 32],
+        app_hash: reference.app_hash(),
+    };
+    let check_engine = |prior: Head, app: Head| -> io::Result<()> {
+        if let Some((helper, sha)) = plan.exporter() {
+            verify(helper, *sha).map_err(|_| fail())?;
+            let engine =
+                super::restart::export(helper, &homes[4].join("data"), chain.as_bytes(), prior)
+                    .map_err(|_| fail())?;
+            if !engine.aligned_with(app) {
+                return Err(fail());
+            }
+        }
+        Ok(())
+    };
     let initial: String = reference
         .app_hash()
         .iter()
@@ -388,6 +417,7 @@ timeout_commit = "{interval}"
     }
     let stops: [AtomicBool; 6] = std::array::from_fn(|_| AtomicBool::new(false));
     let old_address = servers[4].address()?;
+    let mut checked_prior = None;
     let (head, stopped) = thread::scope(|scope| -> io::Result<(Head, Option<Head>)> {
         // Drop release senders on any early return before scoped workers join.
         let pauses = pauses;
@@ -477,6 +507,10 @@ timeout_commit = "{interval}"
             if store.verified_head()? != first || store.view().slot(&slot) != first_slot {
                 return Err(fail());
             }
+            if plan.exporter().is_some() {
+                check_engine(genesis_head, first)?;
+                checked_prior = Some(first);
+            }
             let app = Session::pinned(store, agreed.ok_or_else(fail)?).map_err(|_| fail())?;
             let server = Server::bind(app, entries.clone())?;
             // Only the ABCI address changes. Retain the engine DB, WAL,
@@ -549,6 +583,9 @@ timeout_commit = "{interval}"
         {
             return Err(fail());
         }
+    }
+    if plan.exporter().is_some() {
+        check_engine(checked_prior.ok_or_else(fail)?, head)?;
     }
     if let Plan::ProveReplace { helper, digest, .. } = plan {
         let participants = if offline_proof { 4 } else { 5 };
