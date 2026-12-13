@@ -1,7 +1,7 @@
 # Recovery freshness with five independent observers
 
-Status: proposed isolated experiment, 2026-12-13. Only the finite model
-runs today. [CometBFT control plane](adr-cometbft-replica-control.md)
+Status: proposed isolated experiment, 2026-12-13. The finite model and signed
+read exchange run in the test harness. [CometBFT control plane](adr-cometbft-replica-control.md)
 and [anchored recovery](abci-replica-control-lab.md) remain unchanged.
 
 ## What this can detect
@@ -118,8 +118,48 @@ and 6 choices of record loss, including no fault and overlapping choices.
 They also cover threshold counterexamples, identity deduplication,
 challenge and context mismatches, and veto ordering.
 
-The model assumes authentication. It does not implement signing, network
-transport, deadlines, durable observer storage or production membership.
-Next, test canonical signed messages with synthetic observation keys,
-then crash recovery and partitions on independently managed machines.
-Keep the experiment disconnected from live recovery until reviewed.
+## Signed read exchange v1
+
+The [read implementation](../src/consensus/freshness.rs) is compiled only
+by the ABCI state tests. It uses dedicated Ed25519 keys, canonical
+prime-order public keys and strict verification. Independent configuration
+pins one client key and five distinct operator keys in slot order.
+The test harness supplies the observer's local head. It cannot establish
+that this is the highest durable head.
+
+All integers are unsigned big-endian. Each digest, block ID, AppHash,
+public key and challenge occupies 32 bytes. A head is 104 bytes in order
+of height (8), block ID, AppHash and successor block ID. The height is
+positive and leaves room for its successor in signed 64-bit engine
+heights. Block IDs must be nonzero and distinct.
+
+Use the ASCII prefix `DecentralHost/RecoveryLab/` followed by the
+listed label and a single zero byte. SHA-256 over the context prefix
+(label `context/v1`), chain digest, group ID, epoch (8), validator roster
+hash, client key and five ordered operator keys gives the context ID.
+Each signature covers its role prefix and the exact body. The signature
+is the last 64 bytes. There are no length fields or optional suffixes.
+
+| Frame | Label | Body in wire order | Total bytes |
+| --- | --- | --- | --- |
+| Query | `query/v1` | Context ID, OS-generated challenge, candidate head | 232 |
+| Reply | `reply/v1` | SHA-256 of the entire signed query, operator slot (one byte, 0 to 4), local head | 201 |
+
+A fresh attempt owns a monotonic deadline set from the caller's nonzero
+window. Completion consumes it, including on failure. The harness limits
+a batch to ten frames, allowing two per slot on average to exercise
+conflicting statements. Overflow rejects the whole attempt. Encoding,
+signature or binding errors exclude individual frames. The client
+examines all submitted frames for vetoes and checks the deadline again
+after verification. A future transport must bound input before allocation
+and define when collection closes.
+
+Responders are stateless here. A captured signed query can elicit another
+reply. Its replies cannot count toward a new query. This test does not
+provide responder replay suppression, rate limiting, key custody,
+persistent storage receipts or network delivery.
+
+Run `cargo test --locked --offline --test abci_state freshness` for the
+model and [signed tests](../tests/abci_state/freshness_signatures.rs).
+Next, bind replies to durable observer state and test crash recovery.
+Keep this experiment disconnected from live recovery until reviewed.
