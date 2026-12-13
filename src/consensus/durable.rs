@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | --prove-replace replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -72,6 +72,14 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
         let transaction = |path: &OsString| read_file(Path::new(path), wire::MAX_BYTES);
         let (digest, plan) = match params {
             [digest] => (digest, Plan::Empty),
+            [digest, flag, tx, helper, sha] if flag == "--prove-replace" => (
+                digest,
+                Plan::ProveReplace {
+                    bytes: transaction(tx)?,
+                    helper: helper.into(),
+                    digest: id(sha)?,
+                },
+            ),
             [digest, flag, tx, probe] if flag == "--catch-up-replace" => (
                 digest,
                 Plan::RejoinReplace {
@@ -80,7 +88,8 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 },
             ),
             [digest, tx]
-                if tx != "--catch-up-replace"
+                if tx != "--prove-replace"
+                    && tx != "--catch-up-replace"
                     && tx != "--cancel"
                     && tx != "--offline-cancel"
                     && tx != "--catch-up-cancel" =>
@@ -114,6 +123,7 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
             super::preview::labels(&mut std::str::from_utf8(&config).map_err(|_| INVALID)?.lines())
                 .ok_or(INVALID)?;
         let label = match &plan {
+            Plan::ProveReplace { .. } => "five-replaced-verified-by-height-3",
             Plan::RejoinReplace { .. } => "node4-caught-up-five-replaced-stale-cancel-rejected",
             Plan::Cancel {
                 fifth: Fifth::Rejoin,

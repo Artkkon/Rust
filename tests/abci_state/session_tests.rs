@@ -448,3 +448,74 @@ fn managed_catch_up_wrong_tip_leaves_first_image_intact() {
         assert_eq!(reopen(&root, first).info().unwrap().height, 1);
     }
 }
+
+#[test]
+fn managed_proof_allows_only_an_empty_successor_by_explicit_opt_in() {
+    for case in ["ordinary", "nonempty", "proof"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lab");
+        let tx = replacement();
+        let mut app = Session::validator_lab(create(&root), Some(&tx)).unwrap();
+        let report = (case != "ordinary").then(|| app.enable_replacement_proof().unwrap());
+        init(&mut app).unwrap();
+        app.finalize_block(1, &[1; 32], &[]).unwrap();
+        app.commit().unwrap();
+        let replaced = app.finalize_block(2, &[2; 32], &[&tx]).unwrap();
+        app.commit().unwrap();
+        let second = Head {
+            height: 2,
+            block: [2; 32],
+            app_hash: replaced.app_hash,
+        };
+        if let Some(report) = report {
+            assert_eq!(report.try_recv().unwrap(), second);
+        }
+        if case == "proof" {
+            let third = app.finalize_block(3, &[3; 32], &[]).unwrap();
+            assert!(third.codes.is_empty());
+            assert_ne!(third.app_hash, second.app_hash);
+            app.commit().unwrap();
+            assert!(app.finalize_block(4, &[4; 32], &[]).is_err());
+            drop(app);
+            assert_eq!(
+                reopen(
+                    &root,
+                    Head {
+                        height: 3,
+                        block: [3; 32],
+                        app_hash: third.app_hash
+                    }
+                )
+                .info()
+                .unwrap()
+                .height,
+                3
+            );
+        } else {
+            let extra = (case == "nonempty").then_some(tx.as_slice());
+            assert!(app.finalize_block(3, &[3; 32], extra.as_slice()).is_err());
+            assert!(app.commit().is_err());
+            drop(app);
+            assert_eq!(reopen(&root, second).info().unwrap().height, 2);
+        }
+    }
+}
+
+#[test]
+fn managed_proof_requires_fresh_replacement_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut empty = Session::validator_lab(create(&dir.path().join("empty")), None).unwrap();
+    assert!(empty.enable_replacement_proof().is_err());
+    let cancel = signed(request(X, 9));
+    let mut app =
+        Session::validator_lab(create(&dir.path().join("cancel")), Some(&cancel)).unwrap();
+    assert!(app.enable_replacement_proof().is_err());
+    let tx = replacement();
+    let mut proof = Session::validator_lab(create(&dir.path().join("proof")), Some(&tx)).unwrap();
+    let _rx = proof.enable_replacement_proof().unwrap();
+    assert!(proof.enable_replacement_proof().is_err());
+    assert!(proof.pause_first_commit().is_err());
+    let mut late = Session::validator_lab(create(&dir.path().join("late")), Some(&tx)).unwrap();
+    init(&mut late).unwrap();
+    assert!(late.enable_replacement_proof().is_err());
+}

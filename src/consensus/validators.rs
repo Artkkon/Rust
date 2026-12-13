@@ -83,6 +83,11 @@ pub(super) enum Fifth {
 pub(super) enum Plan {
     Empty,
     Replace(Vec<u8>),
+    ProveReplace {
+        bytes: Vec<u8>,
+        helper: PathBuf,
+        digest: Id,
+    },
     RejoinReplace {
         bytes: Vec<u8>,
         cancellation: Vec<u8>,
@@ -99,6 +104,7 @@ impl Plan {
         match self {
             Self::Empty => None,
             Self::Replace(bytes)
+            | Self::ProveReplace { bytes, .. }
             | Self::RejoinReplace { bytes, .. }
             | Self::Cancel { bytes, .. } => Some(bytes),
         }
@@ -132,7 +138,7 @@ impl Plan {
         };
         match self {
             Self::Empty => Ok(()),
-            Self::Replace(bytes) => check(
+            Self::Replace(bytes) | Self::ProveReplace { bytes, .. } => check(
                 bytes,
                 false,
                 2,
@@ -190,6 +196,9 @@ pub(super) fn run(
     plan: &Plan,
 ) -> Result<Head, &'static str> {
     plan.check(&pins, labels)?;
+    if let Plan::ProveReplace { helper, digest, .. } = plan {
+        verify(helper, *digest).map_err(|_| "invalid head verifier path or digest")?;
+    }
     verify(exe, digest)?;
     let root = tempfile::tempdir().map_err(|_| ERROR)?;
     let result = network(exe, root.path(), pins, labels, plan);
@@ -281,7 +290,7 @@ fn network(
             }
         }
         match plan {
-            Plan::Replace(_) | Plan::RejoinReplace { .. }
+            Plan::Replace(_) | Plan::ProveReplace { .. } | Plan::RejoinReplace { .. }
                 if result.replica_epoch == 2
                     && result.authorization_epoch == 1
                     && result.authority == entries[0].0.next
@@ -298,6 +307,18 @@ fn network(
     } else {
         "height=1"
     };
+    let second_hash = reference.app_hash();
+    let proof = matches!(plan, Plan::ProveReplace { .. });
+    let target = if proof {
+        let before = reference.slot(&slot);
+        reference.execute(3, &[]).map_err(|_| fail())?;
+        if reference.slot(&slot) != before {
+            return Err(fail());
+        }
+        "height=3"
+    } else {
+        target
+    };
     let mut pauses = Vec::new();
     let mut servers = Vec::new();
     for (i, home) in homes.iter().enumerate() {
@@ -309,6 +330,9 @@ fn network(
             plan.operation()
         };
         let mut app = Session::validator_lab(store, operation).map_err(|_| fail())?;
+        if proof {
+            reports.push(app.enable_replacement_proof().map_err(|_| fail())?);
+        }
         if offline && i < 4 {
             pauses.push(app.pause_first_commit().map_err(|_| fail())?);
             if rejoin {
@@ -421,7 +445,7 @@ timeout_commit = "{interval}"
             if reports.len() != 4 {
                 return Err(fail());
             }
-            for rx in reports {
+            for rx in &reports {
                 let h = rx
                     .recv_timeout(Duration::from_secs(2))
                     .map_err(|_| fail())?;
@@ -502,13 +526,70 @@ timeout_commit = "{interval}"
             || store.view().slot(&slot) != reference.slot(&slot)
             || plan
                 .probe()
-                .is_some_and(|tx| store.view().accepts_proposal(3, &[tx]))
+                .is_some_and(|tx| store.view().accepts_proposal(head.height + 1, &[tx]))
             || plan
                 .operation()
-                .is_some_and(|tx| store.view().accepts_proposal(3, &[tx]))
+                .is_some_and(|tx| store.view().accepts_proposal(head.height + 1, &[tx]))
         {
             return Err(fail());
         }
     }
+    if let Plan::ProveReplace { helper, digest, .. } = plan {
+        if head.height != 3 || reports.len() != 5 {
+            return Err(fail());
+        }
+        let mut common = None;
+        for rx in reports {
+            let h = rx.try_recv().map_err(|_| fail())?;
+            if h.height != 2 || h.app_hash != second_hash || *common.get_or_insert(h) != h {
+                return Err(fail());
+            }
+        }
+        let second = common.ok_or_else(fail)?;
+        verify(helper, *digest).map_err(|_| fail())?;
+        verify_stopped_heads(helper, &homes, chain, &keys, second)?;
+        // Report the authenticated replacement, never the unproven successor state.
+        return Ok(second);
+    }
     Ok(head)
+}
+
+fn verify_stopped_heads(
+    helper: &Path,
+    homes: &[PathBuf; 5],
+    chain: &str,
+    keys: &[Id; 5],
+    second: Head,
+) -> io::Result<()> {
+    let hex = |id: Id| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let block = hex(second.block);
+    let app = hex(second.app_hash);
+    let prefix = format!("DHHEAD1 height=2 block={block} app={app} signed-height=3 validators=");
+    let mut agreed = None;
+    for home in homes {
+        let mut cmd = std::process::Command::new(helper);
+        cmd.arg("--verify-head")
+            .arg(home.join("data"))
+            .arg(chain)
+            .arg("2")
+            .arg(&block)
+            .arg(&app)
+            .args(keys.map(hex));
+        let out = super::restart::bounded_output(&mut cmd).map_err(|_| fail())?;
+        let roster = std::str::from_utf8(&out)
+            .ok()
+            .and_then(|s| s.strip_prefix(&prefix))
+            .and_then(|s| s.strip_suffix('\n'))
+            .ok_or_else(fail)?;
+        if roster.len() != 64
+            || !roster
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || agreed.as_deref().is_some_and(|prior| prior != roster)
+        {
+            return Err(fail());
+        }
+        agreed = Some(roster.to_owned());
+    }
+    Ok(())
 }

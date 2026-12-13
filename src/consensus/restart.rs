@@ -26,12 +26,6 @@ pub(super) fn export(
     chain: &[u8],
     prior: Head,
 ) -> Result<Engine, &'static str> {
-    use std::{
-        io::Read,
-        process::{Command, Stdio},
-        thread,
-        time::{Duration, Instant},
-    };
     if !exe.is_absolute() || !exe.is_file() || !data.is_dir() {
         return Err(INVALID);
     }
@@ -43,11 +37,23 @@ pub(super) fn export(
         return Err(INVALID);
     }
     let hex = |id: [u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let mut child = Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .arg(data)
         .arg(std::str::from_utf8(chain).map_err(|_| INVALID)?)
         .arg(hex(prior.block))
-        .arg(hex(prior.app_hash))
+        .arg(hex(prior.app_hash));
+    parse(&bounded_output(&mut command)?)
+}
+
+pub(super) fn bounded_output(command: &mut std::process::Command) -> Result<Vec<u8>, &'static str> {
+    use std::{
+        io::Read,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -79,7 +85,7 @@ pub(super) fn export(
     if bytes.len() > LIMIT {
         return Err(EXPORT);
     }
-    parse(&bytes)
+    Ok(bytes)
 }
 
 fn parse(data: &[u8]) -> Result<Engine, &'static str> {

@@ -42,11 +42,14 @@ struct Lab {
     operation: Option<Vec<u8>>,
     pause: Option<(Sender<Head>, Receiver<()>)>,
     report: Option<Sender<Head>>,
+    successor: bool,
 }
 
 impl Lab {
     fn target(&self) -> u64 {
-        if self.operation.is_some() {
+        if self.successor {
+            3
+        } else if self.operation.is_some() {
             2
         } else {
             1
@@ -55,6 +58,7 @@ impl Lab {
     fn block(&self, h: i64) -> Result<Option<&[u8]>, Error> {
         match h {
             1 => Ok(None),
+            3 if self.successor => Ok(None),
             2 if self.operation.is_some() => Ok(self.operation.as_deref()),
             _ => Err(Error::Block),
         }
@@ -99,6 +103,7 @@ impl<'a> Session<'a> {
             operation: operation.map(<[u8]>::to_vec),
             pause: None,
             report: None,
+            successor: false,
         });
         Ok(app)
     }
@@ -106,7 +111,10 @@ impl<'a> Session<'a> {
     /// Disposable fault experiment only. Never pause a normal ABCI session.
     pub fn pause_first_commit(&mut self) -> Result<(Receiver<Head>, Sender<()>), Error> {
         let lab = self.lab.as_mut().ok_or(Error::Order)?;
-        if lab.pause.is_some() || lab.operation.is_none() || !matches!(self.phase, Phase::NeedInit)
+        if lab.successor
+            || lab.pause.is_some()
+            || lab.operation.is_none()
+            || !matches!(self.phase, Phase::NeedInit)
         {
             return Err(Error::Order);
         }
@@ -126,6 +134,19 @@ impl<'a> Session<'a> {
         let (send, recv) = channel();
         lab.report = Some(send);
         Ok(recv)
+    }
+
+    /// Only the explicit proof lab can extend a replacement by one empty block.
+    pub fn enable_replacement_proof(&mut self) -> Result<Receiver<Head>, Error> {
+        let lab = self.lab.as_ref().ok_or(Error::Order)?;
+        let tx = wire::decode(lab.operation.as_deref().ok_or(Error::Order)?)
+            .map_err(|_| Error::Block)?;
+        if lab.pause.is_some() || !matches!(tx.action, wire::Action::Replace { .. }) {
+            return Err(Error::Order);
+        }
+        let rx = self.report_second_commit()?;
+        self.lab.as_mut().ok_or(Error::Order)?.successor = true;
+        Ok(rx)
     }
 
     /// Only the offline, externally pinned runner uses this restriction.

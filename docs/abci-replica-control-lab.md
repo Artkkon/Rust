@@ -1029,7 +1029,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | --prove-replace replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1052,7 +1052,30 @@ receives the same bytes. PrepareProposal selects an empty first block
 and then the replacement within the engine's byte budget. ProcessProposal
 and FinalizeBlock require the exact planned transaction list at each
 height. This exercises an application-supplied proposal, without RPC
-submission or mempool propagation. No third block can be published.
+submission or mempool propagation. The positional replacement mode stops at height two.
+
+Only `--prove-replace` extends the plan by exactly one empty third
+block. Supply a trusted immutable absolute path and SHA-256 digest for
+the Go helper built above. The supervisor checks the digest before
+starting the lab and again before verification. Each application reports
+the head it published at height two before processing the successor.
+All five reports must agree and match the AppHash from independent local
+execution of the signed replacement. The successor changes the height-bound
+AppHash while preserving the replacement slot. No fourth block is allowed.
+
+Once the engines have stopped and the five height-three checkpoints
+have reopened successfully, the supervisor invokes `--verify-head` on
+each blockstore with the original five validator keys and the agreed
+height-two block hash and AppHash. Each call has a 15-second deadline
+and a 512-byte output limit. All five DHHEAD1 reports must match the
+requested head and agree on the validator hash. Any failure suppresses
+the success report. The output names the authenticated height **two**.
+The signed third header authenticates the preceding state. Its own
+post-execution state would need a further signed successor.
+
+This checks a historical state under fixed local trust. Five copies of
+the evidence describe one quorum. The experiment provides no freshness
+guarantee, standalone slot proof, physical host separation or writer rights.
 
 Use the explicit `--cancel` form for a cancellation signed by the pinned
 cancellation authority. A positional replacement file still requires
@@ -1123,8 +1146,8 @@ must also match local execution of the planned blocks. The command reopens
 all five stores against the common head before removing the temporary
 homes. For a replacement, every reopened slot must match the reference at
 replica epoch two with the successor authority and reject a replay at
-height three. This does not independently verify vote signatures, activate replicas
-or reuse signing state. Forced termination of the parent may leave child
+the next height. Only the proof mode independently verifies vote signatures.
+No mode activates replicas or reuses signing state across experiments. Forced termination of the parent may leave child
 processes or private temporary keys behind.
 
 The setup commands have individual ten-second limits. The supervisor
@@ -1132,8 +1155,15 @@ allows 65 seconds for catch-up modes and 45 seconds otherwise. Connection
 timeouts and cleanup are separate. A failed run cannot resume from these
 temporary homes. Use a fresh run for a new experiment.
 
-With DH_COMETBFT pointing to a trusted v0.38.27 executable, the focused
-tests build their own synthetic inputs and compute the local test digest.
+Set DH_COMETBFT to a trusted v0.38.27 executable and DH_DHRE_EXPORT to
+the trusted helper built above. The tests generate synthetic inputs and
+compute local executable digests. To run just the replacement proof:
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_proof
+```
+
+For the combined validator suite:
 
 ```text
 cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace

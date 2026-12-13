@@ -356,3 +356,68 @@ fn managed_rejoin_replace_requires_two_independently_valid_operations() {
     );
     check(&crate::signed(short), &probe, "remain valid at height 3");
 }
+
+#[test]
+#[ignore = "requires trusted DH_COMETBFT and DH_DHRE_EXPORT executables"]
+fn managed_proof_authenticates_replacement_at_two_with_block_three() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let helper = fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").unwrap()).unwrap();
+    let out = launch(
+        root,
+        &exe,
+        &digest(&exe),
+        &[
+            "--prove-replace",
+            "tx",
+            helper.to_str().unwrap(),
+            &digest(&helper),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let line = String::from_utf8(out.stdout).unwrap();
+    let hash = line
+        .trim_end()
+        .strip_prefix("DHAC lab five-replaced-verified-by-height-3 height=2 AppHash=")
+        .unwrap()
+        .strip_suffix(". No activation.")
+        .unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[test]
+fn managed_proof_rejects_bad_helper_pin_and_wrong_action_before_launch() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let path = std::env::current_exe().unwrap();
+    let check = |reason: &str| {
+        let out = launch(
+            root,
+            Path::new("absent"),
+            &"00".repeat(32),
+            &[
+                "--prove-replace",
+                "tx",
+                path.to_str().unwrap(),
+                &"00".repeat(32),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    };
+    check("invalid head verifier");
+    fs::write(
+        root.join("tx"),
+        crate::signed(crate::unsigned(&crate::fixture(), false)),
+    )
+    .unwrap();
+    check("invalid signed replacement");
+}
