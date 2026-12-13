@@ -55,6 +55,8 @@ mod recovery {
 
 #[path = "observer.rs"]
 mod observer;
+#[path = "recovery_gate.rs"]
+mod recovery_gate;
 #[path = "restart.rs"]
 mod restart;
 #[path = "validators.rs"]
@@ -248,7 +250,7 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
         }
         (
             Some("recover-five-db"),
-            [_, _, _, _, _, _, _, _, _, tx, homes, helper, digest, anchor],
+            [_, _, _, _, _, _, _, _, _, tx, homes, helper, digest, anchor, observers, archive, pin],
         ) => {
             let first = head(&params[..3])?;
             let second = head(&params[3..6])?;
@@ -272,12 +274,22 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 second,
                 third.block,
                 || {
+                    recovery_gate::check(
+                        &entries[0].0,
+                        &keys,
+                        roster,
+                        second,
+                        third.block,
+                        Path::new(observers),
+                        Path::new(archive),
+                        id(pin)?,
+                    )?;
                     Store::recover_five(root, &keys, &entries, first, second, &bytes, |_| {})
                         .map_err(|_| STORAGE)
                 },
             )?;
             return Ok(report(
-                &format!("five-anchored-history-verified writes={count}"),
+                &format!("five-fresh-history-verified writes={count}"),
                 second,
             ));
         }
@@ -460,7 +472,7 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
 
 pub fn checkpoint_command(args: impl Iterator<Item = OsString>) -> ExitCode {
     // Keep one extra argument beyond the longest valid command to reject suffixes.
-    match run(&args.take(19).collect::<Vec<_>>()) {
+    match run(&args.take(22).collect::<Vec<_>>()) {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS

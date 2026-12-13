@@ -663,3 +663,43 @@ fn quorum_archive_rejects_symlink() {
         .is_err());
     assert!(quorum.save(&alias).is_err());
 }
+
+#[test]
+fn live_pipe_binds_nonce_candidate_client_and_frame_limit() {
+    let t = trust(1);
+    let mut captured = Vec::new();
+    let result = t.verify_live(head(), |nonce, _| {
+        let q = t.sign_read(&key(10), head(), nonce);
+        captured = q.clone();
+        for i in 11..15 {
+            captured.extend(t.fixture_reply(&q, &key(i), head()).unwrap());
+        }
+        Some(captured.clone())
+    });
+    assert_eq!(result, Some(Decision::Confirmed));
+    assert_eq!(t.verify_live(head(), |_, _| Some(captured)), None);
+    for fault in 0..4 {
+        assert_eq!(
+            t.verify_live(head(), |nonce, _| {
+                let mut query = t.sign_read(&key(10), head(), nonce);
+                match fault {
+                    0 => query[231] ^= 1,
+                    1 => {
+                        query = t.sign_read(
+                            &key(10),
+                            Observation {
+                                app: [8; 32],
+                                ..head()
+                            },
+                            nonce,
+                        )
+                    }
+                    2 => query.resize(super::freshness::MAX_BATCH + 201, 0),
+                    _ => query.truncate(231),
+                }
+                Some(query)
+            }),
+            None
+        );
+    }
+}

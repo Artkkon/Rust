@@ -516,6 +516,38 @@ timeout_commit = "{interval}"
             .output()
             .unwrap();
         assert!(saved.status.success(), "{saved:?}");
+        let (trust, head) = observer_fixture(&fs::read("anchor/head.bin").unwrap());
+        assert!(
+            head.block == second.block
+                && head.app == second.app_hash
+                && head.successor == tip.block
+        );
+        let round = trust
+            .begin_storage(&crate::key(80), head, Duration::from_secs(60))
+            .unwrap();
+        let mut receipts = Vec::new();
+        for i in 0..5 {
+            let key = crate::key(81 + i);
+            let observer = crate::freshness::Observer::create(
+                &std::path::PathBuf::from(format!("observer{i}")),
+                &trust,
+                &key,
+                head,
+            )
+            .unwrap();
+            if i < 4 {
+                receipts.push(observer.receipt(round.query()).unwrap());
+            }
+        }
+        let archive = round.finish(&receipts).unwrap();
+        archive.save(std::path::Path::new("storage")).unwrap();
+        fs::write("storage-pin", hex(&archive.archive_digest())).unwrap();
+        let mut config = b"DHO1".to_vec();
+        config.extend(1u64.to_be_bytes());
+        for i in 80..=85 {
+            config.extend(crate::public(i));
+        }
+        fs::write("observers", config).unwrap();
         fs::rename(dir.keep(), "engines").unwrap();
         let group = std::path::Path::new("five");
         fs::create_dir(group).unwrap();
@@ -593,6 +625,27 @@ timeout_commit = "{interval}"
     );
 }
 
+// The original DHA1 comes from the trusted run before fault injection.
+fn observer_fixture(record: &[u8]) -> (crate::freshness::Trust, crate::freshness::Observation) {
+    use sha2::{Digest, Sha256};
+    let trust = crate::freshness::Trust::new(
+        Sha256::digest(b"dh-state").into(),
+        pins(X).group,
+        1,
+        record[36..68].try_into().unwrap(),
+        crate::public(80),
+        [81, 82, 83, 84, 85].map(crate::public),
+    )
+    .unwrap();
+    let head = crate::freshness::Observation {
+        height: 2,
+        block: record[76..108].try_into().unwrap(),
+        app: record[108..140].try_into().unwrap(),
+        successor: record[140..172].try_into().unwrap(),
+    };
+    (trust, head)
+}
+
 #[test]
 #[ignore = "requires Go, trusted DH_COMETBFT and DH_DHRE_EXPORT"]
 fn network_supervisor_history() {
@@ -635,10 +688,34 @@ fn network_supervisor_history() {
     let anchor = root.join("anchor");
     let record = anchor.join("head.bin");
     let original = fs::read(&record).unwrap();
+    use crate::freshness::{Observation, Observer};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+    let (trust, head) = observer_fixture(&original);
+    let pin = fs::read_to_string(root.join("storage-pin")).unwrap();
+    let later = Observation {
+        height: 3,
+        block: head.successor,
+        app: [9; 32],
+        successor: [10; 32],
+    };
+    Observer::create(&root.join("later"), &trust, &crate::key(85), later).unwrap();
+    #[derive(Clone, Copy, PartialEq)]
+    enum ReadMode {
+        Four,
+        Three,
+        Veto,
+        Replay,
+        Truncated,
+    }
+    let mode = std::cell::Cell::new(ReadMode::Four);
+    let captured = std::cell::RefCell::new(Vec::new());
     let check = |params: &[&str], writes: Option<usize>, failure: &str| {
         let saved = fs::read(&record).ok();
         let before = snapshot();
-        let out = Command::new(env!("CARGO_BIN_EXE_rust"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_rust"))
             .current_dir(root)
             .args([
                 "demo-dhax-checkpoint",
@@ -652,14 +729,58 @@ fn network_supervisor_history() {
             .arg(&helper)
             .arg(&digest)
             .arg(&anchor)
-            .output()
+            .args(["observers", "storage", &pin])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        let mut line = String::new();
+        BufReader::new(process.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(
+            !line.is_empty(),
+            writes.is_some() || failure == "fresh observer quorum",
+            "{line}"
+        );
+        if !line.is_empty() {
+            let raw = line.trim_end().strip_prefix("DHREAD1 ").unwrap();
+            assert_eq!(raw.len(), 64);
+            let nonce =
+                std::array::from_fn(|i| u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).unwrap());
+            let query = trust.sign_read(&crate::key(80), head, nonce);
+            let mut batch = query.clone();
+            for i in 0..4 {
+                let key = crate::key(81 + i);
+                let observer =
+                    Observer::reopen(&root.join(format!("observer{i}")), &trust, &key).unwrap();
+                batch.extend(observer.answer(&query).unwrap());
+            }
+            match mode.get() {
+                ReadMode::Three => {
+                    captured.replace(batch.clone());
+                    batch.truncate(batch.len() - 201);
+                }
+                ReadMode::Veto => batch.extend(
+                    Observer::reopen(&root.join("later"), &trust, &crate::key(85))
+                        .unwrap()
+                        .answer(&query)
+                        .unwrap(),
+                ),
+                ReadMode::Replay => batch = captured.borrow().clone(),
+                ReadMode::Truncated => batch.push(0),
+                ReadMode::Four => {}
+            }
+            process.stdin.take().unwrap().write_all(&batch).unwrap();
+        }
+        let out = process.wait_with_output().unwrap();
         assert_eq!(fs::read(&record).ok(), saved);
         if let Some(count) = writes {
             assert!(out.status.success(), "{out:?}");
             let hash = args[5].to_ascii_lowercase();
             let expected = format!(
-                "DHAC lab five-anchored-history-verified writes={count} height=2 AppHash={hash}. No activation."
+                "DHAC lab five-fresh-history-verified writes={count} height=2 AppHash={hash}. No activation."
             );
             assert_eq!(String::from_utf8(out.stdout).unwrap().trim_end(), expected);
         } else {
@@ -726,6 +847,29 @@ fn network_supervisor_history() {
     fs::write(&record, &fork).unwrap();
     reject_anchor();
     fs::write(&record, &original).unwrap();
+    let archive = root.join("storage");
+    let bytes = fs::read(&archive).unwrap();
+    fs::write(&archive, &bytes[..bytes.len() - 1]).unwrap();
+    check(&args, None, "invalid storage quorum archive");
+    fs::write(&archive, bytes).unwrap();
+    let config = root.join("observers");
+    let good = fs::read(&config).unwrap();
+    let mut bad = good.clone();
+    bad[12..44].copy_from_slice(&pins(X).owner);
+    fs::write(&config, bad).unwrap();
+    check(&args, None, "invalid observer configuration");
+    fs::write(&config, good).unwrap();
+    for fault in [
+        ReadMode::Three,
+        ReadMode::Replay,
+        ReadMode::Truncated,
+        ReadMode::Veto,
+    ] {
+        mode.set(fault);
+        check(&args, None, "fresh observer quorum");
+        assert!(!lock.exists());
+    }
+    mode.set(ReadMode::Four);
     check(&args, Some(2), "");
     assert_eq!(snapshot(), vec![before[0].clone(); 5]);
     check(&args, Some(0), "");

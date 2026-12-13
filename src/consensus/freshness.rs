@@ -1,14 +1,18 @@
 //! Offline read protocol for the fixed five-observer lab. No activation.
 use super::roles::strict_key;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
 #[path = "freshness_archive.rs"]
 mod archive;
+#[cfg(test)]
 #[path = "freshness_store.rs"]
 mod store;
+#[cfg(test)]
 pub(super) use store::Observer;
 
 type Id = [u8; 32];
@@ -20,6 +24,7 @@ const HEAD: usize = 8 + 3 * 32;
 const QUERY_BODY: usize = 32 + 32 + HEAD;
 const REPLY_BODY: usize = 32 + 1 + HEAD;
 const LIMIT: usize = 10;
+pub(super) const MAX_BATCH: usize = QUERY_BODY + 64 + LIMIT * (REPLY_BODY + 64);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Observation {
@@ -37,6 +42,7 @@ impl Observation {
             && self.block != self.successor
     }
 
+    #[cfg(test)]
     fn append(self, bytes: &mut Vec<u8>) {
         bytes.extend(self.height.to_be_bytes());
         bytes.extend(self.block);
@@ -58,6 +64,7 @@ impl Observation {
     }
 }
 
+#[cfg(test)]
 fn seal(key: &SigningKey, domain: &[u8], mut body: Vec<u8>) -> Vec<u8> {
     let sig = key.sign(&[domain, &body].concat());
     body.extend(sig.to_bytes());
@@ -119,6 +126,52 @@ impl Trust {
         })
     }
 
+    // The verifier owns the nonce and the clock. Only the external client signs.
+    pub fn verify_live(
+        &self,
+        candidate: Observation,
+        exchange: impl FnOnce(Id, Instant) -> Option<Vec<u8>>,
+    ) -> Option<Decision> {
+        const QUERY_SIZE: usize = QUERY_BODY + 64;
+        const FRAME: usize = REPLY_BODY + 64;
+        let deadline = Instant::now().checked_add(Duration::from_secs(30))?;
+        let mut nonce = [0; 32];
+        OsRng.try_fill_bytes(&mut nonce).ok()?;
+        if nonce == [0; 32] {
+            return None;
+        }
+        let batch = exchange(nonce, deadline)?;
+        let query = batch.get(..QUERY_SIZE)?;
+        let rest = &batch[QUERY_SIZE..];
+        if query[32..64] != nonce
+            || self.requested(QUERY, query) != Some(candidate)
+            || rest.len() > LIMIT * FRAME
+            || rest.len() % FRAME != 0
+        {
+            return None;
+        }
+        let replies: Vec<_> = rest.chunks_exact(FRAME).map(|f| f.to_vec()).collect();
+        Some(
+            Attempt {
+                trust: self,
+                query: query.to_vec(),
+                candidate,
+                deadline,
+            }
+            .finish(&replies),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn sign_read(&self, client: &SigningKey, candidate: Observation, nonce: Id) -> Vec<u8> {
+        assert!(client.verifying_key() == self.client && candidate.valid() && nonce != [0; 32]);
+        let mut body = self.context.to_vec();
+        body.extend(nonce);
+        candidate.append(&mut body);
+        seal(client, QUERY, body)
+    }
+
+    #[cfg(test)]
     pub fn begin(
         &self,
         client: &SigningKey,
@@ -128,6 +181,7 @@ impl Trust {
         self.begin_signed(client, candidate, window, QUERY)
     }
 
+    #[cfg(test)]
     pub fn begin_storage(
         &self,
         client: &SigningKey,
@@ -138,6 +192,7 @@ impl Trust {
             .map(StorageRound)
     }
 
+    #[cfg(test)]
     fn begin_signed(
         &self,
         client: &SigningKey,
@@ -208,6 +263,7 @@ pub(super) enum Decision {
 }
 
 impl Attempt<'_> {
+    #[cfg(test)]
     pub fn query(&self) -> &[u8] {
         &self.query
     }
@@ -258,6 +314,7 @@ impl Attempt<'_> {
 }
 
 // A historical acknowledgment is never a successful live read.
+#[cfg(test)]
 pub(super) struct StorageRound<'a>(Attempt<'a>);
 
 #[derive(PartialEq, Eq)]
@@ -275,6 +332,7 @@ impl std::fmt::Debug for StorageQuorum {
     }
 }
 
+#[cfg(test)]
 impl StorageQuorum {
     // Low five bits in pinned operator order, only for this exact query.
     pub fn signers_for(&self, query: &[u8]) -> Option<u8> {
@@ -282,6 +340,7 @@ impl StorageQuorum {
     }
 }
 
+#[cfg(test)]
 impl StorageRound<'_> {
     pub fn query(&self) -> &[u8] {
         self.0.query()

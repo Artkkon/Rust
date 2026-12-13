@@ -3,11 +3,14 @@ use super::{
     Id, Observation, StorageQuorum, Trust, QUERY_BODY, REPLY_BODY, STORAGE_QUERY, STORAGE_RECEIPT,
 };
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::io::Write;
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::Path,
 };
+#[cfg(test)]
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 4] = b"DHQ1";
@@ -37,6 +40,7 @@ fn load(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 impl StorageQuorum {
     fn encode(&self) -> Vec<u8> {
         let mut data = Vec::with_capacity(MAX);

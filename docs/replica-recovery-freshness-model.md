@@ -1,8 +1,9 @@
 # Recovery freshness with five independent observers
 
-Status: proposed isolated experiment, 2026-12-13. The finite model, signed
-reads, storage receipts, archives and observer storage run in the test harness. [CometBFT control plane](adr-cometbft-replica-control.md)
-and [anchored recovery](abci-replica-control-lab.md) remain unchanged.
+Status: isolated offline experiment, 2026-12-13. The
+[stopped-engine recovery command](abci-replica-control-lab.md) verifies
+historical receipts and fresh reads. Observer storage and signing remain
+test fixtures. No production recovery or activation is enabled.
 
 ## What this can detect
 
@@ -120,8 +121,8 @@ challenge and context mismatches, and veto ordering.
 
 ## Signed read exchange v1
 
-The [read implementation](../src/consensus/freshness.rs) is compiled only
-by the ABCI state tests. It uses dedicated Ed25519 keys, canonical
+The [read implementation](../src/consensus/freshness.rs) is shared by the offline
+verifier and the ABCI state tests. It uses dedicated Ed25519 keys, canonical
 prime-order public keys and strict verification. Independent configuration
 pins one client key and five distinct operator keys in slot order.
 Each observer signs its own checked local record, even when the query
@@ -279,4 +280,4 @@ The child-exit test models a process crash immediately before and after
 publication. Its separate pin file is a test fixture in the same temporary
 directory. It does not simulate independent custody or power loss.
 
-Keep this experiment disconnected from live recovery until reviewed.
+Keep the offline experiment isolated from running nodes and production recovery.

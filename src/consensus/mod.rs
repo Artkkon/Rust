@@ -6,6 +6,7 @@ mod proposal_wire {
     include!("proposal_wire.rs");
 }
 mod durable;
+mod freshness;
 mod info;
 mod init_chain;
 mod transport;

@@ -693,7 +693,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- supervisor_e
 ### Recover offline checkpoints against five stopped engine histories
 
 ```text
-demo-dhax-checkpoint recover-five-db <pins> <genesis> <checkpoint-root> 1 <block1> <apphash1> 2 <block2> <apphash2> 3 <block3> <apphash3> <replacement.dhax> <engine-root> <absolute-dhre-export> <helper-sha256> <absolute-anchor-dir>
+demo-dhax-checkpoint recover-five-db <pins> <genesis> <checkpoint-root> 1 <block1> <apphash1> 2 <block2> <apphash2> 3 <block3> <apphash3> <replacement.dhax> <engine-root> <absolute-dhre-export> <helper-sha256> <absolute-anchor-dir> <observers.dho1> <storage.dhq1> <archive-sha256>
 ```
 
 Use the same five standalone checkpoints as `recover-five`. Keep them
@@ -702,12 +702,12 @@ through `engine-root/node4`. Both roots and the helper must stay under
 exclusive trusted control throughout the run. Supply the validator keys,
 heads and executable digest independently. Rebuild the helper below.
 
-The last argument is mandatory. Supply an existing private DHA1 anchor
+All arguments are mandatory. Supply an existing private DHA1 anchor
 directory outside both roots. Establish it during a trusted observation
 of block two signed by block three using `--init-tip-anchor` as described
 below. Keep this directory independent of engine and checkpoint backups.
 Never initialize it from the candidate recovery copy. The older invocation
-without an anchor fails. The separate `recover-five` experiment remains
+without the observer evidence or anchor fails. The separate `recover-five` experiment remains
 unanchored and must never serve as a fallback.
 
 Each engine must be aligned with the supplied third head. The helper
@@ -731,12 +731,35 @@ If the process exits while holding the lock, preserve the files for
 independent inspection. A late failure may leave published checkpoints.
 Recovery never breaks an existing lock or reverses completed writes.
 
+While holding the anchor lock, the offline command requires an independently
+provisioned binary DHO1 file (204 bytes). Supply ASCII `DHO1`, a nonzero
+big-endian u64 observation epoch, the 32-byte client public key and five
+ordered 32-byte observer public keys. All six keys must be distinct and
+separate from the validators and DHAX authorities. The verified chain,
+group and validator roster complete the signed context. Supply the
+SHA-256 of the historical DHQ1 archive as 64 hex digits from independent
+custody. The archive must acknowledge exactly the anchored head with
+at least four distinct valid receipts. Keep all trust inputs outside
+the recovery data and under exclusive control.
+
+Use private binary pipes with the [signed read protocol](replica-recovery-freshness-model.md).
+After these checks stdout emits `DHREAD1 <64 lowercase hex digits>` and
+a newline. The external client signs the query for its independently
+checked candidate using this fresh nonce. Send a 232-byte signed query,
+then up to ten complete 201-byte replies on stdin and close the pipe.
+The 30-second monotonic window includes challenge generation, collection
+and signature checks. Four distinct matches are required. A signed
+higher or same-height conflicting reply in the submitted batch vetoes
+even four matches. The collector is trusted to forward all replies.
+A challenge alone never indicates success. Check exit status and the
+final `five-fresh-history-verified` report. Retries need a new exchange.
+
 The reported height is **two**. The third AppHash is checked against
 local engine state and the supplied pin. Proving it by a later signed
-header would require block four. This detects rollback relative to the
-trusted anchor only. It cannot detect rollback of the anchor together
-with the databases, prove global freshness or establish independent
-operators. No engine home is repaired or restarted.
+header would require block four. The read checks a previously recorded
+observation under the model assumptions. It cannot prove global freshness,
+independent custody or absence of withheld replies. No engine home is
+repaired or restarted.
 
 With Go on PATH and trusted DH_COMETBFT and DH_DHRE_EXPORT binaries,
 run the following test. A child runs five loopback engines, stops them,
@@ -744,7 +767,11 @@ then exits without cleanup after publishing three standalone checkpoints.
 Fresh CLI processes reject a missing fifth blockstore, a wrong first
 block and a re-signed transaction. They also reject a busy or missing
 anchor and simulated checksummed records for a later height or conflicting
-successor. The original anchor permits two writes, then zero on retry.
+successor. Local test observers exercise a damaged archive, role-key reuse,
+three matches, replay, incomplete framing and a fifth higher reply.
+All refusals preserve the five checkpoint images. Four matching replies
+permit two writes, then zero on a fresh retry. The observers and client
+are fixtures on the same host.
 The Go test `TestAnchorRestart` separately exercises signed advancement
 and refusal of an older signed history.
 
