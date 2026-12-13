@@ -80,11 +80,16 @@ pub(super) enum Fifth {
     Offline,
     Rejoin,
 }
+pub(super) enum ProofMode {
+    Online,
+    Offline,
+    ReplayFifth,
+}
 pub(super) enum Plan {
     Empty,
     Replace(Vec<u8>),
     ProveReplace {
-        offline: bool,
+        mode: ProofMode,
         bytes: Vec<u8>,
         helper: PathBuf,
         digest: Id,
@@ -252,7 +257,13 @@ fn network(
                 ..
             }
     );
-    let offline_proof = matches!(plan, Plan::ProveReplace { offline: true, .. });
+    let offline_proof = matches!(
+        plan,
+        Plan::ProveReplace {
+            mode: ProofMode::Offline | ProofMode::ReplayFifth,
+            ..
+        }
+    );
     let offline = offline_proof
         || rejoin
         || matches!(
@@ -561,6 +572,37 @@ timeout_commit = "{interval}"
             second,
             offline_proof.then_some(head.block),
         )?;
+        // Only after every stopped blockstore passed verification. Replay
+        // locally, without importing another application's checkpoint.
+        if let Plan::ProveReplace {
+            mode: ProofMode::ReplayFifth,
+            bytes,
+            ..
+        } = plan
+        {
+            let path = homes[4].join("lab");
+            let first = stopped.ok_or_else(fail)?;
+            let store = Store::reopen(&path, &keys, &entries, first)?;
+            if store.verified_head()? != first || store.view().slot(&slot) != first_slot {
+                return Err(fail());
+            }
+            let mut app = Session::pinned(store, second).map_err(|_| fail())?;
+            let result = app
+                .finalize_block(2, &second.block, &[bytes])
+                .map_err(|_| fail())?;
+            if result.codes != [0] || result.app_hash != second.app_hash {
+                return Err(fail());
+            }
+            app.commit().map_err(|_| fail())?;
+            drop(app);
+            let restored = Store::reopen(&path, &keys, &entries, second)?;
+            if restored.verified_head()? != second
+                || restored.view().slot(&slot) != reference.slot(&slot)
+                || restored.view().accepts_proposal(3, &[bytes])
+            {
+                return Err(fail());
+            }
+        }
         // Report the authenticated replacement, never the unproven successor state.
         return Ok(second);
     }

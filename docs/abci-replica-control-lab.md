@@ -1029,7 +1029,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1164,6 +1164,24 @@ go -C tools/dhre-export test -mod=readonly -run TestOfflineHead -count=1
 cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_four_proof
 ```
 
+The optional `--prove-replay-replace` experiment adds a recovery step to
+`--prove-offline-replace`. Only after all four reports pass, the supervisor
+reopens node4's original application checkpoint at height one and executes
+the supplied signed replacement locally in a session pinned to the verified
+height-two block ID and AppHash. A different valid operation cannot publish
+a mismatching state. After commit, the supervisor reopens the checkpoint,
+checks the exact replacement slot and verifies that replay is rejected.
+
+This is application-only recovery in a disposable home. The fifth engine
+stays stopped at height one and lacks block two. Never restart it against
+the advanced application or reuse this home. The experiment neither
+synchronizes the engine nor activates any replica. Run the new cases with
+the same executable settings as the previous scenario.
+
+```
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_verified_replay
+```
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1172,7 +1190,7 @@ must also match local execution of the planned blocks. The command reopens
 all five stores against the common head before removing the temporary
 homes. For a replacement, every reopened slot must match the reference at
 replica epoch two with the successor authority and reject a replay at
-the next height. Only the two proof modes independently verify vote signatures.
+the next height. Only the proof modes independently verify vote signatures.
 No mode activates replicas or reuses signing state across experiments. Forced termination of the parent may leave child
 processes or private temporary keys behind.
 
@@ -1192,7 +1210,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- --include-ig
 For the combined validator suite:
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay
 ```
 
 ## Node-managed observer at genesis

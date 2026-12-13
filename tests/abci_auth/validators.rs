@@ -452,3 +452,34 @@ fn managed_four_proof_stopped_fifth_never_signs_successor() {
     assert_eq!(hash.len(), 64);
     assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
 }
+
+#[test]
+#[ignore = "requires trusted DH_COMETBFT and DH_DHRE_EXPORT executables"]
+fn managed_verified_replay_reopens_fifth_at_authenticated_height() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let helper = fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").unwrap()).unwrap();
+    let out = launch(
+        root,
+        &exe,
+        &digest(&exe),
+        &[
+            "--prove-replay-replace",
+            "tx",
+            helper.to_str().unwrap(),
+            &digest(&helper),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let line = String::from_utf8(out.stdout).unwrap();
+    let hash = line
+        .trim_end()
+        .strip_prefix("DHAC lab four-verified-node4-app-replayed height=2 AppHash=")
+        .unwrap()
+        .strip_suffix(". No activation.")
+        .unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+}

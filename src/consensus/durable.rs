@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -68,17 +68,24 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
     let pins = parse_pins(std::str::from_utf8(&raw).map_err(|_| INVALID)?).ok_or(INVALID)?;
     let config = read_file(Path::new(config), 768)?;
     if mode == "abci-validator-lab" {
-        use validators::{Fifth, Plan};
+        use validators::{Fifth, Plan, ProofMode};
         let transaction = |path: &OsString| read_file(Path::new(path), wire::MAX_BYTES);
         let (digest, plan) = match params {
             [digest] => (digest, Plan::Empty),
             [digest, flag, tx, helper, sha]
-                if flag == "--prove-replace" || flag == "--prove-offline-replace" =>
+                if flag == "--prove-replace"
+                    || flag == "--prove-offline-replace"
+                    || flag == "--prove-replay-replace" =>
             {
                 (
                     digest,
                     Plan::ProveReplace {
-                        offline: flag == "--prove-offline-replace",
+                        mode: match flag.to_str() {
+                            Some("--prove-replay-replace") => ProofMode::ReplayFifth,
+                            Some("--prove-offline-replace") => ProofMode::Offline,
+                            Some("--prove-replace") => ProofMode::Online,
+                            _ => return Err(CHECKPOINT_USAGE),
+                        },
                         bytes: transaction(tx)?,
                         helper: helper.into(),
                         digest: id(sha)?,
@@ -93,7 +100,8 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 },
             ),
             [digest, tx]
-                if tx != "--prove-offline-replace"
+                if tx != "--prove-replay-replace"
+                    && tx != "--prove-offline-replace"
                     && tx != "--prove-replace"
                     && tx != "--catch-up-replace"
                     && tx != "--cancel"
@@ -129,9 +137,14 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
             super::preview::labels(&mut std::str::from_utf8(&config).map_err(|_| INVALID)?.lines())
                 .ok_or(INVALID)?;
         let label = match &plan {
-            Plan::ProveReplace { offline: true, .. } => {
-                "four-replaced-verified-by-height-3-node4-at-1"
-            }
+            Plan::ProveReplace {
+                mode: ProofMode::ReplayFifth,
+                ..
+            } => "four-verified-node4-app-replayed",
+            Plan::ProveReplace {
+                mode: ProofMode::Offline,
+                ..
+            } => "four-replaced-verified-by-height-3-node4-at-1",
             Plan::ProveReplace { .. } => "five-replaced-verified-by-height-3",
             Plan::RejoinReplace { .. } => "node4-caught-up-five-replaced-stale-cancel-rejected",
             Plan::Cancel {

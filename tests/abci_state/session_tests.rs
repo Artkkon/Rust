@@ -542,3 +542,39 @@ fn managed_four_proof_requires_gate_and_stops_on_lost_release() {
     drop(app);
     assert_eq!(reopen(&root, first).info().unwrap().height, 1);
 }
+
+#[test]
+fn managed_verified_replay_rejects_another_valid_operation_without_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fifth");
+    let mut app = ready(&root);
+    let initial = app.finalize_block(1, &[1; 32], &[]).unwrap();
+    app.commit().unwrap();
+    let first = Head {
+        height: 1,
+        block: [1; 32],
+        app_hash: initial.app_hash,
+    };
+    let tx = replacement();
+    let target = app.finalize_block(2, &[2; 32], &[&tx]).unwrap();
+    assert_eq!(target.codes, [0]);
+    let second = Head {
+        height: 2,
+        block: [2; 32],
+        app_hash: target.app_hash,
+    };
+    drop(app);
+    let mut other = request(X, 7);
+    other.first = 1;
+    let other = signed(other);
+    let store = Store::reopen(&root, &validators(), &[(pins(X), LABELS)], first).unwrap();
+    assert!(store.view().accepts_proposal(2, &[&other]));
+    let mut pinned = Session::pinned(store, second).unwrap();
+    assert!(matches!(
+        pinned.finalize_block(2, &second.block, &[&other]),
+        Err(Error::Block)
+    ));
+    assert!(pinned.commit().is_err());
+    drop(pinned);
+    assert_eq!(reopen(&root, first).info().unwrap().height, 1);
+}
