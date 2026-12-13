@@ -825,31 +825,54 @@ The transport tests exercise wrong client and observer keys, changed
 roster and slot, handshake tampering, ciphertext modification and replay
 within and across sessions. Keep this fixture on loopback.
 
-#### Per-run observer identities
+#### Independent observer restart in the loopback lab
 
+Each observer enrolls in its own local process before any endpoint opens.
 The [key store](../tests/abci_state/observer_keys.rs) generates fresh
-Ed25519 signing seeds and X25519 transport secrets from OS randomness
-for slots 0 through 4 and client 5. Each role has a separate random
-256-bit wrapping key. The controller retains all six in memory and
-passes them to the trusted history setup child via stdin. Each worker
-gets only its own wrapping key and public pins on a separate inherited
-pipe. The recovery CLI receives no secrets. DHO1 contains the client
-signing public key first, then the five observer signing public keys.
-Noise pins come from the authenticated identities, never from TCP.
+Ed25519 and X25519 secrets and a separate random wrapping key per slot.
+The client collects two public keys from each enrollment and stores its
+own authenticated roster. Its wrapping key is the only secret passed to
+the trusted history setup child. The recovery CLI receives no secrets.
 
-Each 97-byte DHK1 file holds magic (4), slot (1), random nonce (12),
-ciphertext (64) and authentication tag (16). ChaCha20-Poly1305 binds
-the domain, magic and slot to the encrypted signing seed and transport
-secret. Creation uses a synced temporary file and no-clobber publication.
-Reopening is strict and never creates missing identities. The parent
-reopens the same files after the setup child exits at the third write.
-Losing the controller's wrapping keys requires a fresh disposable run.
+On first bootstrap the observer receives 428 bytes over a trusted pipe:
+the original 172-byte head record prefix, six signing public keys (slots
+0 through 4 then client), the client Noise public key and its own Noise
+public key. It checks its own keys and seals the configuration locally.
+The plaintext public enrollment files are not consulted on restart.
+The DHO1 CLI file still orders the client first and observers afterwards.
 
-Use a trusted private temporary tree. Unix tests check file permissions,
-hard links and symlinks. This fixture has no Windows ACL enforcement,
-hostile directory race protection or persistent OS key vault. A trusted
-controller can recover every identity. Do not copy the files to another
-host as a provisioning mechanism. Run the key tests with
+Each 97-byte DHK1 identity file holds magic (4), slot (1), random nonce
+(12), ciphertext (64) and authentication tag (16). ChaCha20-Poly1305
+binds the domain, magic and slot to the encrypted signing seed and
+transport secret. The bootstrap and client roster have distinct domains,
+fresh 12-byte nonces and 16-byte tags. Publication uses synced temporary
+files and refuses to replace existing records.
+
+The [local credential provider](../tests/abci_state/observer_local.rs)
+uses a separate private tree alongside the run directory. Keep that
+tree out of data backups. It is disposable when the test ends.
+
+* On Unix the wrapping key is a **plaintext** 32-byte local secret.
+  Private directories require mode 0700 and the single-link regular
+  file requires 0600. Linux checks ownership via /proc/self.
+* On Windows the harness calls CurrentUser DPAPI through Windows
+  PowerShell using binary pipes. No key appears on the command line.
+  Missing protection fails the run. There is no plaintext fallback.
+
+Subsequent observer launches have null stdin. They authenticate the local
+identity, configuration and signed state before binding a socket. Loss
+or corruption of a required file stops startup. No replacement keys are
+generated. The fast test deletes the client directory, drops client keys
+and launches five fresh processes to reopen their stores without a
+network or client. This checks local readiness, not authorization of a
+new operation after loss of the client.
+
+This test assumes a trusted directory tree, initial pin exchange, system
+runtime and OS account. All processes still share that account. The
+controller no longer distributes observer secrets, but the account can
+access every local credential. Coherent rollback of the complete tree,
+hostile path races and independent host provisioning remain out of scope.
+Run the storage tests with
 `cargo test --locked --offline --test abci_state observer_keys`.
 
 #### Timing and fault injection

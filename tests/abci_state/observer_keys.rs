@@ -1,5 +1,6 @@
-//! Single-run custody for the loopback lab. The controller owns six
-//! independent wrapping keys. No passphrase or long-lived root is stored.
+//! Disposable client and independent observer identities in a trusted lab tree.
+#[path = "observer_local.rs"]
+mod local;
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
     ChaCha20Poly1305,
@@ -109,75 +110,137 @@ fn open(dir: &Path, slot: usize, wrap: &Key) -> io::Result<Identity> {
     })
 }
 
-pub(super) struct Wraps([Zeroizing<Key>; 6]);
-impl Wraps {
+// The controller retains only the client wrapping key across the crash.
+pub(super) struct ClientWrap(Zeroizing<Key>);
+impl ClientWrap {
     pub fn fresh() -> Self {
-        Self(std::array::from_fn(|_| random()))
+        Self(random())
     }
     pub fn send(&self, mut pipe: impl Write) {
-        for wrap in &self.0 {
-            pipe.write_all(&wrap[..]).unwrap();
-        }
+        pipe.write_all(&self.0[..]).unwrap();
     }
     pub fn receive(mut pipe: impl Read) -> Self {
-        Self(std::array::from_fn(|_| {
-            let mut wrap = Zeroizing::new([0; 32]);
-            pipe.read_exact(&mut wrap[..]).unwrap();
-            wrap
-        }))
+        let mut key = Zeroizing::new([0; 32]);
+        pipe.read_exact(&mut key[..]).unwrap();
+        Self(key)
     }
+}
+
+fn private(home: &Path, slot: usize) -> std::path::PathBuf {
+    home.join("../../private").join(slot.to_string())
+}
+
+// Called in a dedicated local process, before any observer endpoint exists.
+pub(super) fn enroll(home: &Path, slot: usize) -> io::Result<()> {
+    if slot >= CLIENT {
+        return Err(invalid());
+    }
+    let dir = home.join("identity");
+    local::directory(&dir)?;
+    let wrap = local::initialize(&private(home, slot))?;
+    create(&dir, slot, &wrap)?;
+    let pins = open(&dir, slot, &wrap)?.public();
+    local::publish(&dir, "public", &pins.concat())
+}
+
+fn exact<const N: usize>(path: &Path) -> io::Result<[u8; N]> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() != N as u64 {
+        return Err(invalid());
+    }
+    let mut bytes = [0; N];
+    File::open(path)?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+// Authenticate a fixed-size public configuration under the local key.
+// Each domain is written once, with a fresh nonce and no overwrite.
+fn checked<const N: usize>(
+    dir: &Path,
+    name: &str,
+    key: &Key,
+    initial: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let aad = [
+        b"DecentralHost/RecoveryLab/local-pins/v1\0".as_slice(),
+        name.as_bytes(),
+    ]
+    .concat();
+    if let Some(data) = initial {
+        if data.len() + 28 != N {
+            return Err(invalid());
+        }
+        let nonce = random::<12>();
+        let mut buf = nonce.to_vec();
+        buf.extend_from_slice(data);
+        let tag = cipher
+            .encrypt_in_place_detached((&*nonce).into(), &aad, &mut buf[12..])
+            .map_err(|_| invalid())?;
+        buf.extend_from_slice(&tag);
+        local::publish(dir, name, &buf)?;
+    }
+    let bytes = exact::<N>(&dir.join(name))?;
+    let mut data = bytes[12..N - 16].to_vec();
+    cipher
+        .decrypt_in_place_detached(
+            (&bytes[..12]).into(),
+            &aad,
+            &mut data,
+            (&bytes[N - 16..]).into(),
+        )
+        .map_err(|_| invalid())?;
+    Ok(data)
 }
 
 pub(super) struct Keys {
     pub client: Identity,
     pub signing: [Key; 6],
     pub transport: [Key; 6],
-    wraps: Wraps,
 }
 impl Keys {
-    pub fn create(root: &Path, wraps: Wraps) -> io::Result<Self> {
-        let dir = root.join("observer-keys");
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+    pub fn create(root: &Path, wrap: ClientWrap) -> io::Result<Self> {
+        let client = root.join("client");
+        local::directory(&client)?;
+        create(&client, CLIENT, &wrap.0)?;
+        local::directory(&root.join("../private"))?;
+        let mut pins = Vec::new();
+        for slot in 0..CLIENT {
+            let home = root.join(format!("observer{slot}"));
+            local::directory(&home)?;
+            super::observer_process::initialize(&home, slot)?;
+            pins.extend(exact::<64>(&home.join("identity/public"))?);
         }
-        builder.create(&dir)?;
-        for (i, key) in wraps.0.iter().enumerate() {
-            create(&dir, i, key)?;
-        }
-        Self::reopen(root, wraps)
+        checked::<348>(&client, "roster", &wrap.0, Some(&pins))?;
+        Self::reopen(root, wrap)
     }
 
-    pub fn reopen(root: &Path, wraps: Wraps) -> io::Result<Self> {
-        let dir = root.join("observer-keys");
+    pub fn reopen(root: &Path, wrap: ClientWrap) -> io::Result<Self> {
+        let dir = root.join("client");
+        let client = open(&dir, CLIENT, &wrap.0)?;
+        let pins = checked::<348>(&dir, "roster", &wrap.0, None)?;
         let mut signing = [[0; 32]; 6];
         let mut transport = [[0; 32]; 6];
+        for (i, pair) in pins.chunks_exact(64).enumerate() {
+            signing[i].copy_from_slice(&pair[..32]);
+            transport[i].copy_from_slice(&pair[32..]);
+        }
+        [signing[CLIENT], transport[CLIENT]] = client.public();
         for i in 0..6 {
-            let [ed, dh] = open(&dir, i, &wraps.0[i])?.public();
-            if signing[..i].contains(&ed) || transport[..i].contains(&dh) {
+            if signing[..i].contains(&signing[i]) || transport[..i].contains(&transport[i]) {
                 return Err(invalid());
             }
-            signing[i] = ed;
-            transport[i] = dh;
         }
         Ok(Self {
-            client: open(&dir, CLIENT, &wraps.0[CLIENT])?,
+            client,
             signing,
             transport,
-            wraps,
         })
     }
 
-    pub fn observer(&self, root: &Path, slot: usize) -> Identity {
-        open(&root.join("observer-keys"), slot, &self.wraps.0[slot]).unwrap()
-    }
-
-    // Only the assigned wrapping key and public pins cross this private pipe.
-    pub fn provision(&self, slot: usize, mut pipe: impl Write) {
+    pub fn provision(&self, slot: usize, original: &[u8], mut pipe: impl Write) {
         assert!(slot < CLIENT);
-        pipe.write_all(&self.wraps.0[slot][..]).unwrap();
+        pipe.write_all(&original[..172]).unwrap();
         for key in self.signing {
             pipe.write_all(&key).unwrap();
         }
@@ -186,20 +249,50 @@ impl Keys {
     }
 }
 
-pub(super) fn receive(slot: usize, mut pipe: impl Read) -> (Identity, [Key; 6], Key) {
-    assert!(slot < CLIENT);
-    let mut wrap = Zeroizing::new([0; 32]);
-    pipe.read_exact(&mut wrap[..]).unwrap();
-    let local = open(Path::new("../observer-keys"), slot, &wrap).unwrap();
-    let mut next = || {
-        let mut key = [0; 32];
-        pipe.read_exact(&mut key).unwrap();
-        key
+pub(super) struct Local {
+    pub identity: Identity,
+    pub head: [u8; 172],
+    pub signing: [Key; 6],
+    pub client_pin: Key,
+}
+
+pub(super) fn restart(
+    home: &Path,
+    slot: usize,
+    initial: Option<&mut dyn Read>,
+) -> io::Result<Local> {
+    if slot >= CLIENT {
+        return Err(invalid());
+    }
+    let wrap = local::unlock(&private(home, slot))?;
+    let dir = home.join("identity");
+    let identity = open(&dir, slot, &wrap)?;
+    let mut config = [0; 172 + 8 * 32];
+    let initial = if let Some(pipe) = initial {
+        pipe.read_exact(&mut config)?;
+        if config[172 + slot * 32..172 + (slot + 1) * 32] != identity.public()[0]
+            || config[396..] != identity.public()[1]
+        {
+            return Err(invalid());
+        }
+        Some(config.as_slice())
+    } else {
+        None
     };
-    let signing: [Key; 6] = std::array::from_fn(|_| next());
-    let client = next();
-    assert!(local.public() == [signing[slot], next()]);
-    (local, signing, client)
+    let data = checked::<456>(&dir, "bootstrap", &wrap, initial)?;
+    let head = data[..172].try_into().unwrap();
+    let signing =
+        std::array::from_fn(|i| data[172 + i * 32..172 + (i + 1) * 32].try_into().unwrap());
+    let client_pin = data[364..396].try_into().unwrap();
+    if signing[slot] != identity.public()[0] || data[396..] != identity.public()[1] {
+        return Err(invalid());
+    }
+    Ok(Local {
+        identity,
+        head,
+        signing,
+        client_pin,
+    })
 }
 
 #[test]
@@ -261,26 +354,88 @@ fn encrypted_identity_rejects_links_and_broad_permissions() {
 }
 
 #[test]
+fn local_restart_needs_no_client_and_rejects_replaced_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("run");
+    local::directory(&root).unwrap();
+    let home = root.join("observer0");
+    let keys = Keys::create(&root, ClientWrap::fresh()).unwrap();
+    let mut pins = Vec::new();
+    keys.provision(0, &[7; 172], &mut pins);
+    let first = restart(&home, 0, Some(&mut pins.as_slice())).unwrap();
+    let public = first.identity.public();
+    drop(first);
+    drop(keys);
+    fs::remove_dir_all(root.join("client")).unwrap();
+    assert!(restart(&home, 0, None).unwrap().identity.public() == public);
+    assert!(restart(&home, 0, Some(&mut pins.as_slice())).is_err());
+    assert!(enroll(&home, 0).is_err());
+    for path in [
+        home.join("identity/bootstrap"),
+        home.join("identity/0.dhk"),
+        private(&home, 0).join("local.key"),
+    ] {
+        let saved = Zeroizing::new(fs::read(&path).unwrap());
+        let mut bad = saved.clone();
+        bad[0] ^= 1;
+        fs::write(&path, &bad[..]).unwrap();
+        assert!(restart(&home, 0, None).is_err());
+        fs::write(&path, &saved[..]).unwrap();
+    }
+    let key = private(&home, 0).join("local.key");
+    fs::remove_file(&key).unwrap();
+    assert!(restart(&home, 0, None).is_err());
+    assert!(!key.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_wrap_must_be_private_and_unlinked() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("private");
+    local::directory(&parent).unwrap();
+    let dir = parent.join("0");
+    local::initialize(&dir).unwrap();
+    let file = dir.join("local.key");
+    let other = dir.join("alias");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(local::unlock(&dir).is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(local::unlock(&dir).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::hard_link(&file, &other).unwrap();
+    assert!(local::unlock(&dir).is_err());
+    fs::remove_file(&other).unwrap();
+    fs::rename(&file, &other).unwrap();
+    symlink(other, file).unwrap();
+    assert!(local::unlock(&dir).is_err());
+}
+
+#[test]
 fn fresh_runs_have_disjoint_pins_and_cannot_recover_each_others_files() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
-    let first = Keys::create(a.path(), Wraps::fresh()).unwrap();
-    let other = Keys::create(b.path(), Wraps::fresh()).unwrap();
-    for pin in first.signing.iter().chain(&first.transport) {
-        assert!(!other.signing.contains(pin) && !other.transport.contains(pin));
+    let first = tempfile::tempdir_in(a.path()).unwrap();
+    let second = tempfile::tempdir_in(b.path()).unwrap();
+    let wrap = ClientWrap::fresh();
+    let saved = ClientWrap(Zeroizing::new(*wrap.0));
+    let one = Keys::create(first.path(), wrap).unwrap();
+    let two = Keys::create(second.path(), ClientWrap::fresh()).unwrap();
+    for pin in one.signing.iter().chain(&one.transport) {
+        assert!(!two.signing.contains(pin) && !two.transport.contains(pin));
     }
-    assert!(Keys::create(a.path(), Wraps::fresh()).is_err());
-    assert!(Keys::reopen(a.path(), other.wraps).is_err());
-    let saved = Keys::reopen(a.path(), first.wraps).unwrap();
-    assert!(saved.signing == first.signing && saved.transport == first.transport);
+    assert!(Keys::create(first.path(), ClientWrap::fresh()).is_err());
+    assert!(Keys::reopen(first.path(), ClientWrap::fresh()).is_err());
+    let reloaded = Keys::reopen(first.path(), saved).unwrap();
+    assert!(reloaded.signing == one.signing && reloaded.transport == one.transport);
     for slot in 0..CLIENT {
-        let mut pipe = Zeroizing::new(Vec::new());
-        saved.provision(slot, &mut *pipe);
-        assert_eq!(pipe.len(), 32 * (1 + 6 + 2));
-        let wrap: &Key = pipe[..32].try_into().unwrap();
-        for index in 0..=CLIENT {
-            let unlocked = open(&a.path().join("observer-keys"), index, wrap);
-            assert_eq!(unlocked.is_ok(), slot == index);
+        let home = first.path().join(format!("observer{slot}"));
+        let wrap = local::unlock(&private(&home, slot)).unwrap();
+        for index in 0..CLIENT {
+            let other = first.path().join(format!("observer{index}/identity"));
+            assert_eq!(open(&other, index, &wrap).is_ok(), slot == index);
         }
     }
 }

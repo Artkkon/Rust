@@ -11,7 +11,7 @@ use std::{
 
 #[path = "observer_keys.rs"]
 mod observer_keys;
-use observer_keys::{Keys, Wraps};
+use observer_keys::{ClientWrap, Keys};
 #[path = "observer_process.rs"]
 mod observer_process;
 use observer_process::{collect, Round};
@@ -125,7 +125,7 @@ fn run(scenario: Scenario) {
     let stall = scenario == Scenario::QuorumLoss;
     let restore = scenario == Scenario::Restore;
     let history = scenario == Scenario::History;
-    let wraps = history.then(|| Wraps::receive(std::io::stdin().lock()));
+    let wraps = history.then(|| ClientWrap::receive(std::io::stdin().lock()));
     let target = if restore { 3 } else { 2 };
     let target_field = format!("height={target}");
     let active = match scenario {
@@ -669,11 +669,12 @@ fn network_supervisor_history() {
         run(Scenario::History);
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(workspace.path()).unwrap();
     let root = dir.path();
     let helper = fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").unwrap()).unwrap();
     let digest = format!("{:x}", Sha256::digest(fs::read(&helper).unwrap()));
-    let wraps = Wraps::fresh();
+    let wraps = ClientWrap::fresh();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -702,7 +703,6 @@ fn network_supervisor_history() {
     let anchor = root.join("anchor");
     let record = anchor.join("head.bin");
     let original = fs::read(&record).unwrap();
-    use crate::freshness::{Observation, Observer};
     use std::{
         io::{BufRead, BufReader, Write},
         process::Stdio,
@@ -710,19 +710,6 @@ fn network_supervisor_history() {
     let identities = Keys::reopen(root, wraps).unwrap();
     let (trust, head) = observer_fixture(&original, &identities.signing);
     let pin = fs::read_to_string(root.join("storage-pin")).unwrap();
-    let later = Observation {
-        height: 3,
-        block: head.successor,
-        app: [9; 32],
-        successor: [10; 32],
-    };
-    Observer::create(
-        &root.join("observer4/later"),
-        &trust,
-        &identities.observer(root, 4).signing,
-        later,
-    )
-    .unwrap();
     #[derive(Clone, Copy, PartialEq)]
     enum ReadMode {
         Five,

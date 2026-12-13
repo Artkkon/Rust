@@ -3,7 +3,7 @@
 mod noise;
 use super::{
     observer_fixture,
-    observer_keys::{self, Keys, Wraps},
+    observer_keys::{self, ClientWrap, Keys},
 };
 use crate::freshness::{Decision, Observer};
 use std::{
@@ -35,22 +35,61 @@ pub(super) enum Round {
     Split,
 }
 
+const MODE: &str = "DH_TEST_OBSERVER_MODE";
+pub(super) fn initialize(home: &Path, slot: usize) -> io::Result<()> {
+    let status = Command::new(std::env::current_exe()?)
+        .args(["--exact", TEST])
+        .current_dir(home)
+        .env(SLOT, slot.to_string())
+        .env(MODE, "enroll")
+        .env_remove("DH_TEST_HISTORY_EXIT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("observer enrollment failed"));
+    }
+    Ok(())
+}
+
 fn worker(slot: u8) {
     assert!(slot < 5);
-    let mut input = std::io::stdin().lock();
-    // Trusted provisioning data precedes the independently signed query.
-    let mut setup = [0; 173];
-    input.read_exact(&mut setup).unwrap();
-    let (identity, signing, client_pin) = observer_keys::receive(slot as usize, &mut input);
-    let (trust, head) = observer_fixture(&setup[..172], &signing);
+    let command = std::env::var(MODE).unwrap();
+    if command == "enroll" {
+        return observer_keys::enroll(Path::new("."), slot as usize).unwrap();
+    }
+    let mode = command.parse::<u8>().unwrap();
+    let mut pipe = std::io::stdin().lock();
+    let initial = if mode == 0 {
+        Some(&mut pipe as &mut dyn Read)
+    } else {
+        None
+    };
+    let local = observer_keys::restart(Path::new("."), slot as usize, initial).unwrap();
+    let (trust, head) = observer_fixture(&local.head, &local.signing);
+    let identity = local.identity;
     let key = identity.signing;
-    let observer = match setup[172] {
+    if mode == 0 && slot == 4 {
+        let later = crate::freshness::Observation {
+            height: 3,
+            block: head.successor,
+            app: [9; 32],
+            successor: [10; 32],
+        };
+        Observer::create(Path::new("later"), &trust, &key, later).unwrap();
+    }
+    let observer = match mode {
         0 => Observer::create(Path::new("state"), &trust, &key, head),
-        1 | 3 | 4 | 6 | 7 | 8 | 9 => Observer::reopen(Path::new("state"), &trust, &key),
+        1 | 3 | 4 | 6 | 7 | 8 | 9 | 10 => Observer::reopen(Path::new("state"), &trust, &key),
         2 | 5 if slot == 4 => Observer::reopen(Path::new("later"), &trust, &key),
         _ => panic!("unknown observer fixture"),
     }
     .unwrap();
+    if mode == 10 {
+        // Cold-start probe: the authenticated local observation reopened
+        // without any controller files, bootstrap input or network access.
+        return;
+    }
     // Announce readiness only after acquiring the exclusive state lock.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     fs::write(
@@ -72,10 +111,10 @@ fn worker(slot: u8) {
     stream.read_exact(&mut first).unwrap();
     let Some((mut session, second)) = noise::respond(
         slot,
-        &setup[36..68],
+        &local.head[36..68],
         &first,
         &identity.transport,
-        &client_pin,
+        &local.client_pin,
     ) else {
         return;
     };
@@ -90,7 +129,7 @@ fn worker(slot: u8) {
         stream.shutdown(Shutdown::Write).unwrap();
         return;
     };
-    match setup[172] {
+    match mode {
         3 => {
             // Hold the state lock without replying, even after the parent closes stdin.
             fs::create_dir("exchange/stalled").unwrap();
@@ -106,14 +145,14 @@ fn worker(slot: u8) {
         }
         _ => {}
     }
-    let frame = if setup[172] == 0 {
+    let frame = if mode == 0 {
         observer.receipt(&query)
     } else {
         observer.answer(&query)
     }
     .unwrap();
     let frame = noise::seal(&mut session, &frame);
-    match setup[172] {
+    match mode {
         9 => {
             let mut corrupted = frame;
             corrupted[40] ^= 1;
@@ -155,9 +194,19 @@ pub(super) fn collect(
     let dir = |slot| root.join(format!("observer{slot}"));
     for slot in 0..5 {
         let home = dir(slot);
-        if round == Round::Bootstrap {
-            fs::create_dir(&home).unwrap();
-        }
+        let mode = match round {
+            Round::Bootstrap => 0,
+            Round::Veto if slot == 4 => 2,
+            Round::StallOne | Round::StallTwo if slot == 0 => 3,
+            Round::StallTwo if slot == 3 => 3,
+            Round::SlowFourth if slot == 4 => 4,
+            Round::SlowVeto if slot == 4 => 5,
+            Round::CutReply if slot == 0 => 6,
+            Round::ExtraReply if slot == 0 => 7,
+            Round::Split if slot == 0 => 8,
+            Round::Tampered if slot == 0 => 9,
+            _ => 1,
+        };
         let exchange = home.join("exchange");
         fs::create_dir(&exchange).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
@@ -165,29 +214,23 @@ pub(super) fn collect(
             .current_dir(home)
             .env(SLOT, slot.to_string())
             .env_remove("DH_TEST_HISTORY_EXIT")
-            .stdin(Stdio::piped())
+            .env(MODE, mode.to_string())
+            .stdin(if mode == 0 {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
         workers.0.push(child);
-        let input = workers.0.last_mut().unwrap().stdin.as_mut().unwrap();
-        input.write_all(&original[..172]).unwrap();
-        input
-            .write_all(&[match round {
-                Round::Bootstrap => 0,
-                Round::Veto if slot == 4 => 2,
-                Round::StallOne | Round::StallTwo if slot == 0 => 3,
-                Round::StallTwo if slot == 3 => 3,
-                Round::SlowFourth if slot == 4 => 4,
-                Round::SlowVeto if slot == 4 => 5,
-                Round::CutReply if slot == 0 => 6,
-                Round::ExtraReply if slot == 0 => 7,
-                Round::Split if slot == 0 => 8,
-                Round::Tampered if slot == 0 => 9,
-                _ => 1,
-            }])
-            .unwrap();
-        identities.provision(slot, input);
+        if mode == 0 {
+            identities.provision(
+                slot,
+                original,
+                workers.0.last_mut().unwrap().stdin.take().unwrap(),
+            );
+        }
     }
     for (slot, child) in workers.0.iter_mut().enumerate() {
         while !dir(slot).join("exchange/ready").is_dir() {
@@ -207,8 +250,7 @@ pub(super) fn collect(
     // Parent controls only the local test setup. All signed traffic uses TCP.
     let cutoff = Instant::now() + Duration::from_secs(2);
     let mut streams = Vec::new();
-    for (slot, child) in workers.0.iter_mut().enumerate() {
-        drop(child.stdin.take());
+    for slot in 0..5usize {
         if offline.contains(&(slot as u8)) {
             streams.push(None);
             continue;
@@ -361,10 +403,11 @@ fn observer_process_quorum() {
     if let Ok(slot) = std::env::var(SLOT) {
         return worker(slot.parse().unwrap());
     }
-    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(workspace.path()).unwrap();
     let mut fixture = [1; 172];
     fixture[140..].fill(2);
-    let identities = Keys::create(root.path(), Wraps::fresh()).unwrap();
+    let identities = Keys::create(root.path(), ClientWrap::fresh()).unwrap();
     let (trust, head) = observer_fixture(&fixture, &identities.signing);
     let client = &identities.client.signing;
     let storage = trust
@@ -421,5 +464,26 @@ fn observer_process_quorum() {
             read.query(),
         );
         assert_eq!(read.finish(&frames), expected);
+    }
+
+    drop(identities);
+    fs::remove_dir_all(root.path().join("client")).unwrap();
+    for slot in 0..5 {
+        let home = root.path().join(format!("observer{slot}"));
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .current_dir(&home)
+            .env(SLOT, slot.to_string())
+            .env(MODE, "10")
+            .env_remove("DH_TEST_HISTORY_EXIT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "observer {slot} failed independent restart"
+        );
+        assert!(!home.join("exchange").exists());
     }
 }
