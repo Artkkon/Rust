@@ -1098,7 +1098,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | (--anchor-rejoin-replace | --restart-five) replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | (--anchor-rejoin-replace | --restart-five | --crash-five) replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1378,6 +1378,34 @@ inspection and never infer success from file existence alone.
 cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_restart_five
 ```
 
+### Interrupt the returning engine before the Commit reply
+
+Use `--crash-five` with the same arguments as `--restart-five`. Only the
+returning node4 session arms the fault. The replacement at height two
+finishes normally. After publishing and verifying the empty third block,
+the application notifies the supervisor and withholds the Commit reply.
+The supervisor kills and reaps that CometBFT process before releasing
+the handler. The handler halts without acknowledging the commit, even
+on timeout or loss of the supervisor.
+
+The failed connection alone is insufficient. The supervisor must reopen
+the application at the published third head, match the other four heads
+and read the stopped engine databases. Node4 must have block three,
+engine state at two and a retained FinalizeBlock result matching the
+published height and AppHash. Only the saved-response recovery decision
+is accepted for that node. The four other engines must be aligned.
+
+The same signing checks, anchor and full restart then apply. Applications
+only accept the empty fourth block, so another execution of block three
+would fail. All five stores must converge before the anchor advances.
+This tests one engine process interruption under a live supervisor.
+It does not simulate power loss, loss of the supervisor or a crash
+during the replacement itself.
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_crash_five
+```
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1406,7 +1434,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- --include-ig
 For the combined validator suite:
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin managed_rejoin_proof managed_anchor managed_restart_five
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin managed_rejoin_proof managed_anchor managed_restart_five managed_crash_five
 ```
 
 ## Node-managed observer at genesis

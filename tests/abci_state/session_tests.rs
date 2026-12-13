@@ -666,3 +666,59 @@ fn managed_restart_five_only_one_empty_fourth_block() {
     });
     assert!(Session::resume_lab(store).is_err());
 }
+
+#[test]
+fn managed_crash_five_interruption_is_terminal_and_reopens_only_at_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fifth");
+    let mut app = ready(&root);
+    let initial = app.finalize_block(1, &[1; 32], &[]).unwrap();
+    app.commit().unwrap();
+    let first = Head {
+        height: 1,
+        block: [1; 32],
+        app_hash: initial.app_hash,
+    };
+    let tx = replacement();
+    let target = app.finalize_block(2, &[2; 32], &[&tx]).unwrap();
+    assert_eq!(target.codes, [0]);
+    let second = Head {
+        height: 2,
+        block: [2; 32],
+        app_hash: target.app_hash,
+    };
+    drop(app);
+
+    let open = || Store::reopen(&root, &validators(), &[(pins(X), LABELS)], first).unwrap();
+
+    assert!(Session::new(open()).interrupt_third_commit().is_err());
+    let (mut app, second_report) = Session::rejoin_proof(open(), second).unwrap();
+    let (published, finish) = app.interrupt_third_commit().unwrap();
+    assert!(app.interrupt_third_commit().is_err());
+    app.finalize_block(2, &second.block, &[&tx]).unwrap();
+    app.commit().unwrap();
+    assert_eq!(second_report.try_recv().unwrap(), second);
+    assert!(published.try_recv().is_err());
+    assert!(app.interrupt_third_commit().is_err());
+    let result = app.finalize_block(3, &[3; 32], &[]).unwrap();
+    assert!(published.try_recv().is_err());
+    drop(finish);
+    assert_eq!(app.commit(), Err(Error::Order));
+    let third = published.try_recv().unwrap();
+    assert_eq!(
+        third,
+        Head {
+            height: 3,
+            block: [3; 32],
+            app_hash: result.app_hash
+        }
+    );
+    assert_eq!(app.info(), Err(Error::Halted));
+    assert_eq!(app.commit(), Err(Error::Halted));
+    drop(app);
+    assert!(Store::reopen(&root, &validators(), &[(pins(X), LABELS)], second).is_err());
+    let recovered = Store::reopen(&root, &validators(), &[(pins(X), LABELS)], third).unwrap();
+    assert!(!recovered.view().accepts_proposal(4, &[&tx]));
+    let mut resumed = Session::resume_lab(recovered).unwrap();
+    assert!(resumed.finalize_block(3, &third.block, &[]).is_err());
+}

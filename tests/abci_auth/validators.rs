@@ -684,3 +684,51 @@ fn managed_restart_five_advances_same_anchor() {
     assert_eq!(&record[172..], &Sha256::digest(&record[..172])[..]);
     assert_eq!(fs::read_dir(&anchor).unwrap().count(), 1);
 }
+
+#[test]
+#[ignore = "requires trusted DH_COMETBFT and DH_DHRE_EXPORT executables"]
+fn managed_crash_five_recovers_published_third_without_ack() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let helper = fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").unwrap()).unwrap();
+    let anchor = root.join("independent");
+    let run = || {
+        launch(
+            root,
+            &exe,
+            &digest(&exe),
+            &[
+                "--crash-five",
+                "tx",
+                helper.to_str().unwrap(),
+                &digest(&helper),
+                anchor.to_str().unwrap(),
+            ],
+        )
+    };
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    let line = String::from_utf8(out.stdout).unwrap();
+    let hash = line
+        .trim_end()
+        .strip_prefix("DHAC lab five-recovered-lost-ack-verified-by-height-4 height=3 AppHash=")
+        .unwrap()
+        .strip_suffix(". No activation.")
+        .unwrap();
+    let path = anchor.join("head.bin");
+    let record = fs::read(&path).unwrap();
+    assert_eq!(record.len(), 204);
+    assert_eq!(&record[..4], b"DHA1");
+    assert_eq!(&record[68..76], &3_i64.to_be_bytes());
+    assert_eq!(
+        record[108..140]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        hash.to_ascii_lowercase()
+    );
+    assert_eq!(&record[172..], &Sha256::digest(&record[..172])[..]);
+    assert_eq!(fs::read_dir(&anchor).unwrap().count(), 1);
+}

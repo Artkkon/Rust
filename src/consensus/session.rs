@@ -77,6 +77,7 @@ pub struct Session<'a> {
     phase: Phase,
     expected: Option<Head>,
     rejoin_report: Option<Sender<Head>>,
+    interrupt_third: Option<(Sender<Head>, Receiver<()>)>,
     lab: Option<Lab>,
 }
 
@@ -94,6 +95,7 @@ impl<'a> Session<'a> {
             phase,
             expected: None,
             rejoin_report: None,
+            interrupt_third: None,
             lab: None,
         }
     }
@@ -203,6 +205,21 @@ impl<'a> Session<'a> {
         let (send, receive) = channel();
         app.rejoin_report = Some(send);
         Ok((app, receive))
+    }
+
+    /// Only the returning lab validator can lose its height-three Commit reply.
+    pub fn interrupt_third_commit(&mut self) -> Result<(Receiver<Head>, Sender<()>), Error> {
+        if self.rejoin_report.is_none()
+            || self.interrupt_third.is_some()
+            || self.durable.height != 1
+            || !matches!(self.phase, Phase::Ready)
+        {
+            return Err(Error::Order);
+        }
+        let (notify, published) = channel();
+        let (stop, wait) = channel();
+        self.interrupt_third = Some((notify, wait));
+        Ok((published, stop))
     }
 
     pub fn info(&self) -> Result<Info, Error> {
@@ -345,6 +362,18 @@ impl<'a> Session<'a> {
         if self.durable.height == 2 {
             if let Some(send) = self.lab.as_mut().and_then(|lab| lab.report.take()) {
                 send.send(self.durable).map_err(|_| Error::Order)?;
+            }
+        }
+        if self.durable.height == 3 {
+            if let Some((notify, wait)) = self.interrupt_third.take() {
+                let head = self.store.verified_head().map_err(|_| Error::Storage)?;
+                if head != self.durable {
+                    return Err(Error::Storage);
+                }
+                notify.send(head).map_err(|_| Error::Order)?;
+                // Never acknowledge this commit, including on timeout or lost supervision.
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+                return Err(Error::Order);
             }
         }
         // Already published. If supervision is lost, stay halted and require reopen.
