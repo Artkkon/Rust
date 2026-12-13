@@ -1,4 +1,6 @@
 //! Disposable process boundary for the synthetic five-observer lab.
+#[path = "observer_noise.rs"]
+mod noise;
 use super::observer_fixture;
 use crate::freshness::{Decision, Observer};
 use std::{
@@ -26,6 +28,7 @@ pub(super) enum Round {
     CutQuery,
     CutReply,
     ExtraReply,
+    Tampered,
     Split,
 }
 
@@ -39,7 +42,7 @@ fn worker(slot: u8) {
     let key = crate::key(81 + slot);
     let observer = match setup[172] {
         0 => Observer::create(Path::new("state"), &trust, &key, head),
-        1 | 3 | 4 | 6 | 7 | 8 => Observer::reopen(Path::new("state"), &trust, &key),
+        1 | 3 | 4 | 6 | 7 | 8 | 9 => Observer::reopen(Path::new("state"), &trust, &key),
         2 | 5 if slot == 4 => Observer::reopen(Path::new("later"), &trust, &key),
         _ => panic!("unknown observer fixture"),
     }
@@ -61,13 +64,22 @@ fn worker(slot: u8) {
     stream
         .set_write_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    // Exactly one query per connection. Require EOF before signing.
-    let mut query = Vec::new();
-    (&mut stream).take(233).read_to_end(&mut query).unwrap();
-    if query.len() != 232 {
+    let mut first = [0; noise::HELLO];
+    stream.read_exact(&mut first).unwrap();
+    let Some((mut session, second)) = noise::respond(slot, &setup[36..68], &first) else {
+        return;
+    };
+    stream.write_all(&second).unwrap();
+    // Require one authenticated record and EOF before signing.
+    let mut encrypted = Vec::new();
+    (&mut stream)
+        .take((noise::QUERY + 1) as u64)
+        .read_to_end(&mut encrypted)
+        .unwrap();
+    let Some(query) = noise::open(&mut session, &encrypted, noise::QUERY) else {
         stream.shutdown(Shutdown::Write).unwrap();
         return;
-    }
+    };
     match setup[172] {
         3 => {
             // Hold the state lock without replying, even after the parent closes stdin.
@@ -90,7 +102,13 @@ fn worker(slot: u8) {
         observer.answer(&query)
     }
     .unwrap();
+    let frame = noise::seal(&mut session, &frame);
     match setup[172] {
+        9 => {
+            let mut corrupted = frame;
+            corrupted[40] ^= 1;
+            stream.write_all(&corrupted).unwrap();
+        }
         6 => stream.write_all(&frame[..100]).unwrap(),
         7 => stream.write_all(&[&frame[..], &[0]].concat()).unwrap(),
         8 => {
@@ -154,6 +172,7 @@ pub(super) fn collect(
                 Round::CutReply if slot == 0 => 6,
                 Round::ExtraReply if slot == 0 => 7,
                 Round::Split if slot == 0 => 8,
+                Round::Tampered if slot == 0 => 9,
                 _ => 1,
             }])
             .unwrap();
@@ -190,14 +209,10 @@ pub(super) fn collect(
         stream
             .set_write_timeout(Some(cutoff.checked_duration_since(Instant::now()).unwrap()))
             .unwrap();
-        if round == Round::CutQuery && slot == 0 {
-            stream.write_all(&query[..120]).unwrap();
-        } else {
-            stream.write_all(query).unwrap();
-        }
-        stream.shutdown(Shutdown::Write).unwrap();
+        let (handshake, first) = noise::start(slot as u8, &original[36..68]);
+        stream.write_all(&first).unwrap();
         stream.set_nonblocking(true).unwrap();
-        streams.push(Some((stream, Vec::new())));
+        streams.push(Some((stream, Vec::new(), Some(handshake), None)));
     }
     // One window for the whole batch. Never wait on a single slot or
     // return early at four matches: a final signed reply can veto them.
@@ -217,10 +232,41 @@ pub(super) fn collect(
             if !pending[slot] {
                 continue;
             }
-            let (stream, frame) = streams[slot].as_mut().unwrap();
+            let (stream, frame, handshake, session) = streams[slot].as_mut().unwrap();
+            // Poll all handshakes within the same deadline. No application
+            // data leaves the client until the responder authenticates.
+            if let Some(state) = handshake.take() {
+                let mut buf = [0; noise::HELLO];
+                match stream.read(&mut buf[..noise::HELLO - frame.len()]) {
+                    Ok(0) => panic!("observer closed during handshake"),
+                    Ok(n) => frame.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("observer handshake: {e}"),
+                }
+                if frame.len() != noise::HELLO {
+                    *handshake = Some(state);
+                    continue;
+                }
+                let mut channel = noise::finish(state, frame).expect("observer authentication");
+                frame.clear();
+                let encrypted = noise::seal(&mut channel, query);
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_write_timeout(Some(cutoff.checked_duration_since(Instant::now()).unwrap()))
+                    .unwrap();
+                if round == Round::CutQuery && slot == 0 {
+                    stream.write_all(&encrypted[..120]).unwrap();
+                } else {
+                    stream.write_all(&encrypted).unwrap();
+                }
+                stream.shutdown(Shutdown::Write).unwrap();
+                stream.set_nonblocking(true).unwrap();
+                *session = Some(channel);
+                continue;
+            }
             // Read at most one byte past the frame boundary. A prefix of
             // an overlong response is never forwarded as a valid signature.
-            let mut chunk = [0; 202];
+            let mut chunk = [0; noise::REPLY + 1];
             if frame.len() < chunk.len() {
                 let left = chunk.len() - frame.len();
                 match stream.read(&mut chunk[..left]) {
@@ -241,13 +287,12 @@ pub(super) fn collect(
                 break;
             }
             pending[slot] = false;
-            if frame.len() != 201 {
+            let Some(plain) = noise::open(session.as_mut().unwrap(), frame, noise::REPLY) else {
                 rejected.push((slot, frame.len()));
                 continue;
-            }
-            assert_eq!(frame[32] as usize, slot);
-            let frame = std::mem::take(frame);
-            replies.push(frame);
+            };
+            assert_eq!(plain[32] as usize, slot);
+            replies.push(plain);
             if Some(replies.len()) == release_after {
                 fs::create_dir(dir(4).join("exchange/release")).unwrap();
             }
@@ -284,9 +329,10 @@ pub(super) fn collect(
     };
     assert_eq!(timed_out, expected);
     let malformed: &[(usize, usize)] = match round {
+        Round::Tampered => &[(0, noise::REPLY)],
         Round::CutQuery => &[(0, 0)],
         Round::CutReply => &[(0, 100)],
-        Round::ExtraReply => &[(0, 202)],
+        Round::ExtraReply => &[(0, noise::REPLY + 1)],
         _ => &[],
     };
     assert_eq!(rejected, malformed);
@@ -328,6 +374,7 @@ fn observer_process_quorum() {
         );
     }
     for (round, missing, expected) in [
+        (Round::Tampered, &[1][..], Decision::Insufficient),
         (Round::CutQuery, &[][..], Decision::Confirmed),
         (Round::CutReply, &[][..], Decision::Confirmed),
         (Round::CutReply, &[1][..], Decision::Insufficient),

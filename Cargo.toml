@@ -58,6 +58,9 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_ErrorReporting", "Win32_System_Threading"] }
 
+[dev-dependencies]
+snow = "=0.9.6"
+
 [profile.dev]
 debug = 0
 incremental = true

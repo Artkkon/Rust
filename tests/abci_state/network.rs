@@ -716,6 +716,7 @@ fn network_supervisor_history() {
         StallTwo,
         SlowFourth,
         SlowVeto,
+        TamperedAndOffline,
         CutAndOffline,
         CutReply,
         Split,
@@ -773,6 +774,7 @@ fn network_supervisor_history() {
                         ReadMode::StallTwo => (Round::StallTwo, &[]),
                         ReadMode::SlowFourth => (Round::SlowFourth, &[1]),
                         ReadMode::SlowVeto => (Round::SlowVeto, &[]),
+                        ReadMode::TamperedAndOffline => (Round::Tampered, &[1]),
                         ReadMode::CutAndOffline => (Round::CutReply, &[1]),
                         ReadMode::CutReply => (Round::CutReply, &[]),
                         ReadMode::Split => (Round::Split, &[1]),
@@ -782,7 +784,9 @@ fn network_supervisor_history() {
                     let replies = collect(root, &original, round, missing, &query);
                     let expected = match m {
                         ReadMode::StallOne | ReadMode::CutReply => 4,
-                        ReadMode::StallTwo | ReadMode::CutAndOffline => 3,
+                        ReadMode::StallTwo
+                        | ReadMode::CutAndOffline
+                        | ReadMode::TamperedAndOffline => 3,
                         _ => 5 - missing.len(),
                     };
                     assert_eq!(replies.len(), expected);
@@ -888,6 +892,7 @@ fn network_supervisor_history() {
         ReadMode::SlowVeto,
         ReadMode::StallTwo,
         ReadMode::CutAndOffline,
+        ReadMode::TamperedAndOffline,
     ] {
         mode.set(fault);
         check(&args, None, "fresh observer quorum");

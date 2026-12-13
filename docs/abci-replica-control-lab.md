@@ -780,9 +780,22 @@ at the readiness barrier. Only trusted setup uses child stdin. The
 signed storage and read exchanges use TCP. The supervisor still uses
 its private pipe to the external client as described above.
 
-The client sends one 232-byte query and half-closes its write side.
-The observer requires EOF at exactly that length before verifying and
-signing. It sends one 201-byte response and closes its write side.
+Before exchanging application data the client and each observer run
+[Noise KK](../tests/abci_state/observer_noise.rs) with the fixed suite
+`Noise_KK_25519_ChaChaPoly_SHA256`. Each endpoint knows the expected
+remote static X25519 public key in advance. The prologue consists of
+ASCII `DecentralHost/RecoveryLab/observer/v1`, one zero byte, the original
+32-byte validator roster digest and the one-byte observer slot.
+The two 48-byte handshake messages carry no application data. The client
+verifies the second message before sending the signed query. There is
+no plaintext fallback. The collection deadline includes the handshake.
+
+The client sends a 232-byte signed query in one 248-byte encrypted record
+and half-closes its write side. The observer requires EOF and authenticates
+that exact record before processing the signed request. The 201-byte
+signed reply similarly occupies one 217-byte encrypted record followed
+by EOF. The original Ed25519 signatures, challenge and context checks
+remain mandatory. The outer transport keys are separate from signing keys.
 Both ends bound reads to one byte beyond the expected size. The client
 polls nonblocking sockets, accumulating partial reads. A response needs
 exact length, EOF and successful worker exit within one shared two-second
@@ -796,19 +809,23 @@ rounds reopen the same stores and must reacquire their locks.
 
 * Storage receipts come from slots 0 through 3 with slot 4 stopped.
 * With two stopped, two stalled, or slot 1 stopped and slot 0 closing
-  after 100 response bytes, recovery refuses to write.
+  after 100 encrypted response bytes, recovery refuses to write. A
+  modified full-length ciphertext with slot 1 offline also fails quorum.
 * A higher signed observation from slot 4 vetoes the candidate even when
   the test releases that observer only after collecting four matches.
 * With only slot 0 closing early, slots 1 through 4 authorize the two
   missing writes. Retries including a stalled worker and a response
   delivered in two writes each publish zero checkpoints.
-* The fast test also sends a 120-byte query and expects no signature.
+* The fast test also sends a 120-byte truncated encrypted query and expects no signature.
   An otherwise valid response with a trailing byte cannot supply the
   fourth vote.
 
 Truncation here uses orderly TCP half-close, without simulating a reset.
-The sockets carry synthetic signed data in cleartext. Keep the fixture
-on loopback. It has no remote peer provisioning or transport encryption.
+The transport tests exercise wrong client and observer keys, changed
+roster and slot, handshake tampering, ciphertext modification and replay
+within and across sessions. All deterministic test secrets can be
+reconstructed from source. Keep this synthetic fixture on loopback.
+It provides no independent key custody or real-machine provisioning.
 
 The delayed workers wait for the required number of other replies and
 then sleep another 100 ms. The two-second collection window is a test
