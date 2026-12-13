@@ -3,7 +3,8 @@ use super::observer_fixture;
 use crate::freshness::{Decision, Observer};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -22,6 +23,10 @@ pub(super) enum Round {
     StallTwo,
     SlowFourth,
     SlowVeto,
+    CutQuery,
+    CutReply,
+    ExtraReply,
+    Split,
 }
 
 fn worker(slot: u8) {
@@ -34,15 +39,35 @@ fn worker(slot: u8) {
     let key = crate::key(81 + slot);
     let observer = match setup[172] {
         0 => Observer::create(Path::new("state"), &trust, &key, head),
-        1 | 3 | 4 => Observer::reopen(Path::new("state"), &trust, &key),
+        1 | 3 | 4 | 6 | 7 | 8 => Observer::reopen(Path::new("state"), &trust, &key),
         2 | 5 if slot == 4 => Observer::reopen(Path::new("later"), &trust, &key),
         _ => panic!("unknown observer fixture"),
     }
     .unwrap();
     // Announce readiness only after acquiring the exclusive state lock.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    fs::write(
+        "exchange/port",
+        listener.local_addr().unwrap().port().to_be_bytes(),
+    )
+    .unwrap();
     fs::create_dir("exchange/ready").unwrap();
-    let mut query = [0; 232];
-    input.read_exact(&mut query).unwrap();
+    let (mut stream, peer) = listener.accept().unwrap();
+    drop(listener);
+    assert!(peer.ip().is_loopback());
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    // Exactly one query per connection. Require EOF before signing.
+    let mut query = Vec::new();
+    (&mut stream).take(233).read_to_end(&mut query).unwrap();
+    if query.len() != 232 {
+        stream.shutdown(Shutdown::Write).unwrap();
+        return;
+    }
     match setup[172] {
         3 => {
             // Hold the state lock without replying, even after the parent closes stdin.
@@ -65,7 +90,17 @@ fn worker(slot: u8) {
         observer.answer(&query)
     }
     .unwrap();
-    fs::write("exchange/reply", frame).unwrap();
+    match setup[172] {
+        6 => stream.write_all(&frame[..100]).unwrap(),
+        7 => stream.write_all(&[&frame[..], &[0]].concat()).unwrap(),
+        8 => {
+            stream.write_all(&frame[..40]).unwrap();
+            thread::sleep(Duration::from_millis(25));
+            stream.write_all(&frame[40..]).unwrap();
+        }
+        _ => stream.write_all(&frame).unwrap(),
+    }
+    stream.shutdown(Shutdown::Write).unwrap();
 }
 
 struct Workers(Vec<Child>);
@@ -116,6 +151,9 @@ pub(super) fn collect(
                 Round::StallTwo if slot == 3 => 3,
                 Round::SlowFourth if slot == 4 => 4,
                 Round::SlowVeto if slot == 4 => 5,
+                Round::CutReply if slot == 0 => 6,
+                Round::ExtraReply if slot == 0 => 7,
+                Round::Split if slot == 0 => 8,
                 _ => 1,
             }])
             .unwrap();
@@ -135,14 +173,35 @@ pub(super) fn collect(
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
     }
+    // Parent controls only the local test setup. All signed traffic uses TCP.
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let mut streams = Vec::new();
     for (slot, child) in workers.0.iter_mut().enumerate() {
-        if !offline.contains(&(slot as u8)) {
-            child.stdin.take().unwrap().write_all(query).unwrap();
+        drop(child.stdin.take());
+        if offline.contains(&(slot as u8)) {
+            streams.push(None);
+            continue;
         }
+        let bytes = fs::read(dir(slot).join("exchange/port")).unwrap();
+        let port = u16::from_be_bytes(bytes.try_into().unwrap());
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let remaining = cutoff.checked_duration_since(Instant::now()).unwrap();
+        let mut stream = TcpStream::connect_timeout(&addr, remaining).unwrap();
+        stream
+            .set_write_timeout(Some(cutoff.checked_duration_since(Instant::now()).unwrap()))
+            .unwrap();
+        if round == Round::CutQuery && slot == 0 {
+            stream.write_all(&query[..120]).unwrap();
+        } else {
+            stream.write_all(query).unwrap();
+        }
+        stream.shutdown(Shutdown::Write).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        streams.push(Some((stream, Vec::new())));
     }
     // One window for the whole batch. Never wait on a single slot or
     // return early at four matches: a final signed reply can veto them.
-    let cutoff = Instant::now() + Duration::from_secs(2);
+    let mut rejected = Vec::new();
     let mut pending = [true; 5];
     for &slot in offline {
         pending[slot as usize] = false;
@@ -158,17 +217,36 @@ pub(super) fn collect(
             if !pending[slot] {
                 continue;
             }
+            let (stream, frame) = streams[slot].as_mut().unwrap();
+            // Read at most one byte past the frame boundary. A prefix of
+            // an overlong response is never forwarded as a valid signature.
+            let mut chunk = [0; 202];
+            if frame.len() < chunk.len() {
+                let left = chunk.len() - frame.len();
+                match stream.read(&mut chunk[..left]) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        frame.extend_from_slice(&chunk[..n]);
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("observer {slot} read: {e}"),
+                }
+            }
             let Some(status) = child.try_wait().unwrap() else {
                 continue;
             };
             assert!(status.success(), "observer {slot}: {status}");
-            let frame = fs::read(dir(slot).join("exchange/reply")).unwrap();
             if Instant::now() >= cutoff {
                 break;
             }
-            assert_eq!(frame.len(), 201);
-            assert_eq!(frame[32] as usize, slot);
             pending[slot] = false;
+            if frame.len() != 201 {
+                rejected.push((slot, frame.len()));
+                continue;
+            }
+            assert_eq!(frame[32] as usize, slot);
+            let frame = std::mem::take(frame);
             replies.push(frame);
             if Some(replies.len()) == release_after {
                 fs::create_dir(dir(4).join("exchange/release")).unwrap();
@@ -190,11 +268,7 @@ pub(super) fn collect(
                 "unexpected timeout at slot {slot}"
             );
         }
-        if missing || offline.contains(&(slot as u8)) {
-            assert!(!exchange.join("reply").exists());
-        } else {
-            fs::remove_file(exchange.join("reply")).unwrap();
-        }
+        fs::remove_file(exchange.join("port")).unwrap();
         for marker in ["ready", "stalled", "release"] {
             let path = exchange.join(marker);
             if path.is_dir() {
@@ -209,6 +283,13 @@ pub(super) fn collect(
         _ => &[],
     };
     assert_eq!(timed_out, expected);
+    let malformed: &[(usize, usize)] = match round {
+        Round::CutQuery => &[(0, 0)],
+        Round::CutReply => &[(0, 100)],
+        Round::ExtraReply => &[(0, 202)],
+        _ => &[],
+    };
+    assert_eq!(rejected, malformed);
     replies
 }
 
@@ -247,6 +328,11 @@ fn observer_process_quorum() {
         );
     }
     for (round, missing, expected) in [
+        (Round::CutQuery, &[][..], Decision::Confirmed),
+        (Round::CutReply, &[][..], Decision::Confirmed),
+        (Round::CutReply, &[1][..], Decision::Insufficient),
+        (Round::ExtraReply, &[1][..], Decision::Insufficient),
+        (Round::Split, &[1][..], Decision::Confirmed),
         (Round::StallOne, &[][..], Decision::Confirmed),
         (Round::StallTwo, &[][..], Decision::Insufficient),
         (Round::SlowFourth, &[1][..], Decision::Confirmed),

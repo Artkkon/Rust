@@ -774,27 +774,41 @@ All refusals preserve the five checkpoint images.
 The [observer harness](../tests/abci_state/observer_process.rs) launches
 five one-shot children per round, each in its own directory. Each opens
 its signed state and acquires its lock before signaling readiness.
-The parent kills selected children at this barrier and waits for their
-exit before sending the signed query through the surviving stdin pipes.
-After dispatch the collector polls all remaining children under a single
-two-second monotonic deadline. It admits a frame only after a successful
-child exit and a complete file read before the deadline. It keeps polling
+Each child binds a single-use TCP listener on `127.0.0.1:0` and publishes
+its port in its private directory. The parent stops selected children
+at the readiness barrier. Only trusted setup uses child stdin. The
+signed storage and read exchanges use TCP. The supervisor still uses
+its private pipe to the external client as described above.
+
+The client sends one 232-byte query and half-closes its write side.
+The observer requires EOF at exactly that length before verifying and
+signing. It sends one 201-byte response and closes its write side.
+Both ends bound reads to one byte beyond the expected size. The client
+polls nonblocking sockets, accumulating partial reads. A response needs
+exact length, EOF and successful worker exit within one shared two-second
+monotonic window starting before connect. The collector keeps polling
 after four replies until all expected children finish or the window ends.
-Pending slots are classified as unavailable for that round. The harness
-terminates and reaps those children before clearing the exchange files.
-It checks the observed timeout slots against the injected faults.
-Unexpected exits, startup failures and unintended timeouts fail the test.
-Subsequent rounds reopen the same stores and must reacquire their locks.
+Pending slots are unavailable for that round. The harness reaps workers
+before clearing coordination files. It checks timeout slots and rejected
+frame lengths against the injected faults. Unexpected socket errors,
+startup failures and unintended timeouts fail the test. Subsequent
+rounds reopen the same stores and must reacquire their locks.
 
 * Storage receipts come from slots 0 through 3 with slot 4 stopped.
-* With slots 1 and 4 stopped or slots 0 and 3 stalled after reading the
-  query, recovery refuses to write.
+* With two stopped, two stalled, or slot 1 stopped and slot 0 closing
+  after 100 response bytes, recovery refuses to write.
 * A higher signed observation from slot 4 vetoes the candidate even when
   the test releases that observer only after collecting four matches.
-* With slot 0 stalled while holding its lock, slots 1 through 4 authorize
-  the two missing writes.
-* Retries with slot 1 stopped, with slot 1 stopped and the fourth match
-  delayed, and with all five back each write zero checkpoints.
+* With only slot 0 closing early, slots 1 through 4 authorize the two
+  missing writes. Retries including a stalled worker and a response
+  delivered in two writes each publish zero checkpoints.
+* The fast test also sends a 120-byte query and expects no signature.
+  An otherwise valid response with a trailing byte cannot supply the
+  fourth vote.
+
+Truncation here uses orderly TCP half-close, without simulating a reset.
+The sockets carry synthetic signed data in cleartext. Keep the fixture
+on loopback. It has no remote peer provisioning or transport encryption.
 
 The delayed workers wait for the required number of other replies and
 then sleep another 100 ms. The two-second collection window is a test

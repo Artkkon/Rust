@@ -716,6 +716,9 @@ fn network_supervisor_history() {
         StallTwo,
         SlowFourth,
         SlowVeto,
+        CutAndOffline,
+        CutReply,
+        Split,
         Replay,
         Truncated,
     }
@@ -770,13 +773,16 @@ fn network_supervisor_history() {
                         ReadMode::StallTwo => (Round::StallTwo, &[]),
                         ReadMode::SlowFourth => (Round::SlowFourth, &[1]),
                         ReadMode::SlowVeto => (Round::SlowVeto, &[]),
+                        ReadMode::CutAndOffline => (Round::CutReply, &[1]),
+                        ReadMode::CutReply => (Round::CutReply, &[]),
+                        ReadMode::Split => (Round::Split, &[1]),
                         ReadMode::Veto => (Round::Veto, &[]),
                         _ => (Round::Read, &[]),
                     };
                     let replies = collect(root, &original, round, missing, &query);
                     let expected = match m {
-                        ReadMode::StallOne => 4,
-                        ReadMode::StallTwo => 3,
+                        ReadMode::StallOne | ReadMode::CutReply => 4,
+                        ReadMode::StallTwo | ReadMode::CutAndOffline => 3,
                         _ => 5 - missing.len(),
                     };
                     assert_eq!(replies.len(), expected);
@@ -881,15 +887,22 @@ fn network_supervisor_history() {
         ReadMode::Veto,
         ReadMode::SlowVeto,
         ReadMode::StallTwo,
+        ReadMode::CutAndOffline,
     ] {
         mode.set(fault);
         check(&args, None, "fresh observer quorum");
         assert!(!lock.exists());
     }
-    mode.set(ReadMode::StallOne);
+    mode.set(ReadMode::CutReply);
     check(&args, Some(2), "");
     assert_eq!(snapshot(), vec![before[0].clone(); 5]);
-    for retry in [ReadMode::Four, ReadMode::SlowFourth, ReadMode::Five] {
+    for retry in [
+        ReadMode::StallOne,
+        ReadMode::Split,
+        ReadMode::Four,
+        ReadMode::SlowFourth,
+        ReadMode::Five,
+    ] {
         mode.set(retry);
         check(&args, Some(0), "");
         assert!(!lock.exists());
