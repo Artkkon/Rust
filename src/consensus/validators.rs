@@ -1090,7 +1090,7 @@ pub(super) fn verify_replacement_history(
     keys: &[Id; 5],
     heads: [Head; 3],
     tx: &[u8],
-) -> io::Result<()> {
+) -> io::Result<Id> {
     use sha2::{Digest, Sha256};
     let [first, second, third] = heads;
     if first.height != 1
@@ -1154,5 +1154,108 @@ pub(super) fn verify_replacement_history(
             return Err(fail());
         }
     }
-    Ok(())
+    roster.ok_or_else(fail)
+}
+
+/// Compare the exact DHA1 observation under the Go anchor writer's lock.
+/// Never initialize or advance trust from the databases being recovered.
+pub(super) fn with_recovery_anchor(
+    anchor: &Path,
+    roots: [&Path; 2],
+    chain: &[u8],
+    roster: Id,
+    head: Head,
+    successor: Id,
+    recover: impl FnOnce() -> Result<usize, &'static str>,
+) -> Result<usize, &'static str> {
+    use sha2::{Digest, Sha256};
+    const ERROR: &str = "independent recovery anchor unavailable or mismatched";
+    if !anchor.is_absolute() || !fs::symlink_metadata(anchor).is_ok_and(|m| m.is_dir()) {
+        return Err(ERROR);
+    }
+    let dir = fs::canonicalize(anchor).map_err(|_| ERROR)?;
+    for root in roots {
+        let path = fs::canonicalize(root).map_err(|_| ERROR)?;
+        if dir.starts_with(&path) || path.starts_with(&dir) {
+            return Err(ERROR);
+        }
+    }
+    // Same big-endian layout as tools/dhre-export/anchor.go.
+    let mut expected = Vec::with_capacity(204);
+    expected.extend_from_slice(b"DHA1");
+    expected.extend(Sha256::digest(chain));
+    expected.extend(roster);
+    expected.extend(head.height.to_be_bytes());
+    expected.extend(head.block);
+    expected.extend(head.app_hash);
+    expected.extend(successor);
+    expected.extend(Sha256::digest(&expected));
+
+    let lock = dir.join("writer.lock");
+    fs::create_dir(&lock).map_err(|_| ERROR)?;
+    let check = || {
+        let actual = crate::consensus::read_file(&dir.join("head.bin"), expected.len())
+            .map_err(|_| ERROR)?;
+        (actual == expected).then_some(()).ok_or(ERROR)
+    };
+    let result = check().and_then(|_| recover()).and_then(|count| {
+        check()?;
+        Ok(count)
+    });
+    fs::remove_dir(lock)
+        .map_err(|_| "anchor unlock failed; preserve files and verify independently")?;
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_anchor_holds_lock_through_publication_and_rechecks_before_success() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let anchor = temp.path().join("anchor");
+    let stores = temp.path().join("stores");
+    let engines = temp.path().join("engines");
+    for path in [&anchor, &stores, &engines] {
+        fs::create_dir(path).unwrap();
+    }
+    let head = Head {
+        height: 2,
+        block: [1; 32],
+        app_hash: [2; 32],
+    };
+    let mut image = [0u8; 204];
+    image[..4].copy_from_slice(b"DHA1");
+    image[4..36].copy_from_slice(&Sha256::digest(b"lab"));
+    image[36..68].fill(7);
+    image[75] = 2;
+    image[76..108].fill(1);
+    image[108..140].fill(2);
+    image[140..172].fill(3);
+    let sum = Sha256::digest(&image[..172]);
+    image[172..].copy_from_slice(&sum);
+    let record = anchor.join("head.bin");
+    fs::write(&record, image).unwrap();
+    let lock = anchor.join("writer.lock");
+    let roots = [stores.as_path(), engines.as_path()];
+    let result = with_recovery_anchor(&anchor, roots, b"lab", [7; 32], head, [3; 32], || {
+        assert!(lock.is_dir());
+        assert!(
+            with_recovery_anchor(&anchor, roots, b"lab", [7; 32], head, [3; 32], || panic!(
+                "second writer"
+            ))
+            .is_err()
+        );
+        assert!(lock.is_dir());
+        fs::write(&record, b"changed").unwrap();
+        Ok(2)
+    });
+    assert!(result.is_err());
+    assert!(!lock.exists());
+    assert_eq!(fs::read(&record).unwrap(), b"changed");
+    fs::write(&record, image).unwrap();
+    let result = with_recovery_anchor(&anchor, roots, b"lab", [7; 32], head, [3; 32], || {
+        Err("publication failed")
+    });
+    assert_eq!(result, Err("publication failed"));
+    assert!(!lock.exists());
 }

@@ -502,6 +502,20 @@ timeout_commit = "{interval}"
             pins += &format!("{} {} {}\n", h.height, hex(&h.block), hex(&h.app_hash));
         }
         fs::write("heads", pins).unwrap();
+        // Establish trust during the original run, before the supervisor exits.
+        let saved = std::process::Command::new(std::env::var_os("DH_DHRE_EXPORT").unwrap())
+            .arg("--init-tip-anchor")
+            .arg(std::env::current_dir().unwrap().join("anchor"))
+            .arg(homes[0].join("data"))
+            .args(["dh-state", "2"])
+            .arg(hex(&second.block))
+            .arg(hex(&second.app_hash))
+            .args(keys.iter().map(hex))
+            .arg(hex(&tip.block))
+            .arg("3")
+            .output()
+            .unwrap();
+        assert!(saved.status.success(), "{saved:?}");
         fs::rename(dir.keep(), "engines").unwrap();
         let group = std::path::Path::new("five");
         fs::create_dir(group).unwrap();
@@ -601,6 +615,7 @@ fn network_supervisor_history() {
     let child = Command::new(std::env::current_exe().unwrap())
         .current_dir(root)
         .env(CHILD, root)
+        .env("DH_DHRE_EXPORT", &helper)
         .env("DH_COMETBFT", engine())
         .args([
             "--ignored",
@@ -617,7 +632,11 @@ fn network_supervisor_history() {
             .map(|i| fs::read(root.join(format!("five/node{i}/state.dhac"))).unwrap())
             .collect::<Vec<_>>()
     };
-    let check = |params: &[&str], writes: Option<usize>| {
+    let anchor = root.join("anchor");
+    let record = anchor.join("head.bin");
+    let original = fs::read(&record).unwrap();
+    let check = |params: &[&str], writes: Option<usize>, failure: &str| {
+        let saved = fs::read(&record).ok();
         let before = snapshot();
         let out = Command::new(env!("CARGO_BIN_EXE_rust"))
             .current_dir(root)
@@ -632,20 +651,22 @@ fn network_supervisor_history() {
             .args(["tx", "engines"])
             .arg(&helper)
             .arg(&digest)
+            .arg(&anchor)
             .output()
             .unwrap();
+        assert_eq!(fs::read(&record).ok(), saved);
         if let Some(count) = writes {
             assert!(out.status.success(), "{out:?}");
             let hash = args[5].to_ascii_lowercase();
             let expected = format!(
-                "DHAC lab five-history-verified writes={count} height=2 AppHash={hash}. No activation."
+                "DHAC lab five-anchored-history-verified writes={count} height=2 AppHash={hash}. No activation."
             );
             assert_eq!(String::from_utf8(out.stdout).unwrap().trim_end(), expected);
         } else {
             assert_eq!(out.status.code(), Some(1));
             assert!(out.stdout.is_empty());
             assert!(
-                String::from_utf8_lossy(&out.stderr).contains("history verification failed"),
+                String::from_utf8_lossy(&out.stderr).contains(failure),
                 "{out:?}"
             );
         }
@@ -658,20 +679,57 @@ fn network_supervisor_history() {
     let db = root.join("engines/node4/data/blockstore.db");
     let moved = root.join("held");
     fs::rename(&db, &moved).unwrap();
-    check(&args, None);
+    check(&args, None, "history verification failed");
     fs::rename(&moved, &db).unwrap();
     let mut wrong = args.clone();
     let foreign = "ab".repeat(32);
     wrong[1] = &foreign;
-    check(&wrong, None);
+    check(&wrong, None, "history verification failed");
     let tx = fs::read(root.join("tx")).unwrap();
     let mut other = crate::request(X, 6);
     other.first = 1;
     other.last = 2;
     fs::write(root.join("tx"), crate::signed(other)).unwrap();
-    check(&args, None);
+    check(&args, None, "history verification failed");
     fs::write(root.join("tx"), tx).unwrap();
-    check(&args, Some(2));
+    let reject_anchor = || check(&args, None, "independent recovery anchor");
+    let lock = anchor.join("writer.lock");
+    fs::create_dir(&lock).unwrap();
+    reject_anchor();
+    fs::remove_dir(&lock).unwrap();
+    fs::remove_file(&record).unwrap();
+    reject_anchor();
+    assert!(!record.exists());
+
+    // Model a newer trusted observation with a valid checksum. The five
+    // stopped databases still have valid signatures, but are now too old.
+    let mut newer = original.clone();
+    newer[68..76].copy_from_slice(&3u64.to_be_bytes());
+    newer[76..108].copy_from_slice(&original[140..172]);
+    for (dst, pair) in newer[108..140]
+        .iter_mut()
+        .zip(args[8].as_bytes().chunks_exact(2))
+    {
+        *dst = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+    }
+    newer[140..172].fill(42);
+    let seal = Sha256::digest(&newer[..172]);
+    newer[172..].copy_from_slice(&seal);
+    fs::write(&record, &newer).unwrap();
+    reject_anchor();
+
+    // A conflicting successor at the same height must also fail.
+    let mut fork = original.clone();
+    fork[140] ^= 1;
+    let seal = Sha256::digest(&fork[..172]);
+    fork[172..].copy_from_slice(&seal);
+    fs::write(&record, &fork).unwrap();
+    reject_anchor();
+    fs::write(&record, &original).unwrap();
+    check(&args, Some(2), "");
     assert_eq!(snapshot(), vec![before[0].clone(); 5]);
-    check(&args, Some(0));
+    check(&args, Some(0), "");
+    fs::write(&record, &newer).unwrap();
+    reject_anchor();
+    assert!(!lock.exists());
 }

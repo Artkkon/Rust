@@ -693,7 +693,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- supervisor_e
 ### Recover offline checkpoints against five stopped engine histories
 
 ```text
-demo-dhax-checkpoint recover-five-db <pins> <genesis> <checkpoint-root> 1 <block1> <apphash1> 2 <block2> <apphash2> 3 <block3> <apphash3> <replacement.dhax> <engine-root> <absolute-dhre-export> <helper-sha256>
+demo-dhax-checkpoint recover-five-db <pins> <genesis> <checkpoint-root> 1 <block1> <apphash1> 2 <block2> <apphash2> 3 <block3> <apphash3> <replacement.dhax> <engine-root> <absolute-dhre-export> <helper-sha256> <absolute-anchor-dir>
 ```
 
 Use the same five standalone checkpoints as `recover-five`. Keep them
@@ -701,6 +701,14 @@ separate from the five stopped CometBFT homes under `engine-root/node0`
 through `engine-root/node4`. Both roots and the helper must stay under
 exclusive trusted control throughout the run. Supply the validator keys,
 heads and executable digest independently. Rebuild the helper below.
+
+The last argument is mandatory. Supply an existing private DHA1 anchor
+directory outside both roots. Establish it during a trusted observation
+of block two signed by block three using `--init-tip-anchor` as described
+below. Keep this directory independent of engine and checkpoint backups.
+Never initialize it from the candidate recovery copy. The older invocation
+without an anchor fails. The separate `recover-five` experiment remains
+unanchored and must never serve as a fallback.
 
 Each engine must be aligned with the supplied third head. The helper
 checks signed commits at heights two and three against the same five
@@ -711,17 +719,34 @@ with the same state effect fails this check. Only after every database
 passes does the application validate the replacement and recover missing
 height-two images under the five writer locks.
 
+Before any application write, recovery acquires the same `writer.lock`
+directory as the Go anchor writer. It requires the complete DHA1 record
+to match the chain digest, agreed validator hash, height two, second
+block ID and AppHash, third block ID and checksum. It holds the lock
+through checkpoint readback and checks the anchor again before success,
+including on a zero-write retry. It never writes `head.bin`. A newer
+anchor rejects these older databases even if all signatures verify.
+Missing, damaged, conflicting or busy anchors also stop recovery.
+If the process exits while holding the lock, preserve the files for
+independent inspection. A late failure may leave published checkpoints.
+Recovery never breaks an existing lock or reverses completed writes.
+
 The reported height is **two**. The third AppHash is checked against
 local engine state and the supplied pin. Proving it by a later signed
-header would require block four. These checks do not prove freshness or
-independence of operators. No engine home is repaired or restarted.
+header would require block four. This detects rollback relative to the
+trusted anchor only. It cannot detect rollback of the anchor together
+with the databases, prove global freshness or establish independent
+operators. No engine home is repaired or restarted.
 
 With Go on PATH and trusted DH_COMETBFT and DH_DHRE_EXPORT binaries,
 run the following test. A child runs five loopback engines, stops them,
 then exits without cleanup after publishing three standalone checkpoints.
 Fresh CLI processes reject a missing fifth blockstore, a wrong first
-block and a re-signed transaction before completing two writes and
-then zero on retry.
+block and a re-signed transaction. They also reject a busy or missing
+anchor and simulated checksummed records for a later height or conflicting
+successor. The original anchor permits two writes, then zero on retry.
+The Go test `TestAnchorRestart` separately exercises signed advancement
+and refusal of an older signed history.
 
 ```text
 cargo test --locked --offline --test abci_state -- --ignored network_supervisor_history

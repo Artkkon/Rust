@@ -246,12 +246,15 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
             observer::run(Path::new(exe), id(digest)?, store, keys, entries.into())?;
             return Ok(report("observer-handshake", current));
         }
-        (Some("recover-five-db"), [_, _, _, _, _, _, _, _, _, tx, homes, helper, digest]) => {
+        (
+            Some("recover-five-db"),
+            [_, _, _, _, _, _, _, _, _, tx, homes, helper, digest, anchor],
+        ) => {
             let first = head(&params[..3])?;
             let second = head(&params[3..6])?;
             let third = head(&params[6..9])?;
             let bytes = read_file(Path::new(tx), wire::MAX_BYTES)?;
-            validators::verify_replacement_history(
+            let roster = validators::verify_replacement_history(
                 Path::new(helper),
                 id(digest)?,
                 Path::new(homes),
@@ -261,10 +264,20 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 &bytes,
             )
             .map_err(|_| "stopped engine history verification failed")?;
-            let count = Store::recover_five(root, &keys, &entries, first, second, &bytes, |_| {})
-                .map_err(|_| STORAGE)?;
+            let count = validators::with_recovery_anchor(
+                Path::new(anchor),
+                [root, Path::new(homes)],
+                entries[0].0.chain,
+                roster,
+                second,
+                third.block,
+                || {
+                    Store::recover_five(root, &keys, &entries, first, second, &bytes, |_| {})
+                        .map_err(|_| STORAGE)
+                },
+            )?;
             return Ok(report(
-                &format!("five-history-verified writes={count}"),
+                &format!("five-anchored-history-verified writes={count}"),
                 second,
             ));
         }
@@ -447,7 +460,7 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
 
 pub fn checkpoint_command(args: impl Iterator<Item = OsString>) -> ExitCode {
     // Keep one extra argument beyond the longest valid command to reject suffixes.
-    match run(&args.take(18).collect::<Vec<_>>()) {
+    match run(&args.take(19).collect::<Vec<_>>()) {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS
