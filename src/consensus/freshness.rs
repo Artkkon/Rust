@@ -5,6 +5,10 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
+#[path = "freshness_store.rs"]
+mod store;
+pub(super) use store::Observer;
+
 type Id = [u8; 32];
 const QUERY: &[u8] = b"DecentralHost/RecoveryLab/query/v1\0";
 const REPLY: &[u8] = b"DecentralHost/RecoveryLab/reply/v1\0";
@@ -138,9 +142,8 @@ impl Trust {
         })
     }
 
-    // The operator supplies its own verified durable observation, independently
-    // of what the client wants. This layer has no access to persistent state.
-    pub fn answer(&self, query: &[u8], key: &SigningKey, local: Observation) -> Option<Vec<u8>> {
+    // Only the locked observer supplies a head to the signing primitive.
+    fn sign_reply(&self, query: &[u8], key: &SigningKey, local: Observation) -> Option<Vec<u8>> {
         let body = verify(&self.client, QUERY, query, QUERY_BODY)?;
         if body[..32] != self.context || body[32..64] == [0; 32] || !local.valid() {
             return None;

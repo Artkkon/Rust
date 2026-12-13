@@ -1,7 +1,7 @@
 # Recovery freshness with five independent observers
 
-Status: proposed isolated experiment, 2026-12-13. The finite model and signed
-read exchange run in the test harness. [CometBFT control plane](adr-cometbft-replica-control.md)
+Status: proposed isolated experiment, 2026-12-13. The finite model, signed
+reads and observer storage run in the test harness. [CometBFT control plane](adr-cometbft-replica-control.md)
 and [anchored recovery](abci-replica-control-lab.md) remain unchanged.
 
 ## What this can detect
@@ -124,8 +124,8 @@ The [read implementation](../src/consensus/freshness.rs) is compiled only
 by the ABCI state tests. It uses dedicated Ed25519 keys, canonical
 prime-order public keys and strict verification. Independent configuration
 pins one client key and five distinct operator keys in slot order.
-The test harness supplies the observer's local head. It cannot establish
-that this is the highest durable head.
+Each observer signs its own checked local record, even when the query
+asks about a lower candidate. The client treats a higher reply as a veto.
 
 All integers are unsigned big-endian. Each digest, block ID, AppHash,
 public key and challenge occupies 32 bytes. A head is 104 bytes in order
@@ -154,12 +154,47 @@ examines all submitted frames for vetoes and checks the deadline again
 after verification. A future transport must bound input before allocation
 and define when collection closes.
 
-Responders are stateless here. A captured signed query can elicit another
+A captured signed query can still elicit another
 reply. Its replies cannot count toward a new query. This test does not
 provide responder replay suppression, rate limiting, key custody,
 persistent storage receipts or network delivery.
 
 Run `cargo test --locked --offline --test abci_state freshness` for the
 model and [signed tests](../tests/abci_state/freshness_signatures.rs).
-Next, bind replies to durable observer state and test crash recovery.
+## Persistent observer state v1
+
+The [observer store](../src/consensus/freshness_store.rs) uses one
+trusted private directory per operator. Provision it explicitly under a
+trusted parent. Creation requires a new directory. Reopening requires
+both an existing lock file and a valid record. Neither the query nor
+reopening can initialize a missing record. Keep the signing key separate.
+
+The fixed 201-byte `observation.bin` contains the 32-byte context ID,
+one operator slot byte, the 104-byte head and an Ed25519 signature.
+The signature uses the same prefix convention with `observer-state/v1`.
+A saved record cannot serve as a signed query reply or a storage receipt.
+
+The observer holds an exclusive OS lock on `writer.lock` for its lifetime.
+It verifies the exact signed image against the open head before signing
+or advancing. An identical update is a no-op. A successor must advance
+one height and use the previously recorded successor as its block ID.
+The caller supplies independently verified heads. The harness uses
+synthetic inputs and does not check CometBFT proofs at this boundary.
+
+Publication syncs a temporary file in the same directory, replaces the
+record, syncs the file and verifies readback. Unix also syncs the
+directory. An update failure consumes the handle. Preserve the directory
+and verify the result independently before reopening. A process exit can
+leave an unused temporary file. Only the exact named record is read.
+
+Run `cargo test --locked --offline --test abci_state durable_observer`.
+Tests exit a child process immediately before and after the rename,
+reopen the record and check stale queries and retry behavior. Other
+tests cover a busy writer, swapped operator, changed context, malformed
+images and a five-store quorum after reopen. This covers process exit,
+not power loss. An authentic older image restored while the observer is
+closed can still pass local signature verification. Such rollback counts
+as lost state in the finite model. Independent storage receipts and
+external rollback detection remain separate work.
+
 Keep this experiment disconnected from live recovery until reviewed.
