@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --anchor-rejoin-replace replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -72,6 +72,15 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
         let transaction = |path: &OsString| read_file(Path::new(path), wire::MAX_BYTES);
         let (digest, plan) = match params {
             [digest] => (digest, Plan::Empty),
+            [digest, flag, tx, helper, sha, anchor] if flag == "--anchor-rejoin-replace" => (
+                digest,
+                Plan::ProveReplace {
+                    mode: ProofMode::AnchoredRejoin(anchor.into()),
+                    bytes: transaction(tx)?,
+                    helper: helper.into(),
+                    digest: id(sha)?,
+                },
+            ),
             [digest, flag, tx, helper, sha]
                 if flag == "--prove-replace"
                     || flag == "--prove-offline-replace"
@@ -111,7 +120,8 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
                 },
             ),
             [digest, tx]
-                if tx != "--prove-rejoin-replace"
+                if tx != "--anchor-rejoin-replace"
+                    && tx != "--prove-rejoin-replace"
                     && tx != "--checked-rejoin"
                     && tx != "--prove-replay-replace"
                     && tx != "--prove-offline-replace"
@@ -150,6 +160,10 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
             super::preview::labels(&mut std::str::from_utf8(&config).map_err(|_| INVALID)?.lines())
                 .ok_or(INVALID)?;
         let label = match &plan {
+            Plan::ProveReplace {
+                mode: ProofMode::AnchoredRejoin(_),
+                ..
+            } => "node4-rejoined-five-anchor-checked",
             Plan::ProveReplace {
                 mode: ProofMode::Rejoin,
                 ..

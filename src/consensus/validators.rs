@@ -85,6 +85,7 @@ pub(super) enum ProofMode {
     Offline,
     ReplayFifth,
     Rejoin,
+    AnchoredRejoin(PathBuf),
 }
 pub(super) enum Plan {
     Empty,
@@ -115,7 +116,7 @@ impl Plan {
                 ..
             }
             | Self::ProveReplace {
-                mode: ProofMode::Rejoin,
+                mode: ProofMode::Rejoin | ProofMode::AnchoredRejoin(_),
                 helper,
                 digest,
                 ..
@@ -221,6 +222,19 @@ pub(super) fn run(
     plan: &Plan,
 ) -> Result<Head, &'static str> {
     plan.check(&pins, labels)?;
+    if let Plan::ProveReplace {
+        mode: ProofMode::AnchoredRejoin(path),
+        ..
+    } = plan
+    {
+        // The helper also uses exclusive directory creation at publication.
+        if !path.is_absolute()
+            || !path.parent().is_some_and(Path::is_dir)
+            || !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err("anchor requires a new absolute directory under an existing parent");
+        }
+    }
     if let Plan::ProveReplace { helper, digest, .. } = plan {
         verify(helper, *digest).map_err(|_| "invalid head verifier path or digest")?;
     } else if let Some((helper, sha)) = plan.exporter() {
@@ -290,7 +304,7 @@ fn network(
     let rejoin_proof = matches!(
         plan,
         Plan::ProveReplace {
-            mode: ProofMode::Rejoin,
+            mode: ProofMode::Rejoin | ProofMode::AnchoredRejoin(_),
             ..
         }
     );
@@ -620,7 +634,13 @@ timeout_commit = "{interval}"
     } else if plan.exporter().is_some() {
         check_engine(&homes[4], checked_prior.ok_or_else(fail)?, head)?;
     }
-    if let Plan::ProveReplace { helper, digest, .. } = plan {
+    if let Plan::ProveReplace {
+        helper,
+        digest,
+        mode,
+        ..
+    } = plan
+    {
         let participants = if offline_proof { 4 } else { 5 };
         if head.height != 3
             || reports.len() != (if rejoin_proof { 1 } else { participants })
@@ -644,7 +664,7 @@ timeout_commit = "{interval}"
             &keys,
             second,
             head,
-            offline_proof,
+            mode,
         )?;
         // Only after every stopped blockstore passed verification. Replay
         // locally, without importing another application's checkpoint.
@@ -690,8 +710,9 @@ fn verify_stopped_heads(
     keys: &[Id; 5],
     second: Head,
     tip: Head,
-    offline: bool,
+    proof: &ProofMode,
 ) -> io::Result<()> {
+    let offline = matches!(proof, ProofMode::Offline | ProofMode::ReplayFifth);
     let hex = |id: Id| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let block = hex(second.block);
     let app = hex(second.app_hash);
@@ -707,11 +728,13 @@ fn verify_stopped_heads(
     } else {
         ("--verify-tip-head", format!("DHTIP1 {fields} validators="))
     };
-    let mut agreed = None;
-    for home in homes {
+    let invoke = |home: &Path, action: &str, anchor: Option<&Path>| -> io::Result<Vec<u8>> {
         let mut cmd = std::process::Command::new(helper);
-        cmd.arg(mode)
-            .arg(home.join("data"))
+        cmd.arg(action);
+        if let Some(path) = anchor {
+            cmd.arg(path);
+        }
+        cmd.arg(home.join("data"))
             .arg(chain)
             .arg("2")
             .arg(&block)
@@ -719,7 +742,11 @@ fn verify_stopped_heads(
             .args(keys.map(hex))
             .arg(&successor)
             .arg(&signed);
-        let out = super::restart::bounded_output(&mut cmd).map_err(|_| fail())?;
+        super::restart::bounded_output(&mut cmd).map_err(|_| fail())
+    };
+    let mut agreed = None;
+    for home in homes {
+        let out = invoke(home, mode, None)?;
         let roster = std::str::from_utf8(&out)
             .ok()
             .and_then(|s| s.strip_prefix(&prefix))
@@ -734,6 +761,24 @@ fn verify_stopped_heads(
             return Err(fail());
         }
         agreed = Some(roster.to_owned());
+    }
+    if let ProofMode::AnchoredRejoin(path) = proof {
+        // Only publish after every store agreed. Reopen in fresh processes,
+        // including the returning validator, before reporting success.
+        if homes.len() != keys.len() {
+            return Err(fail());
+        }
+        let roster = agreed.ok_or_else(fail)?;
+        let saved = format!("DHASAVE1 {fields} validators={roster}\n");
+        if invoke(&homes[0], "--init-tip-anchor", Some(path))? != saved.as_bytes() {
+            return Err(fail());
+        }
+        let checked = format!("DHACHECK1 {fields} validators={roster}\n");
+        for home in homes {
+            if invoke(home, "--check-tip-anchor", Some(path))? != checked.as_bytes() {
+                return Err(fail());
+            }
+        }
     }
     Ok(())
 }
