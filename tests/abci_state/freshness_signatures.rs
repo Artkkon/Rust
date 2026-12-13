@@ -515,3 +515,151 @@ fn storage_receipts_check_the_entire_batch_and_deadline() {
     std::thread::sleep(Duration::from_millis(2));
     assert_eq!(round.finish(&batch), Err(Decision::Expired));
 }
+
+fn archived(t: &Trust, all: bool) -> (Vec<u8>, super::freshness::StorageQuorum) {
+    let round = storage(t);
+    let query = round.query().to_vec();
+    let mut batch = receipts(t, &query);
+    if all {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = key(13);
+        let observer = Observer::create(&dir.path().join("observer"), t, &signer, head()).unwrap();
+        batch.push(observer.receipt(&query).unwrap());
+    }
+    batch.push(batch[0].clone());
+    batch.push(vec![0; 201]);
+    batch.reverse();
+    (query, round.finish(&batch).unwrap())
+}
+
+#[test]
+fn quorum_archive_round_trip_and_no_overwrite() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let t = trust(1);
+    let path = dir.path().join("record");
+    let (query, quorum) = archived(&t, false);
+    let pin = quorum.archive_digest();
+    quorum.save(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    assert_eq!(original.len(), 1040);
+    let restored = t.reopen_archive(&path, pin, head()).unwrap();
+    assert_eq!(restored, quorum);
+    assert_eq!(restored.signers_for(&query), Some(0b11011));
+    assert_eq!(restored.signers_for(storage(&t).query()), None);
+    assert!(t.reopen_archive(&path, pin, next_head()).is_err());
+    assert!(trust(2).reopen_archive(&path, pin, head()).is_err());
+    let (_, other) = archived(&t, false);
+    assert!(other.save(&path).is_err());
+    assert!(t
+        .reopen_archive(&path, other.archive_digest(), head())
+        .is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn quorum_archive_reverifies_all_frames_even_with_recomputed_digest() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let t = trust(1);
+    let path = dir.path().join("record");
+    let (query, quorum) = archived(&t, true);
+    let pin = quorum.archive_digest();
+    quorum.save(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    assert_eq!(original.len(), 1241);
+    assert_eq!(
+        t.reopen_archive(&path, pin, head())
+            .unwrap()
+            .signers_for(&query),
+        Some(31)
+    );
+    let reject = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        let digest = Sha256::digest(bytes).into();
+        assert!(t.reopen_archive(&path, digest, head()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    };
+    for index in [0, 235, 236, 436, 1240] {
+        let mut changed = original.clone();
+        changed[index] ^= 1;
+        reject(&changed);
+    }
+    reject(&original[..839]);
+    reject(&original[..1240]);
+    reject(&[original.as_slice(), &[0]].concat());
+    let mut duplicate = original.clone();
+    duplicate[1040..].copy_from_slice(&original[839..1040]);
+    reject(&duplicate);
+    let mut unordered = original.clone();
+    unordered[236..638].rotate_left(201);
+    reject(&unordered);
+    let mut foreign = original.clone();
+    let other = storage(&t);
+    foreign[236..437].copy_from_slice(&receipts(&t, other.query())[0]);
+    reject(&foreign);
+    // Four signatures still verify. Only the independent pin detects omission.
+    fs::write(&path, &original[..1040]).unwrap();
+    assert!(t.reopen_archive(&path, pin, head()).is_err());
+}
+
+#[test]
+fn quorum_archive_supervisor_exit() {
+    use std::{fs, path::Path, process::Command};
+    const STAGE: &str = "DH_TEST_ARCHIVE_EXIT";
+    let t = trust(1);
+    if let Ok(stage) = std::env::var(STAGE) {
+        let (_, quorum) = archived(&t, false);
+        let mut pin = fs::File::create_new("pin").unwrap();
+        std::io::Write::write_all(&mut pin, &quorum.archive_digest()).unwrap();
+        pin.sync_all().unwrap();
+        quorum
+            .save_observed(Path::new("record"), |published| {
+                if published == (stage == "after") {
+                    std::process::exit(83);
+                }
+            })
+            .unwrap();
+        panic!("exit point missed");
+    }
+    for stage in ["before", "after"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .current_dir(root)
+            .env(STAGE, stage)
+            .args([
+                "--exact",
+                "freshness_signatures::quorum_archive_supervisor_exit",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(83), "{out:?}");
+        let pin = fs::read(root.join("pin")).unwrap().try_into().unwrap();
+        let path = root.join("record");
+        let recovered = t.reopen_archive(&path, pin, head());
+        if stage == "before" {
+            assert!(recovered.is_err());
+            assert!(!path.exists());
+        } else {
+            assert_eq!(recovered.unwrap().archive_digest(), pin);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn quorum_archive_rejects_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = trust(1);
+    let (_, quorum) = archived(&t, false);
+    let path = dir.path().join("record");
+    let alias = dir.path().join("alias");
+    quorum.save(&path).unwrap();
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    assert!(t
+        .reopen_archive(&alias, quorum.archive_digest(), head())
+        .is_err());
+    assert!(quorum.save(&alias).is_err());
+}

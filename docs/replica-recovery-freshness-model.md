@@ -1,7 +1,7 @@
 # Recovery freshness with five independent observers
 
 Status: proposed isolated experiment, 2026-12-13. The finite model, signed
-reads, storage receipts and observer storage run in the test harness. [CometBFT control plane](adr-cometbft-replica-control.md)
+reads, storage receipts, archives and observer storage run in the test harness. [CometBFT control plane](adr-cometbft-replica-control.md)
 and [anchored recovery](abci-replica-control-lab.md) remain unchanged.
 
 ## What this can detect
@@ -156,11 +156,12 @@ and define when collection closes.
 
 A captured signed query can still elicit another
 reply. Its replies cannot count toward a new query. This test does not
-provide responder replay suppression, rate limiting, key custody,
-persistent receipt archives or network delivery.
+provide responder replay suppression, rate limiting, key custody
+or network delivery.
 
 Run `cargo test --locked --offline --test abci_state freshness` for the
 model and [signed tests](../tests/abci_state/freshness_signatures.rs).
+
 ## Persistent observer state v1
 
 The [observer store](../src/consensus/freshness_store.rs) uses one
@@ -228,10 +229,54 @@ the same receipt, which counts once.
 A receipt attests to an operator's statement about storage at signing
 time. A dishonest operator can lie. The client must still perform a
 fresh read during recovery. The result does not prove independent
-hardware, continued retention or finality. The lab does not persist the
-quorum result, distribute requests or release any execution authority.
+hardware, continued retention or finality. The lab does not distribute
+requests or release any execution authority.
 
 Run `cargo test --locked --offline --test abci_state freshness_signatures`
 for both exchanges, including the process-exit cases.
+
+## Historical storage quorum archive v1
+
+The [archive implementation](../src/consensus/freshness_archive.rs)
+retains the signed storage query and one verified matching receipt per
+distinct signer after a successful round. Conflicting authenticated
+statements still veto the whole round. Rejected frames, duplicates and
+private keys are excluded. Treat the archive as private metadata.
+
+| Field | Bytes |
+| --- | ---: |
+| ASCII `DHQ1` | 4 |
+| Complete signed storage query | 232 |
+| Four or five complete receipts in strictly increasing slot order | 804 or 1005 |
+
+Only lengths 1040 and 1241 are valid. The signer mask is reconstructed
+from the verified receipts. There is no separate count or trailing data.
+
+1. Before publishing, keep the SHA-256 digest returned by
+   `archive_digest()` in independent trusted storage. Retain the expected
+   observation and trust configuration separately. Never derive the
+   expected digest from the candidate file during recovery.
+2. Use `save()` with a new filename in a trusted private directory. The
+   writer syncs a same-directory temporary file, publishes without
+   replacing an existing name, syncs the file and on Unix the directory,
+   then checks the exact bytes. Following an uncertain exit, verify the
+   named file before retrying. Ignore temporary files.
+3. In a fresh process, `Trust::reopen_archive()` checks the pinned digest,
+   client signature, context and expected head. It then verifies every
+   receipt under its pinned operator key, including any fifth signature.
+   All receipts must bind the exact signed request and observation.
+   A truncated five-receipt set could still have four valid signatures.
+   The independently retained digest detects that omission.
+
+This is evidence of past signatures only. It cannot reconstruct the
+original deadline, establish delivery time, demonstrate that no veto
+was withheld or prove that this is the latest round. It never restores
+a live attempt. Rolling back both archive and pins defeats local rollback
+detection. Recovery still needs a fresh read and independent history checks.
+
+Run `cargo test --locked --offline --test abci_state quorum_archive`.
+The child-exit test models a process crash immediately before and after
+publication. Its separate pin file is a test fixture in the same temporary
+directory. It does not simulate independent custody or power loss.
 
 Keep this experiment disconnected from live recovery until reviewed.

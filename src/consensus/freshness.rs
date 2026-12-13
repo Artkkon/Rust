@@ -5,6 +5,8 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
+#[path = "freshness_archive.rs"]
+mod archive;
 #[path = "freshness_store.rs"]
 mod store;
 pub(super) use store::Observer;
@@ -164,6 +166,21 @@ impl Trust {
         })
     }
 
+    fn verified_frame(
+        &self,
+        domain: &[u8],
+        expected: &Id,
+        frame: &[u8],
+    ) -> Option<(usize, Observation)> {
+        if frame.len() != REPLY_BODY + 64 || frame[..32] != expected[..] {
+            return None;
+        }
+        let slot = frame[32] as usize;
+        let key = self.operators.get(slot)?;
+        let body = verify(key, domain, frame, REPLY_BODY)?;
+        Some((slot, Observation::decode(&body[33..])?))
+    }
+
     fn requested(&self, domain: &[u8], query: &[u8]) -> Option<Observation> {
         let body = verify(&self.client, domain, query, QUERY_BODY)?;
         if body[..32] != self.context || body[32..64] == [0; 32] {
@@ -196,34 +213,32 @@ impl Attempt<'_> {
     }
 
     pub fn finish(self, replies: &[Vec<u8>]) -> Decision {
-        self.collect(replies, REPLY).0
+        self.collect(replies, REPLY, |_| {}).0
     }
 
-    fn collect(self, replies: &[Vec<u8>], domain: &[u8]) -> (Decision, u8) {
+    fn collect(
+        &self,
+        replies: &[Vec<u8>],
+        domain: &[u8],
+        mut accepted: impl FnMut(&[u8]),
+    ) -> (Decision, u8) {
         if replies.len() > LIMIT {
             return (Decision::Overflow, 0);
         }
-        let expected = Sha256::digest(&self.query);
+        let expected: Id = Sha256::digest(&self.query).into();
         let mut matches = 0u8;
         let mut veto = false;
         for frame in replies {
             if Instant::now() >= self.deadline {
                 return (Decision::Expired, 0);
             }
-            if frame.len() != REPLY_BODY + 64 || frame[..32] != expected[..] {
-                continue;
-            }
-            let slot = frame[32] as usize;
-            let Some(key) = self.trust.operators.get(slot) else {
-                continue;
-            };
-            let Some(body) = verify(key, domain, frame, REPLY_BODY) else {
-                continue;
-            };
-            let Some(observed) = Observation::decode(&body[33..]) else {
+            let Some((slot, observed)) = self.trust.verified_frame(domain, &expected, frame) else {
                 continue;
             };
             if observed == self.candidate {
+                if matches & (1 << slot) == 0 {
+                    accepted(frame);
+                }
                 matches |= 1 << slot;
             } else if observed.height >= self.candidate.height {
                 veto = true;
@@ -245,17 +260,25 @@ impl Attempt<'_> {
 // A historical acknowledgment is never a successful live read.
 pub(super) struct StorageRound<'a>(Attempt<'a>);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) struct StorageQuorum {
-    request: Id,
+    query: Vec<u8>,
+    receipts: Vec<Vec<u8>>,
     signers: u8,
+}
+
+impl std::fmt::Debug for StorageQuorum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageQuorum")
+            .field("count", &self.receipts.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl StorageQuorum {
     // Low five bits in pinned operator order, only for this exact query.
     pub fn signers_for(&self, query: &[u8]) -> Option<u8> {
-        (query.len() == QUERY_BODY + 64 && Sha256::digest(query)[..] == self.request)
-            .then_some(self.signers)
+        (query == self.query).then_some(self.signers)
     }
 }
 
@@ -265,9 +288,18 @@ impl StorageRound<'_> {
     }
 
     pub fn finish(self, receipts: &[Vec<u8>]) -> Result<StorageQuorum, Decision> {
-        let request = Sha256::digest(self.query()).into();
-        match self.0.collect(receipts, STORAGE_RECEIPT) {
-            (Decision::Confirmed, signers) => Ok(StorageQuorum { request, signers }),
+        let mut verified = Vec::with_capacity(5);
+        match self.0.collect(receipts, STORAGE_RECEIPT, |frame| {
+            verified.push(frame.to_vec())
+        }) {
+            (Decision::Confirmed, signers) => {
+                verified.sort_by_key(|frame| frame[32]);
+                Ok(StorageQuorum {
+                    query: self.0.query,
+                    receipts: verified,
+                    signers,
+                })
+            }
             (failure, _) => Err(failure),
         }
     }
