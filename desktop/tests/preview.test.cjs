@@ -235,3 +235,17 @@ test("trend skips gaps, ignores translation changes and expires old readings", a
   await timers[0]();
   assert.match(get("curve-0").d, /^M[^ML]+$/);
 });
+
+test("fractional GPU temperature follows the locale and clears independently", async () => {
+  const hardware = { gpu: { model: "GPU", temperature_c: 37.5, usage: 0, power_w: 28.9 } };
+  const { get, timers } = openConsole(true, false, undefined, "en", hardware);
+  await new Promise(setImmediate);
+  assert.equal(get("tempGPU").textContent, "37.5 °C");
+  get("locale").value = "ru";
+  get("locale").change();
+  assert.equal(get("tempGPU").textContent, "37,5 °C");
+  hardware.gpu.temperature_c = null;
+  await timers[0]();
+  assert.equal(get("tempGPU").textContent, "—");
+  assert.equal(get("powerGPU").textContent, "28,9 Вт");
+});

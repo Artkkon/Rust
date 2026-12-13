@@ -12,7 +12,7 @@ pub struct Gpu {
     total_mib: Option<u64>,
     free_mib: Option<u64>,
     usage: Option<f32>,
-    temperature_c: Option<i16>,
+    temperature_c: Option<f32>,
     power_w: Option<f32>,
 }
 
@@ -119,7 +119,7 @@ fn parse_gpu(output: &str) -> Option<Gpu> {
                 .next()?
                 .parse()
                 .ok()
-                .filter(|v| (-50..=150).contains(v)),
+                .filter(|v| (-50.0..=150.0).contains(v)),
             fields
                 .next()?
                 .parse::<f32>()
@@ -249,7 +249,7 @@ mod tests {
         let gpu = parse_gpu("RTX 4070, 12282, 10520, 0, 37, 23.45").unwrap();
         assert_eq!(
             (gpu.usage, gpu.temperature_c, gpu.power_w),
-            (Some(0.0), Some(37), Some(23.45))
+            (Some(0.0), Some(37.0), Some(23.45))
         );
         let gpu = parse_gpu("GPU, 20, 0, 101, N/A, NaN").unwrap();
         assert_eq!(
@@ -259,6 +259,30 @@ mod tests {
         assert_eq!(gpu.free_mib, Some(0));
         assert_eq!(parse_gpu("GPU,20,5,50,40,[N/A]").unwrap().usage, Some(50.0));
         assert!(parse_gpu("GPU,20,5,50,40").is_none());
+    }
+
+    #[test]
+    fn temperature_accepts_decimals_and_keeps_other_sensors_independent() {
+        for (raw, expected) in [
+            ("37", Some(37.0)),
+            ("37.00", Some(37.0)),
+            ("37.50", Some(37.5)),
+            ("0", Some(0.0)),
+            ("-50", Some(-50.0)),
+            ("150", Some(150.0)),
+            ("-50.1", None),
+            ("150.1", None),
+            ("N/A", None),
+            ("[N/A]", None),
+            ("NaN", None),
+            ("inf", None),
+            ("", None),
+            ("37x", None),
+        ] {
+            let gpu = parse_gpu(&format!("GPU, 12282, 10520, 0, {raw}, 28.90\r\n")).unwrap();
+            assert_eq!(gpu.temperature_c, expected, "{raw}");
+            assert_eq!((gpu.usage, gpu.power_w), (Some(0.0), Some(28.9)));
+        }
     }
 
     #[test]
