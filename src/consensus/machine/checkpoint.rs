@@ -271,6 +271,58 @@ impl<'a> Store<'a> {
         Ok(candidate)
     }
 
+    /// Offline lab only. The caller independently pins both heads. Hold all
+    /// five locks until readback. A retry may find any subset already saved.
+    pub(crate) fn recover_five(
+        root: &Path,
+        validators: &[Id; 5],
+        entries: &[(Pins<'a>, Labels)],
+        prior: Head,
+        next: Head,
+        replacement: &[u8],
+        published: impl Fn(usize),
+    ) -> io::Result<usize> {
+        require(fs::symlink_metadata(root)?.is_dir())?;
+        require(prior.height == 1 && prior.block != [0; 32] && next.follows(prior))?;
+        // Check the signed transition even when every store already advanced.
+        let mut reference = Machine::new(validators, entries).map_err(|_| invalid())?;
+        reference.execute(1, &[]).map_err(|_| invalid())?;
+        require(reference.app_hash() == prior.app_hash)?;
+        let tx = super::wire::decode(replacement).map_err(|_| invalid())?;
+        require(matches!(tx.action, super::wire::Action::Replace { .. }))?;
+        require(
+            reference
+                .execute(2, &[replacement])
+                .map_err(|_| invalid())?
+                == [0],
+        )?;
+        require(reference.app_hash() == next.app_hash)?;
+
+        let mut stores = Vec::with_capacity(5);
+        for i in 0..5 {
+            let path = root.join(format!("node{i}"));
+            let mut store = Self::open_matching(&path, validators, entries, prior, Some(next))?;
+            let pending = store.verified_head()? == prior;
+            if pending {
+                require(store.stage_proposal(2, next.block, &[replacement])? == next)?;
+            }
+            stores.push((store, pending));
+        }
+        // Each rename is independent. Never roll back an already published image.
+        let mut count = 0;
+        for (i, (store, pending)) in stores.iter().enumerate() {
+            if *pending {
+                store.publish(|_| {})?;
+                count += 1;
+                published(i);
+            }
+        }
+        for (store, _) in &stores {
+            require(store.verified_head()? == next)?;
+        }
+        Ok(count)
+    }
+
     fn publish(&self, observe: impl Fn(bool)) -> io::Result<()> {
         let bytes = self.encoded();
         let mut tmp = NamedTempFile::new_in(&self.root)?;

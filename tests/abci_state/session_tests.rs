@@ -798,3 +798,76 @@ fn managed_crash_replace_rejects_an_existing_second_commit_report() {
     let _report = app.report_second_commit().unwrap();
     assert!(app.interrupt_replacement_commit().is_err());
 }
+
+#[test]
+fn supervisor_exit_during_five_store_recovery() {
+    const STAGE: &str = "DHAX_FIVE_RECOVERY_TEST";
+    let tx = replacement();
+    let mut model = Machine::new(&validators(), &[(pins(X), LABELS)]).unwrap();
+    model.execute(1, &[]).unwrap();
+    let prior = Head {
+        height: 1,
+        block: [1; 32],
+        app_hash: model.app_hash(),
+    };
+    assert_eq!(model.execute(2, &[&tx]).unwrap(), [0]);
+    let next = Head {
+        height: 2,
+        block: [2; 32],
+        app_hash: model.app_hash(),
+    };
+    if let Ok(stage) = std::env::var(STAGE) {
+        let root = Path::new("five");
+        let writes = Store::recover_five(
+            root,
+            &validators(),
+            &[(pins(X), LABELS)],
+            prior,
+            next,
+            &tx,
+            |i| {
+                if stage == "crash" && i == 2 {
+                    // All five writer locks are still held. Skip Rust destructors.
+                    std::process::exit(88);
+                }
+                assert!(stage == "crash" || (stage == "retry" && i >= 3));
+            },
+        )
+        .unwrap();
+        assert_eq!(writes, if stage == "retry" { 2 } else { 0 });
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("five");
+    fs::create_dir(&root).unwrap();
+    let path = |i| root.join(format!("node{i}"));
+    for i in 0..5 {
+        create(&path(i)).advance(prior, &[]).unwrap();
+    }
+    for (stage, code) in [("crash", 88), ("retry", 0), ("done", 0)] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .env(STAGE, stage)
+            .args([
+                "--exact",
+                "session_tests::supervisor_exit_during_five_store_recovery",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        for i in 0..5 {
+            let expected = if stage == "crash" && i >= 3 {
+                prior
+            } else {
+                next
+            };
+            let store =
+                Store::reopen(&path(i), &validators(), &[(pins(X), LABELS)], expected).unwrap();
+            assert_eq!(store.verified_head().unwrap(), expected);
+            if expected == next {
+                assert_eq!(store.view().slot(&X), model.slot(&X));
+                assert!(!store.view().accepts_proposal(3, &[&tx]));
+            }
+        }
+    }
+}

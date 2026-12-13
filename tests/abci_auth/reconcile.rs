@@ -85,3 +85,81 @@ fn ambiguous_pairs_and_damaged_images_fail_closed() {
     fs::remove_file(path).unwrap();
     inspect(root, head(1), head(2), None);
 }
+
+#[test]
+fn recover_five_checks_last_store_before_writing_and_retries_without_changes() {
+    let dir = ready();
+    let root = dir.path();
+    let group = root.join("five");
+    fs::create_dir(&group).unwrap();
+    let node = |i| group.join(format!("node{i}"));
+    let image = |i| node(i).join("state.dhac");
+    for i in 0..5 {
+        fs::create_dir(node(i)).unwrap();
+        fs::write(node(i).join("writer.lock"), []).unwrap();
+        fs::copy(root.join(STATE), image(i)).unwrap();
+    }
+    let snapshot = || {
+        (0..5)
+            .map(|i| fs::read(image(i)).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let run = |next: [String; 3], expected: Option<usize>| {
+        let before = snapshot();
+        let out = Command::new(env!("CARGO_BIN_EXE_rust"))
+            .current_dir(root)
+            .args([
+                "demo-dhax-checkpoint",
+                "recover-five",
+                "pins",
+                "config",
+                "five",
+            ])
+            .args(head(1))
+            .args(next)
+            .arg("tx")
+            .output()
+            .unwrap();
+        if let Some(count) = expected {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap().trim_end(),
+                format!(
+                    "DHAC lab five-recovered writes={count} height=2 AppHash={}. No activation.",
+                    head(2)[2]
+                )
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+        }
+        if expected.unwrap_or(0) == 0 {
+            assert_eq!(snapshot(), before);
+        }
+    };
+    fs::write(image(4), b"broken").unwrap();
+    run(head(2), None);
+    fs::copy(root.join(STATE), image(4)).unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(node(4).join("writer.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    run(head(2), None);
+    drop(lock);
+    let mut wrong = head(2);
+    wrong[2] = "ab".repeat(32);
+    run(wrong, None);
+    run(head(2), Some(5));
+    run(head(2), Some(0));
+    // Non-contiguous prior images. The first store is already current.
+    for i in [1, 4] {
+        fs::copy(root.join(STATE), image(i)).unwrap();
+    }
+    run(head(2), Some(2));
+    let mut invalid = fs::read(root.join("tx")).unwrap();
+    *invalid.last_mut().unwrap() ^= 1;
+    fs::write(root.join("tx"), invalid).unwrap();
+    run(head(2), None);
+}

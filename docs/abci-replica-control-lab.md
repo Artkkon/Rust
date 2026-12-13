@@ -659,6 +659,37 @@ Run `cargo test --locked --offline --test abci_auth --test abci_state dhac_recon
 Run the admission and one-block CLI tests together with
 `cargo test --locked --offline --test abci_auth --test abci_state -- abci_admission abci_server`.
 
+### Recover five offline application checkpoints after supervisor exit
+
+Use a private synthetic lab directory containing five separate DHAC stores
+named `node0` through `node4`, each with its own writer lock. These are
+standalone application stores. Do not point this command at engine homes
+or live validators. Stop all writers first.
+
+```text
+demo-dhax-checkpoint recover-five <pins> <genesis> <directory> 1 <block1> <apphash1> 2 <block2> <apphash2> <replacement.dhax>
+```
+
+Supply independently trusted block IDs and AppHashes for an empty first
+block and a signed replacement in the second. The command reconstructs
+both hashes and checks the replacement even on a no-op retry. It acquires
+all five writer locks in order, validates each image against either head
+and stages missing changes before publishing anything. A busy, missing or
+damaged store at this stage prevents all writes. Already current images
+are skipped. Success reports `writes=N` after reading all five back.
+
+Publication is atomic per file. A process exit or I/O error can leave a
+mixture of the two heights. Preserve the directory and retry with the
+same verified inputs. This cannot establish finality, detect a rollback
+of trusted inputs, reconcile CometBFT databases or activate replicas.
+
+The subprocess test exits without cleanup after three publications. A
+fresh supervisor writes the other two. A third process must write none.
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- supervisor_exit recover_five
+```
+
 ### Export a stopped engine summary
 
 The optional [Go helper](../tools/dhre-export/main.go) targets the
