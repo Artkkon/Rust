@@ -825,6 +825,10 @@ The transport tests exercise wrong client and observer keys, changed
 roster and slot, handshake tampering, ciphertext modification and replay
 within and across sessions. Keep this fixture on loopback.
 
+For a separate manual connectivity check across trusted machines, see
+[the standalone LAN preflight](observer-lan-preflight.md). It uses
+separate identities and cannot authorize recovery.
+
 #### Independent observer restart in the loopback lab
 
 Each observer enrolls in its own local process before any endpoint opens.

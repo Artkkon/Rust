@@ -1,6 +1,8 @@
 //! Test-only Noise KK with independent local credentials.
 use snow::{Builder, HandshakeState, TransportState};
-use x25519_dalek::{PublicKey, StaticSecret};
+#[cfg(test)]
+use x25519_dalek::PublicKey;
+use x25519_dalek::StaticSecret;
 
 pub(super) const HELLO: usize = 48;
 pub(super) const QUERY: usize = 232 + 16;
