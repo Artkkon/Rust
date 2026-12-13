@@ -18,6 +18,10 @@ pub(super) enum Round {
     Bootstrap,
     Read,
     Veto,
+    StallOne,
+    StallTwo,
+    SlowFourth,
+    SlowVeto,
 }
 
 fn worker(slot: u8) {
@@ -30,8 +34,8 @@ fn worker(slot: u8) {
     let key = crate::key(81 + slot);
     let observer = match setup[172] {
         0 => Observer::create(Path::new("state"), &trust, &key, head),
-        1 => Observer::reopen(Path::new("state"), &trust, &key),
-        2 if slot == 4 => Observer::reopen(Path::new("later"), &trust, &key),
+        1 | 3 | 4 => Observer::reopen(Path::new("state"), &trust, &key),
+        2 | 5 if slot == 4 => Observer::reopen(Path::new("later"), &trust, &key),
         _ => panic!("unknown observer fixture"),
     }
     .unwrap();
@@ -39,6 +43,22 @@ fn worker(slot: u8) {
     fs::create_dir("exchange/ready").unwrap();
     let mut query = [0; 232];
     input.read_exact(&mut query).unwrap();
+    match setup[172] {
+        3 => {
+            // Hold the state lock without replying, even after the parent closes stdin.
+            fs::create_dir("exchange/stalled").unwrap();
+            thread::sleep(Duration::from_secs(60));
+            panic!("stalled observer was not reaped");
+        }
+        4 | 5 => {
+            // Make the ordering deterministic even on a busy runner.
+            while !Path::new("exchange/release").is_dir() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        _ => {}
+    }
     let frame = if setup[172] == 0 {
         observer.receipt(&query)
     } else {
@@ -92,6 +112,10 @@ pub(super) fn collect(
             .write_all(&[match round {
                 Round::Bootstrap => 0,
                 Round::Veto if slot == 4 => 2,
+                Round::StallOne | Round::StallTwo if slot == 0 => 3,
+                Round::StallTwo if slot == 3 => 3,
+                Round::SlowFourth if slot == 4 => 4,
+                Round::SlowVeto if slot == 4 => 5,
                 _ => 1,
             }])
             .unwrap();
@@ -116,30 +140,75 @@ pub(super) fn collect(
             child.stdin.take().unwrap().write_all(query).unwrap();
         }
     }
+    // One window for the whole batch. Never wait on a single slot or
+    // return early at four matches: a final signed reply can veto them.
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let mut pending = [true; 5];
+    for &slot in offline {
+        pending[slot as usize] = false;
+    }
     let mut replies = Vec::new();
-    for (slot, child) in workers.0.iter_mut().enumerate() {
-        let exchange = dir(slot).join("exchange");
-        let reply = exchange.join("reply");
-        if offline.contains(&(slot as u8)) {
-            assert!(!reply.exists());
-        } else {
-            let status = loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    break status;
-                }
-                assert!(Instant::now() < deadline, "observer response timeout");
-                thread::sleep(Duration::from_millis(5));
+    let release_after = match round {
+        Round::SlowFourth => Some(3),
+        Round::SlowVeto => Some(4),
+        _ => None,
+    };
+    while pending.contains(&true) && Instant::now() < cutoff {
+        for (slot, child) in workers.0.iter_mut().enumerate() {
+            if !pending[slot] {
+                continue;
+            }
+            let Some(status) = child.try_wait().unwrap() else {
+                continue;
             };
             assert!(status.success(), "observer {slot}: {status}");
-            let frame = fs::read(&reply).unwrap();
+            let frame = fs::read(dir(slot).join("exchange/reply")).unwrap();
+            if Instant::now() >= cutoff {
+                break;
+            }
             assert_eq!(frame.len(), 201);
             assert_eq!(frame[32] as usize, slot);
+            pending[slot] = false;
             replies.push(frame);
-            fs::remove_file(reply).unwrap();
+            if Some(replies.len()) == release_after {
+                fs::create_dir(dir(4).join("exchange/release")).unwrap();
+            }
         }
-        fs::remove_dir(exchange.join("ready")).unwrap();
+        if pending.contains(&true) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    // Reap every child before removing its private exchange directory.
+    drop(workers);
+    let mut timed_out = Vec::new();
+    for (slot, missing) in pending.into_iter().enumerate() {
+        let exchange = dir(slot).join("exchange");
+        if missing {
+            timed_out.push(slot);
+            assert!(
+                exchange.join("stalled").is_dir(),
+                "unexpected timeout at slot {slot}"
+            );
+        }
+        if missing || offline.contains(&(slot as u8)) {
+            assert!(!exchange.join("reply").exists());
+        } else {
+            fs::remove_file(exchange.join("reply")).unwrap();
+        }
+        for marker in ["ready", "stalled", "release"] {
+            let path = exchange.join(marker);
+            if path.is_dir() {
+                fs::remove_dir(path).unwrap();
+            }
+        }
         fs::remove_dir(exchange).unwrap();
     }
+    let expected: &[usize] = match round {
+        Round::StallOne => &[0],
+        Round::StallTwo => &[0, 3],
+        _ => &[],
+    };
+    assert_eq!(timed_out, expected);
     replies
 }
 
@@ -176,5 +245,15 @@ fn observer_process_quorum() {
                 Decision::Confirmed
             }
         );
+    }
+    for (round, missing, expected) in [
+        (Round::StallOne, &[][..], Decision::Confirmed),
+        (Round::StallTwo, &[][..], Decision::Insufficient),
+        (Round::SlowFourth, &[1][..], Decision::Confirmed),
+        (Round::Read, &[][..], Decision::Confirmed),
+    ] {
+        let read = trust.begin(&client, head, Duration::from_secs(30)).unwrap();
+        let frames = collect(root.path(), &fixture, round, missing, read.query());
+        assert_eq!(read.finish(&frames), expected);
     }
 }

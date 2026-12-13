@@ -776,20 +776,37 @@ five one-shot children per round, each in its own directory. Each opens
 its signed state and acquires its lock before signaling readiness.
 The parent kills selected children at this barrier and waits for their
 exit before sending the signed query through the surviving stdin pipes.
-It reads a separate reply file after each successful exit and checks
-that killed children left no reply. An unexpected child error or timeout
-fails the test. The next round reopens the existing stores.
+After dispatch the collector polls all remaining children under a single
+two-second monotonic deadline. It admits a frame only after a successful
+child exit and a complete file read before the deadline. It keeps polling
+after four replies until all expected children finish or the window ends.
+Pending slots are classified as unavailable for that round. The harness
+terminates and reaps those children before clearing the exchange files.
+It checks the observed timeout slots against the injected faults.
+Unexpected exits, startup failures and unintended timeouts fail the test.
+Subsequent rounds reopen the same stores and must reacquire their locks.
 
 * Storage receipts come from slots 0 through 3 with slot 4 stopped.
-* With slots 1 and 4 stopped, recovery refuses to write.
-* With slot 1 stopped, slots 0, 2, 3 and 4 authorize two missing writes.
-* With all five back, a fresh retry writes zero checkpoints.
+* With slots 1 and 4 stopped or slots 0 and 3 stalled after reading the
+  query, recovery refuses to write.
+* A higher signed observation from slot 4 vetoes the candidate even when
+  the test releases that observer only after collecting four matches.
+* With slot 0 stalled while holding its lock, slots 1 through 4 authorize
+  the two missing writes.
+* Retries with slot 1 stopped, with slot 1 stopped and the fourth match
+  delayed, and with all five back each write zero checkpoints.
+
+The delayed workers wait for the required number of other replies and
+then sleep another 100 ms. The two-second collection window is a test
+parameter inside the CLI's 30-second verification window. A timeout does
+not prove a process has failed or rule out a later conflicting observation.
+The verifier can assess only the submitted batch.
 
 The fast test below rotates the single failure through every slot and
-checks loss of two processes and full return without requiring CometBFT.
-Both tests use synthetic keys and one trusted host. They exercise process
-exit and lock release, without independent key custody, network partitions
-or automatic detection of unresponsive peers.
+covers stalls, delayed quorum completion and full return without CometBFT.
+Both tests use synthetic keys and one trusted host. They exercise local
+process supervision and lock release. Network partitions, independent
+key custody and production failure detection remain outside this lab.
 
 The Go test `TestAnchorRestart` separately exercises signed advancement
 and refusal of an older signed history.

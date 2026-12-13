@@ -712,6 +712,10 @@ fn network_supervisor_history() {
         Four,
         Three,
         Veto,
+        StallOne,
+        StallTwo,
+        SlowFourth,
+        SlowVeto,
         Replay,
         Truncated,
     }
@@ -762,11 +766,20 @@ fn network_supervisor_history() {
                     let (round, missing): (_, &[u8]) = match m {
                         ReadMode::Three => (Round::Read, &[1, 4]),
                         ReadMode::Four => (Round::Read, &[1]),
+                        ReadMode::StallOne => (Round::StallOne, &[]),
+                        ReadMode::StallTwo => (Round::StallTwo, &[]),
+                        ReadMode::SlowFourth => (Round::SlowFourth, &[1]),
+                        ReadMode::SlowVeto => (Round::SlowVeto, &[]),
                         ReadMode::Veto => (Round::Veto, &[]),
                         _ => (Round::Read, &[]),
                     };
                     let replies = collect(root, &original, round, missing, &query);
-                    assert_eq!(replies.len(), 5 - missing.len());
+                    let expected = match m {
+                        ReadMode::StallOne => 4,
+                        ReadMode::StallTwo => 3,
+                        _ => 5 - missing.len(),
+                    };
+                    assert_eq!(replies.len(), expected);
                     batch.extend(replies.into_iter().flatten());
                     if m == ReadMode::Truncated {
                         captured.replace(batch.clone());
@@ -866,16 +879,21 @@ fn network_supervisor_history() {
         ReadMode::Truncated,
         ReadMode::Replay,
         ReadMode::Veto,
+        ReadMode::SlowVeto,
+        ReadMode::StallTwo,
     ] {
         mode.set(fault);
         check(&args, None, "fresh observer quorum");
         assert!(!lock.exists());
     }
-    mode.set(ReadMode::Four);
+    mode.set(ReadMode::StallOne);
     check(&args, Some(2), "");
     assert_eq!(snapshot(), vec![before[0].clone(); 5]);
-    mode.set(ReadMode::Five);
-    check(&args, Some(0), "");
+    for retry in [ReadMode::Four, ReadMode::SlowFourth, ReadMode::Five] {
+        mode.set(retry);
+        check(&args, Some(0), "");
+        assert!(!lock.exists());
+    }
     fs::write(&record, &newer).unwrap();
     reject_anchor();
     assert!(!lock.exists());
