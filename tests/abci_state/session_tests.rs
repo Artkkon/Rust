@@ -636,3 +636,33 @@ fn managed_rejoin_proof_requires_exact_commit_then_only_empty_successor() {
     )
     .is_err());
 }
+
+#[test]
+fn managed_restart_five_only_one_empty_fourth_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    assert!(Session::resume_lab(create(&dir.path().join("genesis"))).is_err());
+    let open = |head| Store::reopen(&root, &validators(), &[(pins(X), LABELS)], head).unwrap();
+    let mut store = create(&root);
+    for h in 1..=3 {
+        let (next, _) = store.commit(h, [h as u8; 32], &[]).unwrap();
+        store = next;
+    }
+    let third = store.head();
+    drop(store);
+    let mut bad = Session::resume_lab(open(third)).unwrap();
+    assert!(bad.finalize_block(4, &[4; 32], &[&replacement()]).is_err());
+    assert!(bad.commit().is_err());
+    drop(bad);
+    let mut app = Session::resume_lab(open(third)).unwrap();
+    let fourth = app.finalize_block(4, &[4; 32], &[]).unwrap();
+    app.commit().unwrap();
+    assert!(app.finalize_block(5, &[5; 32], &[]).is_err());
+    drop(app);
+    let store = open(Head {
+        height: 4,
+        block: [4; 32],
+        app_hash: fourth.app_hash,
+    });
+    assert!(Session::resume_lab(store).is_err());
+}

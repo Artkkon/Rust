@@ -43,11 +43,14 @@ struct Lab {
     pause: Option<(Sender<Head>, Receiver<()>)>,
     report: Option<Sender<Head>>,
     successor: bool,
+    resumed: bool,
 }
 
 impl Lab {
     fn target(&self) -> u64 {
-        if self.successor {
+        if self.resumed {
+            4
+        } else if self.successor {
             3
         } else if self.operation.is_some() {
             2
@@ -56,6 +59,9 @@ impl Lab {
         }
     }
     fn block(&self, h: i64) -> Result<Option<&[u8]>, Error> {
+        if self.resumed {
+            return if h == 4 { Ok(None) } else { Err(Error::Block) };
+        }
         match h {
             1 => Ok(None),
             3 if self.successor => Ok(None),
@@ -106,6 +112,23 @@ impl<'a> Session<'a> {
             pause: None,
             report: None,
             successor: false,
+            resumed: false,
+        });
+        Ok(app)
+    }
+
+    /// One empty block after a full laboratory restart at height three.
+    pub fn resume_lab(store: Store<'a>) -> Result<Self, Error> {
+        if store.verified_head().map_err(|_| Error::Storage)?.height != 3 {
+            return Err(Error::Order);
+        }
+        let mut app = Self::new(store);
+        app.lab = Some(Lab {
+            operation: None,
+            pause: None,
+            report: None,
+            successor: false,
+            resumed: true,
         });
         Ok(app)
     }
@@ -316,6 +339,7 @@ impl<'a> Session<'a> {
                 pause: None,
                 report: Some(report),
                 successor: true,
+                resumed: false,
             });
         }
         if self.durable.height == 2 {

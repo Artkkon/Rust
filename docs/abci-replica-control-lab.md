@@ -1098,7 +1098,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --anchor-rejoin-replace replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | (--anchor-rejoin-replace | --restart-five) replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1320,6 +1320,36 @@ The following tests use the executable settings above.
 cargo test --locked --offline --test abci_auth -- --include-ignored --test-threads=1 managed_anchor
 ```
 
+### Restart all five engines under one supervisor
+
+Use `--restart-five` with the same arguments and new external directory
+as `--anchor-rejoin-replace`. The first phase includes the node4 outage,
+network catch-up, a complete stop at height three and the five checks of
+the new height-two anchor. The supervisor retains the same temporary
+homes for one more engine run. It rechecks the executable digest, original
+genesis, configuration, validator public keys and P2P IDs before starting
+any engine. It requires regular nonempty key, signing-state and WAL files.
+Presence checks cannot detect a rollback of signing state. Never copy or
+reuse these homes outside the supervisor.
+
+Only the ABCI listener addresses change. All five applications reopen the
+common height-three checkpoint and accept exactly one empty fourth block.
+After shutdown, all engine states and application checkpoints must match
+the common fourth head. The signed fourth headers must authenticate the
+third head before the existing anchor advances from two to three. Every
+stopped database must then pass a fresh anchor check. The CLI reports
+the authenticated **third** height and its AppHash.
+
+This experiment restarts five engines within one command. It does not
+resume after supervisor exit or support arbitrary existing homes. Normal
+cleanup removes private keys and databases, retaining the external anchor.
+A failed command may leave an anchor at either height. Preserve it for
+inspection and never infer success from file existence alone.
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_restart_five
+```
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1329,7 +1359,7 @@ all five stores against the common head before removing the temporary
 homes. For a replacement, every reopened slot must match the reference at
 replica epoch two with the successor authority and reject a replay at
 the next height. Only the proof modes independently verify vote signatures.
-No mode activates replicas or reuses signing state across experiments. Forced termination of the parent may leave child
+No mode activates replicas or reuses signing state across separate experiments. Forced termination of the parent may leave child
 processes or private temporary keys behind.
 
 The setup commands have individual ten-second limits. The supervisor
@@ -1348,7 +1378,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- --include-ig
 For the combined validator suite:
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin managed_rejoin_proof managed_anchor
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin managed_rejoin_proof managed_anchor managed_restart_five
 ```
 
 ## Node-managed observer at genesis

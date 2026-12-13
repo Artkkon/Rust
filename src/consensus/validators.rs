@@ -86,6 +86,7 @@ pub(super) enum ProofMode {
     ReplayFifth,
     Rejoin,
     AnchoredRejoin(PathBuf),
+    Restart(PathBuf),
 }
 pub(super) enum Plan {
     Empty,
@@ -116,7 +117,7 @@ impl Plan {
                 ..
             }
             | Self::ProveReplace {
-                mode: ProofMode::Rejoin | ProofMode::AnchoredRejoin(_),
+                mode: ProofMode::Rejoin | ProofMode::AnchoredRejoin(_) | ProofMode::Restart(_),
                 helper,
                 digest,
                 ..
@@ -223,7 +224,7 @@ pub(super) fn run(
 ) -> Result<Head, &'static str> {
     plan.check(&pins, labels)?;
     if let Plan::ProveReplace {
-        mode: ProofMode::AnchoredRejoin(path),
+        mode: ProofMode::AnchoredRejoin(path) | ProofMode::Restart(path),
         ..
     } = plan
     {
@@ -242,7 +243,7 @@ pub(super) fn run(
     }
     verify(exe, digest)?;
     let root = tempfile::tempdir().map_err(|_| ERROR)?;
-    let result = network(exe, root.path(), pins, labels, plan);
+    let result = network(exe, digest, root.path(), pins, labels, plan);
     root.close()
         .map_err(|_| "validator cleanup failed; keep temporary keys private")?;
     result.map_err(|_| ERROR)
@@ -250,6 +251,7 @@ pub(super) fn run(
 
 fn network(
     exe: &Path,
+    engine_digest: Id,
     root: &Path,
     pins: Pins<'_>,
     labels: [Id; 5],
@@ -304,7 +306,7 @@ fn network(
     let rejoin_proof = matches!(
         plan,
         Plan::ProveReplace {
-            mode: ProofMode::Rejoin | ProofMode::AnchoredRejoin(_),
+            mode: ProofMode::Rejoin | ProofMode::AnchoredRejoin(_) | ProofMode::Restart(_),
             ..
         }
     );
@@ -395,6 +397,7 @@ fn network(
     };
     let mut pauses = Vec::new();
     let mut servers = Vec::new();
+    let mut configs = Vec::new();
     for (i, home) in homes.iter().enumerate() {
         let store = Store::create(&home.join("lab"), &keys, &entries)?;
         // The isolated fifth application is never provisioned for height two.
@@ -444,6 +447,7 @@ timeout_commit = "{interval}"
 "#
             ),
         )?;
+        configs.push(fs::read_to_string(home.join("config/config.toml"))?);
         servers.push(server);
     }
     let stops: [AtomicBool; 6] = std::array::from_fn(|_| AtomicBool::new(false));
@@ -566,6 +570,7 @@ timeout_commit = "{interval}"
                     &format!("proxy_app = \"tcp://{}\"", server.address()?),
                 ),
             )?;
+            configs[4] = fs::read_to_string(&path)?;
             let log = fs::File::create(home.join("engine.log"))?;
             let mut cmd = command(exe, home, "start");
             cmd.stdout(log.try_clone()?).stderr(log);
@@ -666,6 +671,62 @@ timeout_commit = "{interval}"
             head,
             mode,
         )?;
+        if matches!(mode, ProofMode::Restart(_)) {
+            verify(exe, engine_digest).map_err(|_| fail())?;
+            let before = reference.slot(&slot);
+            reference.execute(4, &[]).map_err(|_| fail())?;
+            if reference.slot(&slot) != before {
+                return Err(fail());
+            }
+            let mut resumed = Vec::new();
+            for (i, home) in homes.iter().enumerate() {
+                let key = home.join("config/priv_validator_key.json");
+                let peer = home.join("config/node_key.json");
+                let state = home.join("data/priv_validator_state.json");
+                for path in [&key, &peer, &state, &home.join("data/cs.wal/wal")] {
+                    let meta = fs::symlink_metadata(path)?;
+                    if !meta.is_file() || meta.len() == 0 {
+                        return Err(fail());
+                    }
+                }
+                if fs::read_to_string(home.join("config/genesis.json"))? != genesis
+                    || public_key(&setup(exe, home, "show-validator")?) != Some(keys[i])
+                    || peers[i].split_once('@').map(|p| p.0)
+                        != Some(setup(exe, home, "show-node-id")?.as_str())
+                {
+                    return Err(fail());
+                }
+                let store = Store::reopen(&home.join("lab"), &keys, &entries, head)?;
+                let server = Server::bind(
+                    Session::resume_lab(store).map_err(|_| fail())?,
+                    entries.clone(),
+                )?;
+                let path = home.join("config/config.toml");
+                if fs::read_to_string(&path)? != configs[i] {
+                    return Err(fail());
+                }
+                let (_, rest) = configs[i].split_once('\n').ok_or_else(fail)?;
+                fs::write(
+                    path,
+                    format!("proxy_app = \"tcp://{}\"\n{rest}", server.address()?),
+                )?;
+                resumed.push(server);
+            }
+            let fourth = restart_all(exe, &homes, resumed)?;
+            if fourth.height != 4 || fourth.app_hash != reference.app_hash() {
+                return Err(fail());
+            }
+            for home in &homes {
+                check_engine(home, head, fourth)?;
+                let reopened = Store::reopen(&home.join("lab"), &keys, &entries, fourth)?;
+                if reopened.verified_head()? != fourth || reopened.view().slot(&slot) != before {
+                    return Err(fail());
+                }
+            }
+            verify(helper, *digest).map_err(|_| fail())?;
+            verify_stopped_heads(helper, &homes, chain, &keys, head, fourth, mode)?;
+            return Ok(head);
+        }
         // Only after every stopped blockstore passed verification. Replay
         // locally, without importing another application's checkpoint.
         if let Plan::ProveReplace {
@@ -714,12 +775,14 @@ fn verify_stopped_heads(
 ) -> io::Result<()> {
     let offline = matches!(proof, ProofMode::Offline | ProofMode::ReplayFifth);
     let hex = |id: Id| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let height = second.height.to_string();
     let block = hex(second.block);
     let app = hex(second.app_hash);
     let successor = hex(tip.block);
     let signed = tip.height.to_string();
-    let fields =
-        format!("height=2 block={block} app={app} signed-height={signed} successor={successor}");
+    let fields = format!(
+        "height={height} block={block} app={app} signed-height={signed} successor={successor}"
+    );
     let (mode, prefix) = if offline {
         (
             "--verify-offline-tip-head",
@@ -736,7 +799,7 @@ fn verify_stopped_heads(
         }
         cmd.arg(home.join("data"))
             .arg(chain)
-            .arg("2")
+            .arg(&height)
             .arg(&block)
             .arg(&app)
             .args(keys.map(hex))
@@ -762,7 +825,7 @@ fn verify_stopped_heads(
         }
         agreed = Some(roster.to_owned());
     }
-    if let ProofMode::AnchoredRejoin(path) = proof {
+    if let ProofMode::AnchoredRejoin(path) | ProofMode::Restart(path) = proof {
         // Only publish after every store agreed. Reopen in fresh processes,
         // including the returning validator, before reporting success.
         if homes.len() != keys.len() {
@@ -770,7 +833,12 @@ fn verify_stopped_heads(
         }
         let roster = agreed.ok_or_else(fail)?;
         let saved = format!("DHASAVE1 {fields} validators={roster}\n");
-        if invoke(&homes[0], "--init-tip-anchor", Some(path))? != saved.as_bytes() {
+        let action = match (proof, second.height) {
+            (_, 2) => "--init-tip-anchor",
+            (ProofMode::Restart(_), 3) => "--advance-tip-anchor",
+            _ => return Err(fail()),
+        };
+        if invoke(&homes[0], action, Some(path))? != saved.as_bytes() {
             return Err(fail());
         }
         let checked = format!("DHACHECK1 {fields} validators={roster}\n");
@@ -781,4 +849,48 @@ fn verify_stopped_heads(
         }
     }
     Ok(())
+}
+
+fn restart_all(exe: &Path, homes: &[PathBuf; 5], servers: Vec<Server<'_>>) -> io::Result<Head> {
+    if servers.len() != 5 {
+        return Err(fail());
+    }
+    let stops: [AtomicBool; 5] = std::array::from_fn(|_| AtomicBool::new(false));
+    thread::scope(|scope| {
+        let mut nodes = Vec::new();
+        let mut workers = Vec::new();
+        for ((home, server), stop) in homes.iter().zip(servers).zip(&stops) {
+            let log = fs::File::create(home.join("engine.log"))?;
+            let mut cmd = command(exe, home, "start");
+            cmd.stdout(log.try_clone()?).stderr(log);
+            nodes.push(Engine(cmd.spawn()?, stop));
+            workers.push(scope.spawn(move || server.serve_validator_lab(stop)));
+        }
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if Instant::now() >= deadline || workers.iter().any(|w| w.is_finished()) {
+                return Err(fail());
+            }
+            let mut done = true;
+            for (node, home) in nodes.iter_mut().zip(homes) {
+                if node.0.try_wait()?.is_some() {
+                    return Err(fail());
+                }
+                done &= committed(home, "height=4")?;
+            }
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        drop(nodes);
+        let mut common = None;
+        for worker in workers {
+            let h = worker.join().map_err(|_| fail())??;
+            if *common.get_or_insert(h) != h {
+                return Err(fail());
+            }
+        }
+        common.ok_or_else(fail)
+    })
 }
