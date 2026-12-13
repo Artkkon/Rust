@@ -690,11 +690,48 @@ fresh supervisor writes the other two. A third process must write none.
 cargo test --locked --offline --test abci_auth --test abci_state -- supervisor_exit recover_five
 ```
 
+### Recover offline checkpoints against five stopped engine histories
+
+```text
+demo-dhax-checkpoint recover-five-db <pins> <genesis> <checkpoint-root> 1 <block1> <apphash1> 2 <block2> <apphash2> 3 <block3> <apphash3> <replacement.dhax> <engine-root> <absolute-dhre-export> <helper-sha256>
+```
+
+Use the same five standalone checkpoints as `recover-five`. Keep them
+separate from the five stopped CometBFT homes under `engine-root/node0`
+through `engine-root/node4`. Both roots and the helper must stay under
+exclusive trusted control throughout the run. Supply the validator keys,
+heads and executable digest independently. Rebuild the helper below.
+
+Each engine must be aligned with the supplied third head. The helper
+checks signed commits at heights two and three against the same five
+pinned keys. Block three authenticates the complete ID of block two and
+its resulting AppHash. Block two binds the first block ID, first AppHash
+and the single transaction's DataHash. A different signed transaction
+with the same state effect fails this check. Only after every database
+passes does the application validate the replacement and recover missing
+height-two images under the five writer locks.
+
+The reported height is **two**. The third AppHash is checked against
+local engine state and the supplied pin. Proving it by a later signed
+header would require block four. These checks do not prove freshness or
+independence of operators. No engine home is repaired or restarted.
+
+With Go on PATH and trusted DH_COMETBFT and DH_DHRE_EXPORT binaries,
+run the following test. A child runs five loopback engines, stops them,
+then exits without cleanup after publishing three standalone checkpoints.
+Fresh CLI processes reject a missing fifth blockstore, a wrong first
+block and a re-signed transaction before completing two writes and
+then zero on retry.
+
+```text
+cargo test --locked --offline --test abci_state -- --ignored network_supervisor_history
+```
+
 ### Export a stopped engine summary
 
 The optional [Go helper](../tools/dhre-export/main.go) targets the
 CometBFT v0.38.27 GoLevelDB layout. It uses a separate module with
-Go 1.25 or newer. Only abci-resume-db invokes it from the Rust node.
+Go 1.25 or newer. The Rust lab uses it for recovery and validator history checks.
 Build from the repository root in PowerShell with a trusted Go toolchain.
 
 ```powershell

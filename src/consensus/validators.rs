@@ -1080,3 +1080,79 @@ fn signer_digest(home: &Path) -> io::Result<Id> {
     }
     Ok(Sha256::digest(&bytes).into())
 }
+
+/// Only stopped, private lab homes. The caller supplies independent pins.
+pub(super) fn verify_replacement_history(
+    helper: &Path,
+    digest: Id,
+    root: &Path,
+    chain: &[u8],
+    keys: &[Id; 5],
+    heads: [Head; 3],
+    tx: &[u8],
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    let [first, second, third] = heads;
+    if first.height != 1
+        || second.height != 2
+        || third.height != 3
+        || first.block == second.block
+        || second.block == third.block
+        || first.block == third.block
+        || !fs::symlink_metadata(root)?.is_dir()
+    {
+        return Err(fail());
+    }
+    verify(helper, digest).map_err(|_| fail())?;
+    let hex = |id: Id| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // CometBFT v0.38: one Merkle leaf over a transaction ID.
+    let data = hex(Sha256::new()
+        .chain_update([0u8])
+        .chain_update(Sha256::digest(tx))
+        .finalize()
+        .into());
+    let prefix = format!(
+        "DHREPLACE1 b1={} a1={} data={data} block={} app={} b3={} validators=",
+        hex(first.block),
+        hex(first.app_hash),
+        hex(second.block),
+        hex(second.app_hash),
+        hex(third.block)
+    );
+    let mut roster = None;
+    for i in 0..5 {
+        let home = root.join(format!("node{i}"));
+        let db = home.join("data");
+        if !fs::symlink_metadata(&home)?.is_dir() || !fs::symlink_metadata(&db)?.is_dir() {
+            return Err(fail());
+        }
+        let engine = super::restart::export(helper, &db, chain, second).map_err(|_| fail())?;
+        if !engine.aligned_with(third) {
+            return Err(fail());
+        }
+        let mut cmd = std::process::Command::new(helper);
+        cmd.arg("--verify-replacement")
+            .arg(hex(first.block))
+            .arg(hex(first.app_hash))
+            .arg(&data)
+            .arg(&db)
+            .arg(std::str::from_utf8(chain).map_err(|_| fail())?)
+            .arg("2")
+            .arg(hex(second.block))
+            .arg(hex(second.app_hash))
+            .args(keys.map(hex))
+            .arg(hex(third.block))
+            .arg("3");
+        let out = super::restart::bounded_output(&mut cmd).map_err(|_| fail())?;
+        let hash = std::str::from_utf8(&out)
+            .ok()
+            .and_then(|s| s.strip_prefix(&prefix))
+            .and_then(|s| s.strip_suffix('\n'))
+            .and_then(crate::consensus::parse_id)
+            .ok_or_else(fail)?;
+        if *roster.get_or_insert(hash) != hash {
+            return Err(fail());
+        }
+    }
+    Ok(())
+}

@@ -59,9 +59,10 @@ func verifyHeadMode(args []string, offline bool) (string, error) {
 }
 
 type headPolicy struct {
-	signer  *string
-	offline bool
-	tip     bool
+	replacement []string
+	signer      *string
+	offline     bool
+	tip         bool
 }
 
 // The signed tip must match both the supervisor's independent observation
@@ -146,6 +147,33 @@ func checkHead(args []string, policy headPolicy) (string, error) {
 	}
 	if successor != nil && !bytes.Equal(meta.BlockID.Hash, successor) {
 		return "", invalid
+	}
+	if pin := policy.replacement; pin != nil {
+		// The signed third header authenticates block two and its result.
+		// Resolve the complete parent under the same blockstore lock.
+		if !policy.tip || h != 2 || len(pin) != 3 || policy.offline || policy.signer != nil {
+			return "", invalid
+		}
+		var parent pb.BlockMeta
+		var seen pb.Commit
+		if read(db, "H:2", &parent) != nil || read(db, "SC:2", &seen) != nil || len(seen.Signatures) != 5 {
+			return "", invalid
+		}
+		prev, err := types.BlockMetaFromProto(&parent)
+		if err != nil || !prev.BlockID.Equals(header.LastBlockID) || prev.Header.Height != 2 ||
+			prev.Header.ChainID != chain || !prev.Header.LastBlockID.IsComplete() ||
+			!bytes.Equal(prev.Header.ValidatorsHash, roster) || !bytes.Equal(prev.Header.NextValidatorsHash, roster) ||
+			!vals.HasAddress(prev.Header.ProposerAddress) || prev.NumTxs != 1 ||
+			hex.EncodeToString(prev.Header.LastBlockID.Hash) != pin[0] ||
+			hex.EncodeToString(prev.Header.AppHash) != pin[1] ||
+			hex.EncodeToString(prev.Header.DataHash) != pin[2] {
+			return "", invalid
+		}
+		signed, err := types.CommitFromProto(&seen)
+		if err != nil || signed.ValidateBasic() != nil || vals.VerifyCommit(chain, prev.BlockID, 2, signed) != nil {
+			return "", invalid
+		}
+		return fmt.Sprintf("DHREPLACE1 b1=%s a1=%s data=%s block=%x app=%x b3=%x validators=%x\n", pin[0], pin[1], pin[2], block, app, successor, roster), nil
 	}
 	if policy.signer != nil {
 		if !policy.tip || policy.offline {

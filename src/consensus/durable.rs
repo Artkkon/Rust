@@ -10,7 +10,7 @@ use super::{
 };
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | (--anchor-rejoin-replace | --restart-five | --crash-five | --crash-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|recover-five|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
+pub const CHECKPOINT_USAGE: &str = "demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <exe-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | (--anchor-rejoin-replace | --restart-five | --crash-five | --crash-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]\ndemo-dhax-checkpoint save|check <pins.txt> <genesis.txt> <directory> <block-id-hex> <apphash-hex> [transaction.dhax]\ndemo-dhax-checkpoint init|abci-observe|abci-serve|abci-resume|abci-resume-db|reconcile|recover-five|recover-five-db|check-at|abci-info|abci-init|abci-check|abci-proposal|preview-next|advance <pins.txt> <genesis.txt> <directory> [head and block arguments]";
 const INVALID: &str = "invalid DHAX checkpoint inputs";
 const STORAGE: &str =
     "DHAC storage error or head mismatch; preserve the directory and verify independently";
@@ -246,6 +246,28 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
             observer::run(Path::new(exe), id(digest)?, store, keys, entries.into())?;
             return Ok(report("observer-handshake", current));
         }
+        (Some("recover-five-db"), [_, _, _, _, _, _, _, _, _, tx, homes, helper, digest]) => {
+            let first = head(&params[..3])?;
+            let second = head(&params[3..6])?;
+            let third = head(&params[6..9])?;
+            let bytes = read_file(Path::new(tx), wire::MAX_BYTES)?;
+            validators::verify_replacement_history(
+                Path::new(helper),
+                id(digest)?,
+                Path::new(homes),
+                entries[0].0.chain,
+                &keys,
+                [first, second, third],
+                &bytes,
+            )
+            .map_err(|_| "stopped engine history verification failed")?;
+            let count = Store::recover_five(root, &keys, &entries, first, second, &bytes, |_| {})
+                .map_err(|_| STORAGE)?;
+            return Ok(report(
+                &format!("five-history-verified writes={count}"),
+                second,
+            ));
+        }
         (Some("recover-five"), [_, _, _, _, _, _, tx]) => {
             let prior = head(&params[..3])?;
             let next = head(&params[3..6])?;
@@ -424,7 +446,8 @@ fn run(args: &[OsString]) -> Result<String, &'static str> {
 }
 
 pub fn checkpoint_command(args: impl Iterator<Item = OsString>) -> ExitCode {
-    match run(&args.take(13).collect::<Vec<_>>()) {
+    // Keep one extra argument beyond the longest valid command to reject suffixes.
+    match run(&args.take(18).collect::<Vec<_>>()) {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS

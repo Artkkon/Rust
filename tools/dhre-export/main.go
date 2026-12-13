@@ -166,6 +166,13 @@ func main() {
 			out, err := anchoredHead(os.Args[1], os.Args[2:])
 			writeReport(out, err)
 			return
+		case "--verify-replacement":
+			if len(os.Args) != 17 {
+				writeReport("", invalid)
+				return
+			}
+			writeReport(checkHead(os.Args[5:], headPolicy{tip: true, replacement: os.Args[2:5]}))
+			return
 		case "--verify-tip-signer":
 			if len(os.Args) != 15 {
 				writeReport("", invalid)

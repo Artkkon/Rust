@@ -63,6 +63,7 @@ fn finish_worker(worker: thread::ScopedJoinHandle<'_, std::io::Result<()>>) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
+    History,
     Empty,
     Export,
     Replace,
@@ -116,6 +117,7 @@ fn submit(addr: std::net::SocketAddr, tx: &[u8], code: u32) {
 fn run(scenario: Scenario) {
     let stall = scenario == Scenario::QuorumLoss;
     let restore = scenario == Scenario::Restore;
+    let history = scenario == Scenario::History;
     let target = if restore { 3 } else { 2 };
     let target_field = format!("height={target}");
     let active = match scenario {
@@ -126,7 +128,7 @@ fn run(scenario: Scenario) {
     let offline = active < 5;
     let signed = match scenario {
         Scenario::Empty => None,
-        Scenario::Replace | Scenario::Export => Some(crate::request(X, 6)),
+        Scenario::Replace | Scenario::Export | Scenario::History => Some(crate::request(X, 6)),
         Scenario::CancelAfterStop | Scenario::QuorumLoss | Scenario::Restore => {
             Some(crate::request(Y, 9))
         }
@@ -138,12 +140,19 @@ fn run(scenario: Scenario) {
     });
     let tx = signed.as_deref();
     let exe = engine();
-    let dir = tempfile::tempdir().unwrap();
-    let (keys, _) = prepare(&exe, dir.path());
+    let dir = if history {
+        tempfile::tempdir_in(".").unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
+    let (keys, _) = prepare(&exe, dir.path(), history);
     let homes = (0..5)
         .map(|i| dir.path().join(format!("node{i}")))
         .collect::<Vec<_>>();
-    let entries = vec![(pins(X), LABELS), (pins(Y), LABELS)];
+    let mut entries = vec![(pins(X), LABELS), (pins(Y), LABELS)];
+    if history {
+        entries.pop();
+    }
     let mut expected = Machine::new(&keys, &entries).unwrap();
     expected.execute(1, &[]).unwrap();
     let first_hash = expected.app_hash();
@@ -164,7 +173,9 @@ fn run(scenario: Scenario) {
             assert_eq!(slot.status, crate::Status::Replaced([6; 32]));
             assert_eq!(slot.replica_epoch, 2);
             assert_eq!(slot.authority, pins(X).next);
-            assert_eq!(expected.slot(&Y).unwrap().status, crate::Status::Open);
+            if !history {
+                assert_eq!(expected.slot(&Y).unwrap().status, crate::Status::Open);
+            }
         }
     } else {
         expected.execute(2, &[]).unwrap();
@@ -231,6 +242,8 @@ timeout_commit = "{interval}"
         .unwrap();
     }
     let online = if restore { 4 } else { active };
+    let mut first_id = None;
+    let mut third = None;
     let (block, stopped) = thread::scope(|scope| {
         let old_addr = servers[3].address().unwrap();
         let mut workers = servers
@@ -393,6 +406,9 @@ timeout_commit = "{interval}"
                         );
                     }
                     if !restore && i == 0 && pending.is_some() && committed(&log, "height=1") {
+                        if history {
+                            first_id = Some(checkpoint(home, &first_hash, &first_state));
+                        }
                         let bytes = pending.take().unwrap();
                         let mut bad = bytes.to_vec();
                         *bad.last_mut().unwrap() ^= 1;
@@ -414,6 +430,22 @@ timeout_commit = "{interval}"
                 thread::sleep(Duration::from_millis(25));
             }
         }
+        if history {
+            expected.execute(3, &[]).unwrap();
+            let hash = expected.app_hash();
+            let state = expected.canonical_state();
+            for home in &homes {
+                while !committed(
+                    &fs::read_to_string(home.join("engine.log")).unwrap(),
+                    "height=3",
+                ) {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(25));
+                }
+                let id = checkpoint(home, &hash, &state);
+                assert_eq!(*third.get_or_insert(id), id);
+            }
+        }
         assert!(pending.is_none());
         drop(nodes);
         for worker in workers {
@@ -426,6 +458,67 @@ timeout_commit = "{interval}"
         block,
         app_hash,
     });
+    if history {
+        use crate::machine::checkpoint::Head;
+        let first = Head {
+            height: 1,
+            block: first_id.unwrap(),
+            app_hash: first_hash,
+        };
+        let second = head.unwrap();
+        let tip = Head {
+            height: 3,
+            block: third.unwrap(),
+            app_hash: expected.app_hash(),
+        };
+        for home in &homes {
+            Store::reopen(&home.join("lab"), &keys, &entries, tip).unwrap();
+        }
+        let p = pins(X);
+        fs::write(
+            "pins",
+            format!(
+                "chain=dh-state\ngroup={}\nslot={}\nowner={}\ncurrent={}\nnext={}\ncancel={}\n",
+                hex(&p.group),
+                hex(&p.slot),
+                hex(&p.owner),
+                hex(&p.current),
+                hex(&p.next),
+                hex(&p.cancel)
+            ),
+        )
+        .unwrap();
+        let mut config = String::new();
+        for key in keys {
+            config += &format!("validator={}\n", hex(&key));
+        }
+        for label in LABELS {
+            config += &format!("label={}\n", hex(&label));
+        }
+        fs::write("config", config).unwrap();
+        fs::write("tx", tx.unwrap()).unwrap();
+        let mut pins = String::new();
+        for h in [first, second, tip] {
+            pins += &format!("{} {} {}\n", h.height, hex(&h.block), hex(&h.app_hash));
+        }
+        fs::write("heads", pins).unwrap();
+        fs::rename(dir.keep(), "engines").unwrap();
+        let group = std::path::Path::new("five");
+        fs::create_dir(group).unwrap();
+        for i in 0..5 {
+            Store::create(&group.join(format!("node{i}")), &keys, &entries)
+                .unwrap()
+                .advance(first, &[])
+                .unwrap();
+        }
+        Store::recover_five(group, &keys, &entries, first, second, tx.unwrap(), |i| {
+            if i == 2 {
+                std::process::exit(89);
+            }
+        })
+        .unwrap();
+        panic!("missing supervisor exit");
+    }
     for (i, home) in homes.iter().enumerate() {
         let head = if stall || i >= online {
             stopped.unwrap()
@@ -484,4 +577,101 @@ timeout_commit = "{interval}"
         "PASS: five validators committed and reopened height 2, AppHash {}",
         hex(&app_hash)
     );
+}
+
+#[test]
+#[ignore = "requires Go, trusted DH_COMETBFT and DH_DHRE_EXPORT"]
+fn network_supervisor_history() {
+    use sha2::{Digest, Sha256};
+    use std::process::Command;
+    const CHILD: &str = "DH_TEST_HISTORY_EXIT";
+    if let Some(workspace) = std::env::var_os(CHILD) {
+        assert_eq!(
+            fs::canonicalize(workspace).unwrap(),
+            fs::canonicalize(".").unwrap()
+        );
+        assert_eq!(fs::read_dir(".").unwrap().count(), 0);
+        run(Scenario::History);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let helper = fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").unwrap()).unwrap();
+    let digest = format!("{:x}", Sha256::digest(fs::read(&helper).unwrap()));
+    let child = Command::new(std::env::current_exe().unwrap())
+        .current_dir(root)
+        .env(CHILD, root)
+        .env("DH_COMETBFT", engine())
+        .args([
+            "--ignored",
+            "--exact",
+            "observer::validator_lab::network::network_supervisor_history",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(89), "{child:?}");
+    let heads = fs::read_to_string(root.join("heads")).unwrap();
+    let args = heads.split_whitespace().collect::<Vec<_>>();
+    let snapshot = || {
+        (0..5)
+            .map(|i| fs::read(root.join(format!("five/node{i}/state.dhac"))).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let check = |params: &[&str], writes: Option<usize>| {
+        let before = snapshot();
+        let out = Command::new(env!("CARGO_BIN_EXE_rust"))
+            .current_dir(root)
+            .args([
+                "demo-dhax-checkpoint",
+                "recover-five-db",
+                "pins",
+                "config",
+                "five",
+            ])
+            .args(params)
+            .args(["tx", "engines"])
+            .arg(&helper)
+            .arg(&digest)
+            .output()
+            .unwrap();
+        if let Some(count) = writes {
+            assert!(out.status.success(), "{out:?}");
+            let hash = args[5].to_ascii_lowercase();
+            let expected = format!(
+                "DHAC lab five-history-verified writes={count} height=2 AppHash={hash}. No activation."
+            );
+            assert_eq!(String::from_utf8(out.stdout).unwrap().trim_end(), expected);
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("history verification failed"),
+                "{out:?}"
+            );
+        }
+        if writes.unwrap_or(0) == 0 {
+            assert_eq!(snapshot(), before);
+        }
+    };
+    let before = snapshot();
+    assert_ne!(before[0], before[4]);
+    let db = root.join("engines/node4/data/blockstore.db");
+    let moved = root.join("held");
+    fs::rename(&db, &moved).unwrap();
+    check(&args, None);
+    fs::rename(&moved, &db).unwrap();
+    let mut wrong = args.clone();
+    let foreign = "ab".repeat(32);
+    wrong[1] = &foreign;
+    check(&wrong, None);
+    let tx = fs::read(root.join("tx")).unwrap();
+    let mut other = crate::request(X, 6);
+    other.first = 1;
+    other.last = 2;
+    fs::write(root.join("tx"), crate::signed(other)).unwrap();
+    check(&args, None);
+    fs::write(root.join("tx"), tx).unwrap();
+    check(&args, Some(2));
+    assert_eq!(snapshot(), vec![before[0].clone(); 5]);
+    check(&args, Some(0));
 }

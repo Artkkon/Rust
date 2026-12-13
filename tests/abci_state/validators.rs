@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 
 include!("../../src/consensus/validator_key.rs");
 
-fn prepare(exe: &Path, root: &Path) -> ([Id; 5], String) {
+fn prepare(exe: &Path, root: &Path, single: bool) -> ([Id; 5], String) {
     let mut keys = [[0; 32]; 5];
     let mut members = Vec::new();
     for (i, key) in keys.iter_mut().enumerate() {
@@ -27,7 +27,7 @@ fn prepare(exe: &Path, root: &Path) -> ([Id; 5], String) {
     }
     let entries = [(pins(X), LABELS), (pins(Y), LABELS)];
     // Machine validates distinct keys and binds the entire set to the slots.
-    let hash: String = Machine::new(&keys, &entries)
+    let hash: String = Machine::new(&keys, if single { &entries[..1] } else { &entries })
         .unwrap()
         .app_hash()
         .iter()
@@ -65,7 +65,7 @@ fn validator_lab_key_format() {
 fn validator_lab_handshakes() {
     let exe = engine();
     let dir = tempfile::tempdir().unwrap();
-    let (keys, expected) = prepare(&exe, dir.path());
+    let (keys, expected) = prepare(&exe, dir.path(), false);
     for i in 0..5 {
         let home = dir.path().join(format!("node{i}"));
         assert_eq!(
