@@ -138,10 +138,19 @@ impl<'a> Session<'a> {
 
     /// Only the explicit proof lab can extend a replacement by one empty block.
     pub fn enable_replacement_proof(&mut self) -> Result<Receiver<Head>, Error> {
+        self.configure_proof(false)
+    }
+
+    /// The four remaining validators must be gated before proof mode is enabled.
+    pub fn enable_offline_proof(&mut self) -> Result<Receiver<Head>, Error> {
+        self.configure_proof(true)
+    }
+
+    fn configure_proof(&mut self, paused: bool) -> Result<Receiver<Head>, Error> {
         let lab = self.lab.as_ref().ok_or(Error::Order)?;
         let tx = wire::decode(lab.operation.as_deref().ok_or(Error::Order)?)
             .map_err(|_| Error::Block)?;
-        if lab.pause.is_some() || !matches!(tx.action, wire::Action::Replace { .. }) {
+        if lab.pause.is_some() != paused || !matches!(tx.action, wire::Action::Replace { .. }) {
             return Err(Error::Order);
         }
         let rx = self.report_second_commit()?;

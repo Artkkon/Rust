@@ -159,8 +159,8 @@ func export(data, chain string, prior ...string) (string, error) {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "--verify-head" {
-		out, err := verifyHead(os.Args[2:])
+	if len(os.Args) > 1 && (os.Args[1] == "--verify-head" || os.Args[1] == "--verify-offline-head") {
+		out, err := verifyHeadMode(os.Args[2:], os.Args[1] == "--verify-offline-head")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "head verification failed")
 			os.Exit(1)

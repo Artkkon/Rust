@@ -50,6 +50,22 @@ func fixedSet(keys []string) (*types.ValidatorSet, error) {
 // Check an exact historical head H using a signed header at H+1. This
 // makes no statement about freshness, block availability or a live writer.
 func verifyHead(args []string) (string, error) {
+	return verifyHeadMode(args, false)
+}
+
+func verifyHeadMode(args []string, offline bool) (string, error) {
+	var successor []byte
+	if offline {
+		if len(args) != 11 || len(args[10]) != 64 {
+			return "", invalid
+		}
+		var err error
+		successor, err = hex.DecodeString(args[10])
+		if err != nil {
+			return "", invalid
+		}
+		args = args[:10]
+	}
 	if len(args) != 10 {
 		return "", invalid
 	}
@@ -98,6 +114,28 @@ func verifyHead(args []string) (string, error) {
 	if err != nil || commit.ValidateBasic() != nil ||
 		vals.VerifyCommit(chain, meta.BlockID, h+1, commit) != nil {
 		return "", invalid
+	}
+	if offline {
+		if !bytes.Equal(meta.BlockID.Hash, successor) {
+			return "", invalid
+		}
+		// The last input key is node4, not necessarily the last validator
+		// in CometBFT's voting-power/address ordering.
+		key, err := hex.DecodeString(args[9])
+		if err != nil {
+			return "", invalid
+		}
+		for i, v := range vals.Validators {
+			want := types.BlockIDFlagCommit
+			if bytes.Equal(v.PubKey.Bytes(), key) {
+				want = types.BlockIDFlagAbsent
+			}
+			if commit.Signatures[i].BlockIDFlag != want {
+				return "", invalid
+			}
+		}
+		return fmt.Sprintf("DHFOUR1 height=%d block=%x app=%x signed-height=%d successor=%x absent=%x validators=%x\n",
+			h, block, app, h+1, successor, key, roster), nil
 	}
 	return fmt.Sprintf("DHHEAD1 height=%d block=%x app=%x signed-height=%d validators=%x\n",
 		h, block, app, h+1, roster), nil

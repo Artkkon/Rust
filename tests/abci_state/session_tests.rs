@@ -519,3 +519,26 @@ fn managed_proof_requires_fresh_replacement_session() {
     init(&mut late).unwrap();
     assert!(late.enable_replacement_proof().is_err());
 }
+
+#[test]
+fn managed_four_proof_requires_gate_and_stops_on_lost_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let tx = replacement();
+    let mut app = Session::validator_lab(create(&root), Some(&tx)).unwrap();
+    assert!(app.enable_offline_proof().is_err());
+    let (published, release) = app.pause_first_commit().unwrap();
+    assert!(app.enable_replacement_proof().is_err());
+    let second = app.enable_offline_proof().unwrap();
+    assert!(app.enable_offline_proof().is_err());
+    init(&mut app).unwrap();
+    app.finalize_block(1, &[1; 32], &[]).unwrap();
+    drop(release);
+    assert!(app.commit().is_err());
+    let first = published.try_recv().unwrap();
+    assert_eq!(first.height, 1);
+    assert!(app.finalize_block(2, &[2; 32], &[&tx]).is_err());
+    assert!(second.try_recv().is_err());
+    drop(app);
+    assert_eq!(reopen(&root, first).info().unwrap().height, 1);
+}

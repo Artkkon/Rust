@@ -1029,7 +1029,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | --prove-replace replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1054,7 +1054,7 @@ and FinalizeBlock require the exact planned transaction list at each
 height. This exercises an application-supplied proposal, without RPC
 submission or mempool propagation. The positional replacement mode stops at height two.
 
-Only `--prove-replace` extends the plan by exactly one empty third
+The `--prove-replace` mode extends the plan by exactly one empty third
 block. Supply a trusted immutable absolute path and SHA-256 digest for
 the Go helper built above. The supervisor checks the digest before
 starting the lab and again before verification. Each application reports
@@ -1138,6 +1138,32 @@ five reopened stores must reject both the replay and stale cancellation
 at height three. Neither probe commits a third block. No workload is copied
 and no writer is activated.
 
+The `--prove-offline-replace` variant keeps the original five equal-power
+validators. Four applications hold their first commit replies until node4
+has stopped at the common height one. Those four apply the replacement at
+height two and commit an empty block at height three. After shutdown the
+supervisor reopens node4 at height one and checks that it can still accept
+the operation. The other four checkpoints must agree at height three,
+match the reference slot and reject replay.
+
+Rebuild the pinned helper for this mode. For each of the four stopped
+blockstores the supervisor calls
+`--verify-offline-head DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR`.
+The last key identifies node4 regardless of the order in CometBFT.
+In addition to the ordinary signed-header checks, the successor block hash
+must match the common height-three block. The commit must contain four
+commit votes and an absent entry for node4. This stricter condition tests
+the planned outage. All four DHFOUR1 reports must agree. The authenticated
+AppHash is still for height two. The offline checkpoint remains behind.
+
+With the same trusted executables as below, run just this scenario and its
+failure cases from the repository root.
+
+```
+go -C tools/dhre-export test -mod=readonly -run TestOfflineHead -count=1
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_four_proof
+```
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1146,7 +1172,7 @@ must also match local execution of the planned blocks. The command reopens
 all five stores against the common head before removing the temporary
 homes. For a replacement, every reopened slot must match the reference at
 replica epoch two with the successor authority and reject a replay at
-the next height. Only the proof mode independently verifies vote signatures.
+the next height. Only the two proof modes independently verify vote signatures.
 No mode activates replicas or reuses signing state across experiments. Forced termination of the parent may leave child
 processes or private temporary keys behind.
 
@@ -1166,7 +1192,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- --include-ig
 For the combined validator suite:
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof
 ```
 
 ## Node-managed observer at genesis

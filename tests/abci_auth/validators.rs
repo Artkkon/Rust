@@ -421,3 +421,34 @@ fn managed_proof_rejects_bad_helper_pin_and_wrong_action_before_launch() {
     .unwrap();
     check("invalid signed replacement");
 }
+
+#[test]
+#[ignore = "requires trusted DH_COMETBFT and DH_DHRE_EXPORT executables"]
+fn managed_four_proof_stopped_fifth_never_signs_successor() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let helper = fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").unwrap()).unwrap();
+    let out = launch(
+        root,
+        &exe,
+        &digest(&exe),
+        &[
+            "--prove-offline-replace",
+            "tx",
+            helper.to_str().unwrap(),
+            &digest(&helper),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let line = String::from_utf8(out.stdout).unwrap();
+    let hash = line
+        .trim_end()
+        .strip_prefix("DHAC lab four-replaced-verified-by-height-3-node4-at-1 height=2 AppHash=")
+        .unwrap()
+        .strip_suffix(". No activation.")
+        .unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+}

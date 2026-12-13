@@ -14,6 +14,10 @@ import (
 )
 
 func signedHead(t *testing.T, mode string) []string {
+	return headFixture(t, mode, false)
+}
+
+func headFixture(t *testing.T, mode string, offline bool) []string {
 	t.Helper()
 	root := t.TempDir()
 	args := []string{root, "dh-lab", "2", fmt.Sprintf("%x", id(7)), fmt.Sprintf("%x", id(8))}
@@ -41,7 +45,7 @@ func signedHead(t *testing.T, mode string) []string {
 	}
 	for i, v := range vals.Validators {
 		sig := types.CommitSig{BlockIDFlag: types.BlockIDFlagCommit, ValidatorAddress: v.Address, Timestamp: h.Time}
-		if i == 4 && (mode == "four" || mode == "three" || mode == "nil") || i == 3 && mode == "three" {
+		if i == 1 && mode == "offline" || i == 4 && (mode == "four" || mode == "three" || mode == "nil") || i == 3 && mode == "three" {
 			c.Signatures[i] = types.NewCommitSigAbsent()
 			continue
 		}
@@ -71,6 +75,13 @@ func signedHead(t *testing.T, mode string) []string {
 		put(t, db, "SC:3", c.ToProto())
 	}
 	check(t, db.Close())
+	if offline {
+		for i, v := range vals.Validators {
+			args[5+i] = fmt.Sprintf("%x", v.PubKey.Bytes())
+		}
+		args[6], args[9] = args[9], args[6]
+		args = append(args, fmt.Sprintf("%x", []byte(meta.BlockID.Hash)))
+	}
 	return args
 }
 
@@ -116,5 +127,30 @@ func TestVerifyHeadPins(t *testing.T) {
 		if out, e := verifyHead(bad); e == nil || out != "" {
 			t.Fatalf("accepted modified pin %d", tc.index)
 		}
+	}
+}
+
+func TestOfflineHead(t *testing.T) {
+	args := headFixture(t, "offline", true)
+	out, err := verifyHeadMode(args, true)
+	check(t, err)
+	vals, err := fixedSet(args[5:10])
+	check(t, err)
+	if out != fmt.Sprintf("DHFOUR1 height=2 block=%s app=%s signed-height=3 successor=%s absent=%s validators=%x\n", args[3], args[4], args[10], args[9], vals.Hash()) {
+		t.Fatal(out)
+	}
+	rejectOffline := func(a []string) {
+		if report, e := verifyHeadMode(a, true); e == nil || report != "" {
+			t.Fatal("unexpected proof")
+		}
+	}
+	rejectOffline(args[:10])
+	args[5], args[9] = args[9], args[5]
+	rejectOffline(args)
+	args[5], args[9] = args[9], args[5]
+	args[10] = args[3]
+	rejectOffline(args)
+	for _, mode := range []string{"five", "three", "nil", "four", "corrupt"} {
+		rejectOffline(headFixture(t, mode, true))
 	}
 }

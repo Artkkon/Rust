@@ -84,6 +84,7 @@ pub(super) enum Plan {
     Empty,
     Replace(Vec<u8>),
     ProveReplace {
+        offline: bool,
         bytes: Vec<u8>,
         helper: PathBuf,
         digest: Id,
@@ -251,7 +252,9 @@ fn network(
                 ..
             }
     );
-    let offline = rejoin
+    let offline_proof = matches!(plan, Plan::ProveReplace { offline: true, .. });
+    let offline = offline_proof
+        || rejoin
         || matches!(
             plan,
             Plan::Cancel {
@@ -330,12 +333,14 @@ fn network(
             plan.operation()
         };
         let mut app = Session::validator_lab(store, operation).map_err(|_| fail())?;
-        if proof {
+        if proof && !offline {
             reports.push(app.enable_replacement_proof().map_err(|_| fail())?);
         }
         if offline && i < 4 {
             pauses.push(app.pause_first_commit().map_err(|_| fail())?);
-            if rejoin {
+            if offline_proof {
+                reports.push(app.enable_offline_proof().map_err(|_| fail())?);
+            } else if rejoin {
                 reports.push(app.report_second_commit().map_err(|_| fail())?);
             }
         }
@@ -535,7 +540,8 @@ timeout_commit = "{interval}"
         }
     }
     if let Plan::ProveReplace { helper, digest, .. } = plan {
-        if head.height != 3 || reports.len() != 5 {
+        let participants = if offline_proof { 4 } else { 5 };
+        if head.height != 3 || reports.len() != participants || stopped.is_some() != offline_proof {
             return Err(fail());
         }
         let mut common = None;
@@ -547,7 +553,14 @@ timeout_commit = "{interval}"
         }
         let second = common.ok_or_else(fail)?;
         verify(helper, *digest).map_err(|_| fail())?;
-        verify_stopped_heads(helper, &homes, chain, &keys, second)?;
+        verify_stopped_heads(
+            helper,
+            &homes[..participants],
+            chain,
+            &keys,
+            second,
+            offline_proof.then_some(head.block),
+        )?;
         // Report the authenticated replacement, never the unproven successor state.
         return Ok(second);
     }
@@ -556,25 +569,32 @@ timeout_commit = "{interval}"
 
 fn verify_stopped_heads(
     helper: &Path,
-    homes: &[PathBuf; 5],
+    homes: &[PathBuf],
     chain: &str,
     keys: &[Id; 5],
     second: Head,
+    successor: Option<Id>,
 ) -> io::Result<()> {
     let hex = |id: Id| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let block = hex(second.block);
     let app = hex(second.app_hash);
-    let prefix = format!("DHHEAD1 height=2 block={block} app={app} signed-height=3 validators=");
+    let (mode,prefix) = match successor {
+        Some(id) => ("--verify-offline-head",format!("DHFOUR1 height=2 block={block} app={app} signed-height=3 successor={} absent={} validators=",hex(id),hex(keys[4]))),
+        None => ("--verify-head",format!("DHHEAD1 height=2 block={block} app={app} signed-height=3 validators=")),
+    };
     let mut agreed = None;
     for home in homes {
         let mut cmd = std::process::Command::new(helper);
-        cmd.arg("--verify-head")
+        cmd.arg(mode)
             .arg(home.join("data"))
             .arg(chain)
             .arg("2")
             .arg(&block)
             .arg(&app)
             .args(keys.map(hex));
+        if let Some(id) = successor {
+            cmd.arg(hex(id));
+        }
         let out = super::restart::bounded_output(&mut cmd).map_err(|_| fail())?;
         let roster = std::str::from_utf8(&out)
             .ok()
