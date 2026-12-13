@@ -712,6 +712,41 @@ timeout_commit = "{interval}"
                 )?;
                 resumed.push(server);
             }
+            // Check every signer before starting even the first engine.
+            let mut observed = Vec::new();
+            for (home, key) in homes.iter().zip(keys) {
+                let hex = |id: Id| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                let state = signer_digest(home)?;
+                let expected = format!(
+                    "DHSIGN1 height={} block={} key={} state={}\n",
+                    head.height,
+                    hex(head.block),
+                    hex(key),
+                    hex(state)
+                );
+                let mut cmd = std::process::Command::new(helper);
+                cmd.arg("--verify-tip-signer")
+                    .arg(hex(key))
+                    .arg(home.join("data"))
+                    .arg(chain)
+                    .arg(second.height.to_string())
+                    .arg(hex(second.block))
+                    .arg(hex(second.app_hash))
+                    .args(keys.map(hex))
+                    .arg(hex(head.block))
+                    .arg(head.height.to_string());
+                if super::restart::bounded_output(&mut cmd).map_err(|_| fail())?
+                    != expected.as_bytes()
+                {
+                    return Err(fail());
+                }
+                observed.push(state);
+            }
+            for (home, state) in homes.iter().zip(observed) {
+                if signer_digest(home)? != state {
+                    return Err(fail());
+                }
+            }
             let fourth = restart_all(exe, &homes, resumed)?;
             if fourth.height != 4 || fourth.app_hash != reference.app_hash() {
                 return Err(fail());
@@ -893,4 +928,19 @@ fn restart_all(exe: &Path, homes: &[PathBuf; 5], servers: Vec<Server<'_>>) -> io
         }
         common.ok_or_else(fail)
     })
+}
+
+fn signer_digest(home: &Path) -> io::Result<Id> {
+    use sha2::{Digest, Sha256};
+    let path = home.join("data/priv_validator_state.json");
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || !(1..=4096).contains(&meta.len()) {
+        return Err(fail());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != meta.len() {
+        return Err(fail());
+    }
+    Ok(Sha256::digest(&bytes).into())
 }

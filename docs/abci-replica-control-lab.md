@@ -1329,8 +1329,36 @@ the new height-two anchor. The supervisor retains the same temporary
 homes for one more engine run. It rechecks the executable digest, original
 genesis, configuration, validator public keys and P2P IDs before starting
 any engine. It requires regular nonempty key, signing-state and WAL files.
-Presence checks cannot detect a rollback of signing state. Never copy or
-reuse these homes outside the supervisor.
+Rebuild the pinned helper for this experiment. Before starting any of the
+five engines again, the supervisor also runs this read-only check on each
+stopped home, supplying the original public key of that specific node.
+
+```text
+dhre-export --verify-tip-signer KEY DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR SIGNED_HEIGHT
+```
+
+The ordinary signed tip checks apply first. The helper requires the exact
+bounded FilePV signing record emitted by the pinned engine. Its height,
+round and precommit step must match the verified commit. The node's key
+must belong to the five pinned keys and verify the canonical vote for this
+chain and complete block ID. The timestamp comes from the signed message.
+A vote included in the seen commit must match exactly. If that entry was
+absent when quorum formed, the independent local signature still has to
+verify. A nil vote, missing record or other mismatch stops this experiment
+even if a more general recovery procedure might be possible.
+
+DHSIGN1 binds the height, block, signer and SHA-256 digest of the record.
+The supervisor compares that digest with its own observation and rereads
+all five records before starting the first engine. No signing state is
+reset or repaired. This check is specific to the coordinated restart at
+height three. It assumes exclusive control of the temporary homes and
+cannot detect a coordinated rollback of all trusted observations, a
+separate signer using a copied key or a change after the last check.
+Never copy or reuse these homes outside the supervisor.
+
+```text
+go -C tools/dhre-export test -mod=readonly -run TestSignerFence -count=1
+```
 
 Only the ABCI listener addresses change. All five applications reopen the
 common height-three checkpoint and accept exactly one empty fourth block.

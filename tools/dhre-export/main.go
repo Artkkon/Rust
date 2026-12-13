@@ -166,6 +166,13 @@ func main() {
 			out, err := anchoredHead(os.Args[1], os.Args[2:])
 			writeReport(out, err)
 			return
+		case "--verify-tip-signer":
+			if len(os.Args) != 15 {
+				writeReport("", invalid)
+				return
+			}
+			writeReport(checkHead(os.Args[3:], headPolicy{tip: true, signer: &os.Args[2]}))
+			return
 		case "--verify-head":
 		case "--verify-offline-head":
 			policy.offline = true

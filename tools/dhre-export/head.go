@@ -59,6 +59,7 @@ func verifyHeadMode(args []string, offline bool) (string, error) {
 }
 
 type headPolicy struct {
+	signer  *string
 	offline bool
 	tip     bool
 }
@@ -145,6 +146,12 @@ func checkHead(args []string, policy headPolicy) (string, error) {
 	}
 	if successor != nil && !bytes.Equal(meta.BlockID.Hash, successor) {
 		return "", invalid
+	}
+	if policy.signer != nil {
+		if !policy.tip || policy.offline {
+			return "", invalid
+		}
+		return verifySigner(data, chain, *policy.signer, vals, commit)
 	}
 	if policy.offline {
 		// The last input key is node4, not necessarily the last validator
