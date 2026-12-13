@@ -84,6 +84,7 @@ pub(super) enum ProofMode {
     Online,
     Offline,
     ReplayFifth,
+    Rejoin,
 }
 pub(super) enum Plan {
     Empty,
@@ -107,9 +108,18 @@ pub(super) enum Plan {
 }
 
 impl Plan {
-    fn exporter(&self) -> Option<&(PathBuf, Id)> {
+    fn exporter(&self) -> Option<(&Path, &Id)> {
         match self {
-            Self::RejoinReplace { exporter, .. } => exporter.as_ref(),
+            Self::RejoinReplace {
+                exporter: Some((helper, digest)),
+                ..
+            }
+            | Self::ProveReplace {
+                mode: ProofMode::Rejoin,
+                helper,
+                digest,
+                ..
+            } => Some((helper.as_path(), digest)),
             _ => None,
         }
     }
@@ -213,8 +223,7 @@ pub(super) fn run(
     plan.check(&pins, labels)?;
     if let Plan::ProveReplace { helper, digest, .. } = plan {
         verify(helper, *digest).map_err(|_| "invalid head verifier path or digest")?;
-    }
-    if let Some((helper, sha)) = plan.exporter() {
+    } else if let Some((helper, sha)) = plan.exporter() {
         verify(helper, *sha).map_err(|_| "invalid alignment exporter path or digest")?;
     }
     verify(exe, digest)?;
@@ -257,11 +266,11 @@ fn network(
         block: [0; 32],
         app_hash: reference.app_hash(),
     };
-    let check_engine = |prior: Head, app: Head| -> io::Result<()> {
+    let check_engine = |home: &Path, prior: Head, app: Head| -> io::Result<()> {
         if let Some((helper, sha)) = plan.exporter() {
             verify(helper, *sha).map_err(|_| fail())?;
             let engine =
-                super::restart::export(helper, &homes[4].join("data"), chain.as_bytes(), prior)
+                super::restart::export(helper, &home.join("data"), chain.as_bytes(), prior)
                     .map_err(|_| fail())?;
             if !engine.aligned_with(app) {
                 return Err(fail());
@@ -278,14 +287,22 @@ fn network(
     reference.execute(1, &[]).map_err(|_| fail())?;
     let first_hash = reference.app_hash();
     let first_slot = reference.slot(&slot);
-    let rejoin = matches!(
+    let rejoin_proof = matches!(
         plan,
-        Plan::RejoinReplace { .. }
-            | Plan::Cancel {
-                fifth: Fifth::Rejoin,
-                ..
-            }
+        Plan::ProveReplace {
+            mode: ProofMode::Rejoin,
+            ..
+        }
     );
+    let rejoin = rejoin_proof
+        || matches!(
+            plan,
+            Plan::RejoinReplace { .. }
+                | Plan::Cancel {
+                    fifth: Fifth::Rejoin,
+                    ..
+                }
+        );
     let offline_proof = matches!(
         plan,
         Plan::ProveReplace {
@@ -378,7 +395,7 @@ fn network(
         }
         if offline && i < 4 {
             pauses.push(app.pause_first_commit().map_err(|_| fail())?);
-            if offline_proof {
+            if offline_proof || rejoin_proof {
                 reports.push(app.enable_offline_proof().map_err(|_| fail())?);
             } else if rejoin {
                 reports.push(app.report_second_commit().map_err(|_| fail())?);
@@ -418,6 +435,7 @@ timeout_commit = "{interval}"
     let stops: [AtomicBool; 6] = std::array::from_fn(|_| AtomicBool::new(false));
     let old_address = servers[4].address()?;
     let mut checked_prior = None;
+    let mut rejoin_second = None;
     let (head, stopped) = thread::scope(|scope| -> io::Result<(Head, Option<Head>)> {
         // Drop release senders on any early return before scoped workers join.
         let pauses = pauses;
@@ -478,7 +496,7 @@ timeout_commit = "{interval}"
                 if node.0.try_wait()?.is_some() {
                     return Err(fail());
                 }
-                done &= committed(home, target)?;
+                done &= committed(home, if rejoin_proof { "height=2" } else { target })?;
             }
             if done {
                 break;
@@ -495,10 +513,7 @@ timeout_commit = "{interval}"
                 let h = rx
                     .recv_timeout(Duration::from_secs(2))
                     .map_err(|_| fail())?;
-                if h.height != 2
-                    || h.app_hash != reference.app_hash()
-                    || *agreed.get_or_insert(h) != h
-                {
+                if h.height != 2 || h.app_hash != second_hash || *agreed.get_or_insert(h) != h {
                     return Err(fail());
                 }
             }
@@ -508,10 +523,19 @@ timeout_commit = "{interval}"
                 return Err(fail());
             }
             if plan.exporter().is_some() {
-                check_engine(genesis_head, first)?;
+                check_engine(home, genesis_head, first)?;
                 checked_prior = Some(first);
             }
-            let app = Session::pinned(store, agreed.ok_or_else(fail)?).map_err(|_| fail())?;
+            let second = agreed.ok_or_else(fail)?;
+            let app = if rejoin_proof {
+                let (app, rx) = Session::rejoin_proof(store, second).map_err(|_| fail())?;
+                reports.clear();
+                reports.push(rx);
+                rejoin_second = Some(second);
+                app
+            } else {
+                Session::pinned(store, second).map_err(|_| fail())?
+            };
             let server = Server::bind(app, entries.clone())?;
             // Only the ABCI address changes. Retain the engine DB, WAL,
             // signing state, validator key and the original P2P identity.
@@ -534,14 +558,19 @@ timeout_commit = "{interval}"
             let stop = &stops[5];
             nodes.push(Engine(cmd.spawn()?, stop));
             workers.push(scope.spawn(move || server.serve_catchup(stop)));
-            while !committed(home, target)? {
+            loop {
                 if Instant::now() >= deadline || workers.iter().any(|w| w.is_finished()) {
                     return Err(fail());
                 }
-                for node in &mut nodes {
+                let mut complete = true;
+                for (node, peer) in nodes.iter_mut().zip(&homes) {
                     if node.0.try_wait()?.is_some() {
                         return Err(fail());
                     }
+                    complete &= committed(peer, target)?;
+                }
+                if complete {
+                    break;
                 }
                 thread::sleep(Duration::from_millis(40));
             }
@@ -584,15 +613,22 @@ timeout_commit = "{interval}"
             return Err(fail());
         }
     }
-    if plan.exporter().is_some() {
-        check_engine(checked_prior.ok_or_else(fail)?, head)?;
+    if let Some(second) = rejoin_second {
+        for home in &homes {
+            check_engine(home, second, head)?;
+        }
+    } else if plan.exporter().is_some() {
+        check_engine(&homes[4], checked_prior.ok_or_else(fail)?, head)?;
     }
     if let Plan::ProveReplace { helper, digest, .. } = plan {
         let participants = if offline_proof { 4 } else { 5 };
-        if head.height != 3 || reports.len() != participants || stopped.is_some() != offline_proof {
+        if head.height != 3
+            || reports.len() != (if rejoin_proof { 1 } else { participants })
+            || stopped.is_some() != offline_proof
+        {
             return Err(fail());
         }
-        let mut common = None;
+        let mut common = rejoin_second;
         for rx in reports {
             let h = rx.try_recv().map_err(|_| fail())?;
             if h.height != 2 || h.app_hash != second_hash || *common.get_or_insert(h) != h {

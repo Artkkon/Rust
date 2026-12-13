@@ -1029,7 +1029,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1203,6 +1203,32 @@ trusted executables as above.
 cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_aligned_rejoin
 ```
 
+The `--prove-rejoin-replace` experiment combines network recovery with
+independent verification after shutdown. It uses the same inputs as
+`--prove-replace`. Four validators commit the signed replacement while
+node4 is stopped at height one. Before restart, the supervisor checks
+node4's engine and application against the original first head. The four
+height-two reports must agree and match the local execution hash.
+
+The returning application receives the exact expected height-two head.
+Its engine obtains the missing block from peers. Only a successful commit
+of one replacement matching the pinned head enables an empty third block.
+The supervisor compares node4's durable height-two report with the other
+four, waits for all five engines to reach height three and reopens every
+application. For each stopped engine, DHRE1 must show the common third
+head linked to the agreed second head. The helper also verifies the signed
+third header in each blockstore against the original five keys.
+
+This proves the historical height-two AppHash under the lab's fixed
+validator set. Five copies of a quorum commit do not imply five signatures
+or a vote from node4. Verification occurs after catch-up and cannot
+authorize activation. A failed check suppresses success and the temporary
+homes are discarded. Use the same executable settings for this test.
+
+```
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_rejoin_proof
+```
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1231,7 +1257,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- --include-ig
 For the combined validator suite:
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin managed_rejoin_proof
 ```
 
 ## Node-managed observer at genesis

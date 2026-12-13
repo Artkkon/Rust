@@ -515,3 +515,34 @@ fn managed_aligned_rejoin_checks_engine_before_and_after_network_sync() {
     assert_eq!(hash.len(), 64);
     assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
 }
+
+#[test]
+#[ignore = "requires trusted DH_COMETBFT and DH_DHRE_EXPORT executables"]
+fn managed_rejoin_proof_checks_all_five_stopped_stores() {
+    let dir = setup(true);
+    let root = dir.path();
+    labels(root);
+    let exe = fs::canonicalize(std::env::var_os("DH_COMETBFT").unwrap()).unwrap();
+    let helper = fs::canonicalize(std::env::var_os("DH_DHRE_EXPORT").unwrap()).unwrap();
+    let out = launch(
+        root,
+        &exe,
+        &digest(&exe),
+        &[
+            "--prove-rejoin-replace",
+            "tx",
+            helper.to_str().unwrap(),
+            &digest(&helper),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let line = String::from_utf8(out.stdout).unwrap();
+    let hash = line
+        .trim_end()
+        .strip_prefix("DHAC lab node4-rejoined-five-verified-by-height-3 height=2 AppHash=")
+        .unwrap()
+        .strip_suffix(". No activation.")
+        .unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+}

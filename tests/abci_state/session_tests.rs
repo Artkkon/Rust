@@ -578,3 +578,61 @@ fn managed_verified_replay_rejects_another_valid_operation_without_publication()
     drop(pinned);
     assert_eq!(reopen(&root, first).info().unwrap().height, 1);
 }
+
+#[test]
+fn managed_rejoin_proof_requires_exact_commit_then_only_empty_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fifth");
+    let mut app = ready(&root);
+    let initial = app.finalize_block(1, &[1; 32], &[]).unwrap();
+    app.commit().unwrap();
+    let first = Head {
+        height: 1,
+        block: [1; 32],
+        app_hash: initial.app_hash,
+    };
+    let tx = replacement();
+    let target = app.finalize_block(2, &[2; 32], &[&tx]).unwrap();
+    assert_eq!(target.codes, [0]);
+    let second = Head {
+        height: 2,
+        block: [2; 32],
+        app_hash: target.app_hash,
+    };
+    drop(app);
+
+    let open = || Store::reopen(&root, &validators(), &[(pins(X), LABELS)], first).unwrap();
+    for bad in [
+        Head {
+            block: [7; 32],
+            ..second
+        },
+        Head {
+            app_hash: [8; 32],
+            ..second
+        },
+    ] {
+        let (mut app, rx) = Session::rejoin_proof(open(), bad).unwrap();
+        assert!(app.finalize_block(2, &second.block, &[&tx]).is_err());
+        assert!(app.commit().is_err());
+        assert!(rx.try_recv().is_err());
+    }
+    let (mut app, rx) = Session::rejoin_proof(open(), second).unwrap();
+    app.finalize_block(2, &second.block, &[&tx]).unwrap();
+    assert!(rx.try_recv().is_err());
+    app.commit().unwrap();
+    assert_eq!(rx.try_recv().unwrap(), second);
+    assert!(app.finalize_block(3, &[3; 32], &[&tx]).is_err());
+    assert!(app.commit().is_err());
+    drop(app);
+    let restored = Store::reopen(&root, &validators(), &[(pins(X), LABELS)], second).unwrap();
+    assert!(Session::rejoin_proof(
+        restored,
+        Head {
+            height: 3,
+            block: [3; 32],
+            ..second
+        }
+    )
+    .is_err());
+}

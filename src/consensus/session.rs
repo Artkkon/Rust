@@ -70,6 +70,7 @@ pub struct Session<'a> {
     durable: Head,
     phase: Phase,
     expected: Option<Head>,
+    rejoin_report: Option<Sender<Head>>,
     lab: Option<Lab>,
 }
 
@@ -86,6 +87,7 @@ impl<'a> Session<'a> {
             durable,
             phase,
             expected: None,
+            rejoin_report: None,
             lab: None,
         }
     }
@@ -168,6 +170,18 @@ impl<'a> Session<'a> {
         Ok(app)
     }
 
+    /// Keep the ordinary pinned catch-up path until the exact second
+    /// block is durable. No operation bytes are supplied by the supervisor.
+    pub fn rejoin_proof(store: Store<'a>, second: Head) -> Result<(Self, Receiver<Head>), Error> {
+        let mut app = Self::pinned(store, second)?;
+        if second.height != 2 {
+            return Err(Error::Order);
+        }
+        let (send, receive) = channel();
+        app.rejoin_report = Some(send);
+        Ok((app, receive))
+    }
+
     pub fn info(&self) -> Result<Info, Error> {
         if matches!(self.phase, Phase::Halted) {
             return Err(Error::Halted);
@@ -241,6 +255,15 @@ impl<'a> Session<'a> {
                 return Err(Error::Block);
             }
         }
+        if self.rejoin_report.is_some() {
+            let [raw] = txs else { return Err(Error::Block) };
+            if !matches!(
+                wire::decode(raw).map_err(|_| Error::Block)?.action,
+                wire::Action::Replace { .. }
+            ) {
+                return Err(Error::Block);
+            }
+        }
         let block: Id = hash.try_into().map_err(|_| Error::Block)?;
         if block == [0; 32] || block == self.durable.block {
             return Err(Error::Block);
@@ -284,6 +307,17 @@ impl<'a> Session<'a> {
         }
         self.store.publish(observe).map_err(|_| Error::Storage)?;
         self.durable = self.store.head();
+        if let Some(report) = self.rejoin_report.take() {
+            if self.expected.take() != Some(self.durable) || self.durable.height != 2 {
+                return Err(Error::Block);
+            }
+            self.lab = Some(Lab {
+                operation: None,
+                pause: None,
+                report: Some(report),
+                successor: true,
+            });
+        }
         if self.durable.height == 2 {
             if let Some(send) = self.lab.as_mut().and_then(|lab| lab.report.take()) {
                 send.send(self.durable).map_err(|_| Error::Order)?;
