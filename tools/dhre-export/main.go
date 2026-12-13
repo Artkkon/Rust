@@ -162,6 +162,10 @@ func main() {
 	if len(os.Args) > 1 {
 		var policy headPolicy
 		switch os.Args[1] {
+		case "--init-tip-anchor", "--advance-tip-anchor", "--check-tip-anchor":
+			out, err := anchoredHead(os.Args[1], os.Args[2:])
+			writeReport(out, err)
+			return
 		case "--verify-head":
 		case "--verify-offline-head":
 			policy.offline = true
@@ -174,16 +178,20 @@ func main() {
 			return
 		}
 		out, err := checkHead(os.Args[2:], policy)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "head verification failed")
-			os.Exit(1)
-		}
-		if _, err := os.Stdout.WriteString(out); err != nil {
-			os.Exit(1)
-		}
+		writeReport(out, err)
 		return
 	}
 	runExport()
+}
+
+func writeReport(out string, err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "head verification failed")
+		os.Exit(1)
+	}
+	if _, err := os.Stdout.WriteString(out); err != nil {
+		os.Exit(1)
+	}
 }
 
 func runExport() {

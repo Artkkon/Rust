@@ -760,6 +760,784 @@ go -C tools/dhre-export test -mod=readonly -run TestPinnedTip -count=1
 go -C tools/dhre-export test -mod=readonly -run TestVerifyHead -count=1
 ```
 
+### Persistent observation of consecutive signed tips
+
+The optional standalone helper can retain an independently verified
+application height across process exits. Use the same absolute ANCHOR
+directory on each run, under a private trusted parent outside all engine
+homes. DATA points to a stopped database. The inputs following ANCHOR
+are exactly those of `--verify-tip-head`.
+
+```text
+dhre-export --init-tip-anchor ANCHOR DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR SIGNED_HEIGHT
+dhre-export --advance-tip-anchor ANCHOR DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR SIGNED_HEIGHT
+dhre-export --check-tip-anchor ANCHOR DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR SIGNED_HEIGHT
+```
+
+* Initialize once at an independently chosen trusted tip. Initialization
+  requires a new directory. Never initialize automatically after failure.
+* Advance only from H to H+1 under the same chain and fixed validator set.
+  The new BLOCK must equal the previously signed SUCCESSOR. Each call
+  requires a newly verified signed header one height beyond the application.
+  No skipping, duplicate advancement, historical fallback or implicit reset.
+* Check re-verifies the proof and requires exact equality with the saved
+  observation. Use it after an uncertain acknowledgment. Successful checks
+  emit DHACHECK1. Successful writes emit DHASAVE1 after reopening the file.
+
+The fixed-size DHA1 record in head.bin binds the chain digest, validator
+hash, application height, block ID, AppHash and successor hash. A SHA-256
+checksum detects accidental damage. Writers use an exclusive writer.lock
+directory and sync a temporary file before same-directory replacement.
+A crash can leave a lock or incomplete initialization. Preserve the
+directory and investigate independently. No automatic unlocking or
+power-loss guarantee is provided. Directory sync is skipped on Windows.
+
+This guards against rollback of engine data while the separate local
+record remains trusted. An attacker who can replace that record or roll
+back both locations defeats this protection. The managed labs generate
+new validator keys on each run and do not share an anchor. The helper
+does not authorize a writer or activate a replica.
+
+```text
+go -C tools/dhre-export test -mod=readonly -run '^TestAnchorRestart
+
+```text
+demo-dhax-checkpoint abci-resume-db <pins> <genesis> <directory> <height> <block> <apphash> <next-height> <next-block> <next-apphash> <absolute-helper-path> <stopped-data-directory>
+```
+
+Use the matching helper built from this revision. The executable runs
+with the caller's permissions. Supply a trusted absolute path to the
+binary, with the .exe extension on Windows. Do not use a wrapper.
+The node does not verify the binary's provenance. Keep the engine
+stopped until the command exits or the ABCI listener is announced.
+
+The node sends the data path, chain ID from the pins, previous block ID
+and previous AppHash as arguments. The helper also checks the previous
+head against the tip header when engine state is already at the tip.
+The node waits up to 15 seconds for the helper process to exit and reads
+at most 513 bytes to enforce the 512-byte limit. A failed export,
+malformed summary or conflicting pin stops startup without a listener.
+There is no intermediate file or fallback to an old summary.
+The same one-block recovery decisions below apply. This command does
+not start CometBFT, repair databases or establish quorum.
+
+To run the grouped recovery checks from the repository root:
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --nocapture dhac_reconcile dhac_restart
+```
+
+The opt-in combined_db_recovery test builds the helper in a temporary
+directory and passes both executable paths to Go. The Go tests use
+synthetic LevelDB records and real ABCI frames. Cargo offline mode
+does not control Go downloads. Provide Go 1.25+ on PATH and cached
+modules or Go proxy access. No running engine or existing node data
+is needed.
+
+### Restart a one-block session
+
+```text
+demo-dhax-checkpoint abci-resume <pins> <genesis> <directory> <height> <block> <apphash> <next-height> <next-block> <next-apphash> <engine-summary>
+```
+
+This opt-in lab command uses the same pins as abci-serve and a trusted
+summary from a stopped engine. It does not read or repair CometBFT databases.
+Use a private synthetic fixture and a consistent snapshot. The application
+cannot authenticate the summary or detect a coordinated rollback.
+
+Supply at most 512 bytes of UTF-8 in this order. Heights are canonical
+unsigned decimal values within the signed 64-bit range. IDs and hashes
+contain exactly 64 hexadecimal digits.
+
+```text
+DHRE1
+base=<oldest retained height>
+stored=<last stored height>
+tip=<last stored block ID>
+state-height=<persisted engine state height>
+state-block=<persisted engine state block ID>
+state-apphash=<persisted engine state AppHash>
+response=none
+```
+
+For a retained tip response replace the final line with
+`response=<height>,<AppHash>`. The stored tip must match the pinned next
+height and ID. Engine state must match one complete supplied head. The
+summary only describes a retained response for this tip. Any supplied
+response must match the target height and AppHash.
+
+| Application | Engine state | Result |
+| --- | --- | --- |
+| Prior | Prior or next | Keep the lock and serve one missing block over ABCI |
+| Next | Next | Print `already-aligned` without binding |
+| Next | Prior | Require matching response metadata and print `engine-needs-saved-response` without binding |
+
+On the serving path the engine still drives replay, including InitChain at
+height zero. Use the same four connections and limits as abci-serve.
+Neither no-listener result executes transactions. The saved-response
+result indicates outstanding engine work even on exit code zero. CometBFT
+needs its complete retained response to finish recovery. The summary
+cannot replace it. Missing required data or contradictions fail before
+opening the port. Never fall back to a fresh store after failure.
+
+Run `cargo test --locked --offline --test abci_auth --test abci_state -- dhac_reconcile dhac_restart`
+for both recovery stages.
+
+## Isolated socket transport probe
+
+The [Cargo example](../examples/dh_abci_probe.rs) is a first wire
+compatibility check, separate from the stateful session. The shared transport uses the already
+locked prost 0.14.6 as a regular dependency. The default node command
+does not start an ABCI listener.
+
+```text
+cargo test --locked --offline --example dh_abci_probe
+cargo run --locked --offline --example dh_abci_probe
+```
+
+The example binds an ephemeral IPv4 loopback port, connects its own
+client, checks the peer endpoint and closes the listener. It exchanges
+a fixed Echo and Flush batch, checks both replies and exits. No validator
+credentials, existing DH state or CometBFT process are required.
+
+The v0.38.27 [ABCI messages](https://github.com/cometbft/cometbft/blob/v0.38.27/proto/tendermint/abci/types.proto)
+use different field numbers for requests and replies. The
+[Go writer](https://github.com/cometbft/cometbft/blob/v0.38.27/libs/protoio/writer.go)
+prefixes each protobuf payload with its unsigned varint length. The probe
+requires minimal lengths, a 1–4096 byte payload and exact re-encoding
+for this limited message subset. Its tests use Go WriteMessage vectors
+including UTF-8 and a multi-byte length. Unsupported requests fail
+closed. No listening service or general protobuf compatibility is implied.
+
+This limit is for the probe only. Before a live engine test, define bounded
+decoding for the larger ABCI envelopes, map the other methods, coordinate
+multiple connections and keep uncommitted state private. Never pass this
+self-test executable to CometBFT as a working proxy application.
+
+## Session-backed Info over loopback
+
+The [shared frame handler](../src/consensus/transport.rs) provides
+Echo, Flush and an optional Info callback. The standalone Cargo example
+still rejects Info because it has no session. The test target wires the
+callback to the durable view of [Session](../src/consensus/session.rs).
+It borrows the session immutably. State-changing requests are rejected.
+
+This v0.38.27 lab expects ABCI 2.0.0, block protocol 11 and P2P protocol
+8. The engine version string is informational. These fields do not
+authenticate a peer. An empty RequestInfo or incompatible version fails
+the probe policy. The client must discard a failed connection. The
+session itself is unchanged by malformed read-only requests.
+
+The response carries synthetic application version 1, the committed
+height and the 32-byte DHAS AppHash. The lab version is a test constant
+and does not authorize an upgrade. Height zero uses protobuf's omitted
+default. A halted session cannot serve Info. No pending state, block ID,
+private keys or slot metadata are included in the response.
+
+Run `cargo test --locked --offline --test abci_state info_tests`.
+The [tests](../tests/abci_state/info_tests.rs) use a v0.38.27
+`proxy.RequestInfo` request and a reference response serialized with
+Go `abci/types.WriteMessage`. They exercise Info followed by Flush on
+an ephemeral loopback socket, fragmented reads and reopening a committed
+checkpoint. There is no persistent server or live validator handshake.
+
+## Pinned InitChain exchange over loopback
+
+The [consensus handler](../src/consensus/init_chain.rs) accepts one
+bounded InitChain frame on an explicitly selected path. The read-only
+handler continues to reject it. A caller must supply independently trusted
+slot entries. Neither the message nor the peer can enroll role keys.
+
+This synthetic profile uses initial height 1, chain `dh-state` in the
+reference test, Unix time 1700000000 UTC and the exact encoded default
+consensus parameters from CometBFT v0.38.27. Compare the embedded time
+and parameter bytes directly without applying local defaults. Require
+five Ed25519 keys with unit power. Rebuild the fixture with the local
+entries and compare its initial AppHash against the durable genesis view.
+Validator order is immaterial. The exact application state bytes must
+be compact ASCII JSON of the form `{"dhas_v1":"<64 lowercase hex digits>"}`
+using that independently derived height-zero hash. Other formatting is
+rejected. This profile does not parse or authenticate a full genesis file.
+
+The response contains only the initial AppHash, without validator or
+consensus parameter updates. Flush is separate. A failed initialization
+exchange, including a failed response write, halts this session and
+requires explicit reopen. Initialization never rewrites the checkpoint.
+
+Run `cargo test --locked --offline --test abci_state init_chain_tests`.
+The [reference vectors](../tests/abci_state/init_chain_tests.rs) use
+CometBFT v0.38.27 Go validator ordering and message serialization. They
+test a local socket pair, not a live consensus connection. Fresh generated
+genesis files are not automatically compatible. A future configuration
+loader must independently verify the expected profile before accepting it.
+
+## CheckTx on the laboratory mempool connection
+
+The [CheckTx handler](../src/consensus/check_tx.rs) accepts one
+bounded frame at a time. Request tags 8 and 2 select CheckTx and Flush.
+Response tags 9 and 3 carry their replies. The shared 4096-byte frame
+limit still applies. Flush drains buffered responses in request order.
+There is no persistent listener, concurrent dispatch or local queue.
+
+Both NEW (0, omitted on the wire) and RECHECK (1) call the same read-only
+admission method. A well-framed invalid transaction returns code 1 with
+no diagnostic fields. Success returns code 0. No result reserves a slot.
+While a block is pending, admission still uses the last published slots
+and the following height. After Commit, rechecking a consumed slot fails.
+
+An unknown mode, noncanonical envelope, unexpected method, incomplete
+frame, unavailable session or I/O error fails the exchange. Discard the
+connection on error. A failed reply cannot change application state.
+This strict subset targets the pinned Go encoder. It does not claim
+compatibility with arbitrary protobuf encodings.
+
+Run `cargo test --locked --offline --test abci_state check_tx_tests`.
+The [tests](../tests/abci_state/check_tx_tests.rs) compare SHA-256
+digests of four complete frames against independently signed Go fixtures.
+The fixtures use synthetic slot X, first height 1, last height 11,
+operation 6 for REPLACE and 9 for CANCEL. Go crypto/ed25519 signs each
+role and CometBFT v0.38.27 abci.WriteMessage serializes both modes.
+A separate loopback test sends several requests followed by Flush.
+
+## Proposal exchanges on the lab consensus connection
+
+The [proposal handler](../src/consensus/proposal_wire.rs) decodes
+PrepareProposal and ProcessProposal from the pinned v0.38.27 schema.
+The caller selects this path and handles Flush separately. There is no
+persistent server, method dispatcher or live engine connection here.
+
+The unsigned length prefix permits 1–65,536 payload bytes on this path,
+including all protobuf overhead and engine metadata. Execution uses the same limit.
+Read-only, InitChain and CheckTx retain their 4096-byte cap. Reject invalid lengths before
+allocating the frame. Prost decodes repeated fields within that bound
+before application limits are applied. Decoded memory may exceed the
+frame size. This profile cannot carry arbitrary engine evidence volumes.
+
+PrepareProposal evaluates only the first 64 candidates, respects the
+engine's encoded transaction budget and returns original selected bytes.
+ProcessProposal never accepts a truncated prefix. A 65th transaction
+is sufficient to reject the list. A validly framed but inadmissible
+proposal returns REJECT (2). All transactions must pass for ACCEPT (1).
+Malformed envelopes and unavailable phases fail the exchange without
+a decision. Discard the connection on error.
+
+Commit metadata, time and evidence are opaque embedded bytes.
+The lab checks presence of commit and time, address and hash lengths,
+and exact outer protobuf re-encoding. It does not validate nested engine
+data, authenticate proposers or verify block hashes. Neither call changes
+the durable or pending state. FinalizeBlock must still verify execution.
+
+Run `cargo test --locked --offline --test abci_state proposal_wire_tests`.
+The [tests](../tests/abci_state/proposal_wire_tests.rs) include signed
+Go reference vectors for competing REPLACE and CANCEL requests, a TCP
+PrepareProposal to ProcessProposal exchange, encoded budget boundaries,
+a three-byte frame length and rejection without state changes.
+
+## FinalizeBlock and Commit on the lab consensus connection
+
+The [execution handler](../src/consensus/execution_wire.rs) accepts
+one bounded v0.38.27 frame on a dedicated, serialized path. It requires
+an initialized session. The caller still selects the handler and handles
+ABCI Flush separately. There is no live validator connection or persistent
+listener in this increment.
+
+- FinalizeBlock (request 20, response 21) runs independent execution at
+  the next height. Every transaction has an ordered result, including
+  empty protobuf messages for successful code-zero results. Field 5
+  carries the candidate AppHash. No validator or consensus parameter
+  updates are emitted. Info and the checkpoint retain the prior state.
+- Commit (request 11, response 12) requires an empty nested message and
+  exactly one pending block. The response is written only after DHAC
+  publication and readback. Retain height zero is omitted on the wire.
+- The 65,536-byte frame limit is separate from application block limits.
+  Re-encoding checks the outer envelope. Embedded commit metadata, time
+  and evidence stay opaque. A supplied block hash is not a verified
+  consensus proof. This path assumes an independently trusted engine.
+
+Each execution reply drains its writer immediately. A decoding, lifecycle,
+storage, write or drain failure halts the session. Drop the handle and
+reconcile independently before reopening. Losing a FinalizeBlock reply
+before Commit leaves the prior checkpoint. Losing the Commit reply can
+leave a new durable checkpoint. Even a successful local flush cannot prove
+peer receipt. Do not retry Commit on the basis of a missing response.
+
+Run `cargo test --locked --offline --test abci_state execution_wire_tests`.
+The [tests](../tests/abci_state/execution_wire_tests.rs) cover TCP and
+Flush, invalid ordering and framing, a full 64-transaction block, and
+injected output failures. Go reference vectors use height 10, replacement
+X twice and cancellation Y. The result codes are 0, 1, 0 with the same
+AppHash as the independent DHAS reference case.
+
+## Shared session on loopback
+
+The [shared server](../src/consensus/server.rs) binds 127.0.0.1 on an
+ephemeral port. It accepts a configured one to four connections with a
+ten-second accept deadline, then drops the listener. The small test harness uses
+ten-second socket timeouts and stops at 256 frames. These are per-I/O
+limits, not a total session deadline. Each frame is read before locking
+the session and the reply is sent after unlocking it.
+
+Echo and Flush leave the connection role open. The first other request
+selects query (Info), mempool (CheckTx) or consensus (InitChain, proposal
+and execution). One connection owns consensus for the entire run. A
+consensus error or disconnect with a pending block halts the session.
+Reconcile from durable storage before starting a new run.
+
+Use synthetic fixtures on a trusted host only. Any local process could
+claim a connection. There is no client authentication, snapshot support,
+reconnection or production listener. A separate one-off CometBFT v0.38.27
+Go socket client exercised four connections through height one, with Echo
+on the spare connection. That client is outside the Rust suite. This check
+did not start a validator or establish consensus.
+
+Run `cargo test --locked --offline --test abci_state server_tests`.
+
+## Node-managed five-validator lab
+
+```text
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+```
+
+This opt-in experiment creates five temporary engine homes on one trusted
+host. Use only public synthetic pins, a private temporary directory and a
+trusted, immutable CometBFT v0.38.27 executable. Supply its independently
+verified SHA-256 digest in hex. The labels file contains exactly the five
+ordered `label=` lines from the one-slot genesis format. Do not include
+validator keys. The command accepts no existing engine home or DHAC path.
+
+Each engine generates a fresh identity. The node collects public keys and
+peer IDs, builds one genesis with unit voting power and reserves separate
+loopback endpoints. Peer exchange, UPnP and RPC are disabled. The validator
+set changes on every run, so the resulting AppHash can also change.
+Without a transaction the run stops at the first empty block.
+
+With a signed synthetic DHAX replacement the supervisor first verifies
+the three role signatures, previous roster, epochs and validity at height
+two. It reads the file once before starting any engine. Each application
+receives the same bytes. PrepareProposal selects an empty first block
+and then the replacement within the engine's byte budget. ProcessProposal
+and FinalizeBlock require the exact planned transaction list at each
+height. This exercises an application-supplied proposal, without RPC
+submission or mempool propagation. The positional replacement mode stops at height two.
+
+The `--prove-replace` mode extends the plan by exactly one empty third
+block. Supply a trusted immutable absolute path and SHA-256 digest for
+the Go helper built above. The supervisor checks the digest before
+starting the lab and again before verification. Each application reports
+the head it published at height two before processing the successor.
+All five reports must agree and match the AppHash from independent local
+execution of the signed replacement. The successor changes the height-bound
+AppHash while preserving the replacement slot. No fourth block is allowed.
+
+Once the engines have stopped and the five height-three checkpoints
+have reopened successfully, the supervisor invokes `--verify-tip-head` on
+each blockstore with the original five validator keys and the agreed
+height-two block hash and AppHash plus the common third block hash and height. Each call has a 15-second deadline
+and a 512-byte output limit. All five DHTIP1 reports must match the
+requested head and agree on the validator hash. Any failure suppresses
+the success report. The output names the authenticated height **two**.
+The signed third header authenticates the preceding state. Its own
+post-execution state would need a further signed successor.
+
+This checks a historical state under fixed local trust. Five copies of
+the evidence describe one quorum. The experiment provides no freshness
+guarantee, standalone slot proof, physical host separation or writer rights.
+
+Use the explicit `--cancel` form for a cancellation signed by the pinned
+cancellation authority. A positional replacement file still requires
+the three replacement signatures. The same empty first block and exact
+height-two proposal rules apply. Cancellation advances the authorization
+epoch to two and leaves the roster, replica epoch and authority unchanged.
+The slot becomes terminal only at Commit.
+
+The optional probe must be a signed replacement for the same initial
+slot, valid at height three. The supervisor checks admission on a separate
+control machine after two empty blocks. After cancellation it checks
+that each reopened store with a committed cancellation rejects the same bytes at height three.
+An invalid control fails the experiment. No engine proposes the probe,
+and neither the control nor the reopened stores commit a third block.
+
+For a one-engine failure use `--offline-cancel` instead of `--cancel`.
+All five start with the same validator set. Only nodes 0 through 3 receive
+the cancellation plan. After persisting the first block, these four
+applications hold their Commit acknowledgements for up to 30 seconds.
+The supervisor compares the four heads, waits for node4 to report the
+first commit, terminates that child and waits for its exit. Its server
+must return the same verified first head before the supervisor releases
+the four replies. If the supervisor channel closes or times out, the
+affected session halts with its published first checkpoint intact.
+
+This mode requires the four remaining validators to agree at height two
+without changing voting power. The supervisor reopens node4 against the
+first head and verifies the unchanged slot still accepts that cancellation
+in a height-two preview. It checks the other four against the second head,
+including the optional replacement probe. Node4 stays offline. This test
+does not exercise catch-up or a failure of a separate physical host.
+
+Use `--catch-up-cancel` to restart node4 after the other four have
+committed the cancellation. Each reports its durable second head. All
+four must agree on height, block ID and AppHash, and the AppHash must
+match local execution. The supervisor reopens node4 at the first head
+and changes only its ABCI endpoint in the existing engine configuration.
+It keeps the engine database, WAL, keys and signing state. Never run two
+engines with the same signing state.
+
+The returning application gets the expected second head without the
+cancellation plan. Its engine must recover the missing block from peers.
+All five stores must reopen at that head with the terminal slot and reject
+replay and any supplied probe. This covers a single missing block on
+loopback. It does not cover snapshot sync or a physical host outage.
+
+Use `--catch-up-replace` for the complementary case. The four online
+validators commit a signed replacement at height two. The fifth starts
+again with its original keys, first checkpoint and engine state. It gets
+the same second-head pins as in the cancellation experiment, without
+the transaction plan. Each reopened checkpoint must match the new roster,
+successor authority, operation ID and replica epoch two. The validator
+set itself stays fixed.
+
+This mode requires a separate signed cancellation against the old roster
+with a different operation ID. Both the replacement and cancellation must
+be valid individually at height three on a control machine that executed
+two empty blocks. The replacement must also be valid at height two. All
+five reopened stores must reject both the replay and stale cancellation
+at height three. Neither probe commits a third block. No workload is copied
+and no writer is activated.
+
+The `--prove-offline-replace` variant keeps the original five equal-power
+validators. Four applications hold their first commit replies until node4
+has stopped at the common height one. Those four apply the replacement at
+height two and commit an empty block at height three. After shutdown the
+supervisor reopens node4 at height one and checks that it can still accept
+the operation. The other four checkpoints must agree at height three,
+match the reference slot and reject replay.
+
+Rebuild the pinned helper for this mode. For each of the four stopped
+blockstores the supervisor calls
+`--verify-offline-tip-head DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4 SUCCESSOR SIGNED_HEIGHT`.
+The last key identifies node4 regardless of the order in CometBFT.
+In addition to the ordinary signed-header checks, the successor block hash
+must match the common height-three block. The commit must contain four
+commit votes and an absent entry for node4. This stricter condition tests
+the planned outage. All four DHFOURTIP1 reports must agree. The authenticated
+AppHash is still for height two. The offline checkpoint remains behind.
+
+With the same trusted executables as below, run just this scenario and its
+failure cases from the repository root.
+
+```
+go -C tools/dhre-export test -mod=readonly -run TestOfflineHead -count=1
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_four_proof
+```
+
+The optional `--prove-replay-replace` experiment adds a recovery step to
+`--prove-offline-replace`. Only after all four reports pass, the supervisor
+reopens node4's original application checkpoint at height one and executes
+the supplied signed replacement locally in a session pinned to the verified
+height-two block ID and AppHash. A different valid operation cannot publish
+a mismatching state. After commit, the supervisor reopens the checkpoint,
+checks the exact replacement slot and verifies that replay is rejected.
+
+This is application-only recovery in a disposable home. The fifth engine
+stays stopped at height one and lacks block two. Never restart it against
+the advanced application or reuse this home. The experiment neither
+synchronizes the engine nor activates any replica. Run the new cases with
+the same executable settings as the previous scenario.
+
+```
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_verified_replay
+```
+
+Use `--checked-rejoin` for a fresh network catch-up with the same signed
+inputs as `--catch-up-replace`. The supervisor checks the pinned exporter
+before setup and before each read of node4's stopped databases. Before
+rebinding ABCI it requires a reopened height-one application, matching
+engine state and blockstore tip, and a first header linked to genesis.
+A pending block, a conflicting retained result or any recovery work
+prevents restart. The fifth engine then obtains block two from its peers.
+The application is pinned to the four matching reports and local reference
+execution. After shutdown the supervisor checks the reopened applications
+and re-exports node4's databases at height two, binding the second header
+to the original first block and AppHash. Failure suppresses success.
+
+This checks local consistency across an actual loopback restart. It does
+not independently authenticate the height-two AppHash with a third header
+or repair a home from the application-only replay experiment. Use the same
+trusted executables as above.
+
+```
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_aligned_rejoin
+```
+
+The `--prove-rejoin-replace` experiment combines network recovery with
+independent verification after shutdown. It uses the same inputs as
+`--prove-replace`. Four validators commit the signed replacement while
+node4 is stopped at height one. Before restart, the supervisor checks
+node4's engine and application against the original first head. The four
+height-two reports must agree and match the local execution hash.
+
+The returning application receives the exact expected height-two head.
+Its engine obtains the missing block from peers. Only a successful commit
+of one replacement matching the pinned head enables an empty third block.
+The supervisor compares node4's durable height-two report with the other
+four, waits for all five engines to reach height three and reopens every
+application. For each stopped engine, DHRE1 must show the common third
+head linked to the agreed second head. The helper also verifies the signed
+third header in each blockstore against the original five keys.
+
+This proves the historical height-two AppHash under the lab's fixed
+validator set. Five copies of a quorum commit do not imply five signatures
+or a vote from node4. Verification occurs after catch-up and cannot
+authorize activation. A failed check suppresses success and the temporary
+homes are discarded. Use the same executable settings for this test.
+
+```
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_rejoin_proof
+```
+
+In the fully online modes, after all five engines report the target commit,
+the supervisor stops
+and waits for the processes. Each server verifies its durable head. All
+five heads must agree on height, block ID and AppHash. The application hash
+must also match local execution of the planned blocks. The command reopens
+all five stores against the common head before removing the temporary
+homes. For a replacement, every reopened slot must match the reference at
+replica epoch two with the successor authority and reject a replay at
+the next height. Only the proof modes independently verify vote signatures.
+No mode activates replicas or reuses signing state across experiments. Forced termination of the parent may leave child
+processes or private temporary keys behind.
+
+The setup commands have individual ten-second limits. The supervisor
+allows 65 seconds for catch-up modes and 45 seconds otherwise. Connection
+timeouts and cleanup are separate. A failed run cannot resume from these
+temporary homes. Use a fresh run for a new experiment.
+
+Set DH_COMETBFT to a trusted v0.38.27 executable and DH_DHRE_EXPORT to
+the trusted helper built above. The tests generate synthetic inputs and
+compute local executable digests. To run just the replacement proof:
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_proof
+```
+
+For the combined validator suite:
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin managed_rejoin_proof
+```
+
+## Node-managed observer at genesis
+
+```text
+demo-dhax-checkpoint abci-observe <pins> <genesis> <directory> 0 <zero-block> <genesis-apphash> <absolute-cometbft-path> <executable-sha256>
+```
+
+This opt-in probe reopens a one-slot DHAC genesis under the writer lock.
+Use 64 zero hex digits for the block ID and a separately trusted SHA-256
+digest of the executable bytes, distinct from the Go module checksum.
+Use a trusted private host, temporary directory and executable path that
+other users cannot replace. Use the v0.38.27 build and an .exe on Windows.
+
+The node generates a disposable engine home with the pinned chain, five
+public validator keys at unit power and the canonical genesis AppHash.
+It supplies no validator credentials. RPC, peer exchange and UPnP are
+disabled. P2P and ABCI bind to loopback. Only Echo, Flush, Info and
+InitChain are permitted. The observer must see Info before InitChain.
+A successful probe requires both the engine log reporting a non-validator
+handshake with the expected hash and an unchanged verified checkpoint.
+The node stops and waits for the child, then removes the temporary home.
+On early engine exit it cancels outstanding accepts. A hard kill of the
+parent can leave a process or temporary keys behind. Keep these private.
+
+This is a finite handshake probe. It does not resume a validator, start
+a production service, or publish a block. With DH_COMETBFT pointing to a
+trusted local executable, run the focused tests using
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored managed_observer
+```
+
+The test computes its digest from the supplied local fixture. Trust in
+that executable must be established separately.
+
+## Opt-in observer handshake
+
+Set DH_COMETBFT to the absolute path of a trusted local CometBFT binary
+and put Go on PATH. Run the following from the repository root.
+
+```
+cargo test --locked --offline --test abci_state observer_handshake -- --ignored --nocapture
+```
+
+The [test](../tests/abci_state/observer.rs) checks Go build metadata for
+the v0.38.27 module and checksum. Metadata is a compatibility check and
+cannot authenticate a binary. The engine starts with a fresh temporary
+home and cleared environment (except SystemRoot on Windows). RPC and
+peer exchange are disabled. P2P and ABCI bind to loopback. Use a trusted
+host. Keep the compact app_state bytes in the [genesis fixture](../tests/abci_state/observer_genesis.json)
+unchanged. All five validator keys there are public, with equal power.
+
+The test checks the engine log for completed handshake at height zero
+with the local DHAS hash and confirmation of non-validator status.
+It then terminates the child, waits for it and removes the temporary
+home including generated observer keys. No network of validators, block
+production, consensus finality or restart is exercised.
+
+## Five isolated validator handshakes
+
+With the same trusted executable and Go environment as above, run
+
+```
+cargo test --locked --offline --test abci_state validator_lab_ -- --include-ignored --nocapture
+```
+
+The [validator lab](../tests/abci_state/validators.rs) creates five new
+homes under one disposable directory. CometBFT init generates the keys.
+Rust reads only public show-validator output, checks its fixed encoding
+and uses the existing machine to validate membership and compute DHAS.
+Each home receives the same compact genesis with five equal votes.
+The synthetic slot pins are unchanged. Fresh validator keys change the
+genesis AppHash between runs. Within a run all five hashes must agree.
+
+Each engine starts separately with a dedicated checkpoint and no peers.
+The harness checks the completed height-zero handshake and validator
+role before stopping that engine and starting the next one. This tests
+membership and startup only. There is no voting quorum or block production.
+Never reuse the generated homes or share key files.
+
+## Five validators producing empty blocks on loopback
+
+Use the same trusted executable and Go environment. Run only the network test.
+
+```
+cargo test --locked --offline --test abci_state network_progress -- --ignored --nocapture
+```
+
+The [network test](../tests/abci_state/network.rs) starts five engines at
+once with fresh keys, one shared genesis and separate Rust sessions and
+checkpoints. Each engine has four pinned P2P peers on IPv4 loopback.
+RPC and peer exchange are disabled. The network harness allows 35 seconds
+per socket operation for idle ABCI channels during block sync. It checks
+for progress within 30 seconds after launch.
+
+Every engine must report validator status and committed height two.
+At that height all five DHAC files must agree on a nonzero block hash
+and match the DHAS bytes and AppHash computed by executing two empty
+blocks in memory. After stopping the engines, the test reopens every
+checkpoint against that common head. Missing the height-two observation
+window or advancing beyond it before shutdown fails the test. The test
+uses a 1.5-second commit interval. Hashes vary between runs.
+
+This is a local integration test on one machine. It does not independently
+verify commit signatures, restart the engines, submit transactions, or
+exercise failover, live workload activation or payments.
+
+## Signed synthetic replacement through one engine
+
+With the same Go and DH_COMETBFT settings, run
+
+```
+cargo test --locked --offline --test abci_state network_signed_replacement -- --ignored --nocapture
+```
+
+The signed scenarios enable a temporary unauthenticated RPC endpoint on
+node0 at 127.0.0.1 with an ephemeral port. Use a trusted host and synthetic
+data only. The commit interval is four seconds. After node0 reports height
+one, the test sends two broadcast_tx_sync requests to that node. The
+first changes one signature byte and must return code 1. The second
+carries the original owner, current and successor signatures and must
+return code 0. Both responses must match the pinned compact JSON format,
+including the SHA-256 digest of the submitted bytes.
+
+The replacement is valid only at height two. The same checkpoint checks
+as the empty-block test now use a reference execution with X replaced
+at replica epoch two under the successor authority and Y unchanged.
+All five durable states must match and reopen after engine shutdown.
+A late submission or missed checkpoint window fails the test. This
+exercises a synthetic control transition only. No workload is copied,
+no real grants are issued and no production keys are used.
+
+## Signed cancellation with one validator offline
+
+Use the same trusted local environment. Run only the fault scenario.
+
+```
+cargo test --locked --offline --test abci_state network_one_offline_cancel -- --ignored --nocapture
+```
+
+The test waits for all five engines to commit the same first block and
+checks the five application checkpoints against the empty first state.
+It kills only its own node4 process, waits for exit and checks that its
+checkpoint still matches. All five voting powers remain in the genesis
+set. Only after exit does node0 receive the signed cancellation for Y
+through loopback RPC. The operation is valid only at height two.
+
+The four remaining validators must commit the same second block. Their
+durable bytes must match reference execution with Y cancelled at
+authorization epoch two, replica epoch one and X still open. After
+shutdown the test reopens those four checkpoints at height two and
+node4's at its recorded first head. The four-second commit interval
+leaves a finite window for stopping node4 and submitting the operation.
+
+This tests a single engine process failure on one host. It does not
+test loss of quorum, validator restart, catch-up or physical host loss.
+
+## Two engines offline and bounded loss of progress
+
+Use the same trusted local environment. Run only the quorum-loss test.
+
+```
+cargo test --locked --offline --test abci_state network_quorum_loss -- --ignored --nocapture
+```
+
+All five validators must first agree on the block and exact durable state
+at height one. The harness stops node4 and node3, waits for both exits
+and checks their checkpoints. The original validator set still has five
+equal votes. Node0 must admit the signed height-two cancellation of Y
+through its loopback RPC endpoint.
+
+For 12 seconds after admission, the test samples the three surviving
+engines, their ABCI server threads and the durable checkpoints. Each
+engine must log a signed vote at height two. The test enables consensus
+debug logging for this scenario. A vote can be nil and does not imply
+approval of the transaction. No engine may report committing height two.
+The three checkpoints must still match the original block, AppHash and
+canonical state. After shutdown all five files must reopen at height one
+with Y open. Admission alone must never publish a cancellation.
+
+This is a bounded observation on one host. It does not independently
+verify the vote signatures or exercise recovery after quorum returns.
+
+## Restart one engine and restore quorum
+
+Run with the same trusted executable and Go environment.
+
+```
+cargo test --locked --offline --test abci_state network_restore_quorum -- --ignored --nocapture
+```
+
+The lab server's resume entry point requires a nonzero head supplied
+independently of the file being opened. It takes the existing writer
+lock and verifies the checkpoint against the pinned validators, slots,
+height, block and AppHash before binding a new loopback listener. A
+failed reopen never falls back to creating a fresh checkpoint.
+
+After all five nodes commit height one, stop node4 and node3. Once the
+three survivors log votes at height two with unchanged durable state,
+join node3's previous ABCI worker. Resume from the common first head,
+change only the ABCI address in the temporary configuration, and start
+CometBFT with the same home, keys, signing state, database and P2P port.
+Require the new handshake to report height one and its expected AppHash.
+
+After node0 reports a second commit, submit a fresh cancellation for Y
+valid only at height three. All four active nodes must agree on block
+three and reopen with the expected state. Node4 stays at height one.
+This covers aligned restart and resumed execution on one machine.
+It does not test preservation of pending mempool entries, catch-up of
+node4 or integration into the production node.
+ -count=1
+```
+
 ### Resume directly from stopped databases
 
 ```text
