@@ -722,3 +722,79 @@ fn managed_crash_five_interruption_is_terminal_and_reopens_only_at_three() {
     let mut resumed = Session::resume_lab(recovered).unwrap();
     assert!(resumed.finalize_block(3, &third.block, &[]).is_err());
 }
+
+#[test]
+fn managed_crash_replace_publishes_once_and_rejects_old_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fifth");
+    let tx = replacement();
+    let mut app = Session::validator_lab(create(&root), Some(&tx)).unwrap();
+    assert!(app.interrupt_replacement_commit().is_err());
+    let (first_rx, release) = app.pause_first_commit().unwrap();
+    let (published, finish) = app.interrupt_replacement_commit().unwrap();
+    assert!(app.report_second_commit().is_err());
+    assert!(app.interrupt_replacement_commit().is_err());
+    assert!(app.enable_offline_proof().is_err());
+    init(&mut app).unwrap();
+    app.finalize_block(1, &[1; 32], &[]).unwrap();
+    release.send(()).unwrap();
+    app.commit().unwrap();
+    let first = first_rx.try_recv().unwrap();
+    let result = app.finalize_block(2, &[2; 32], &[&tx]).unwrap();
+    assert_eq!(result.codes, [0]);
+    assert!(published.try_recv().is_err());
+    drop(finish);
+    assert_eq!(app.commit(), Err(Error::Order));
+    let second = published.try_recv().unwrap();
+    assert_eq!(
+        second,
+        Head {
+            height: 2,
+            block: [2; 32],
+            app_hash: result.app_hash
+        }
+    );
+    assert_eq!(app.commit(), Err(Error::Halted));
+    drop(app);
+    let open = |head| Store::reopen(&root, &validators(), &[(pins(X), LABELS)], head);
+    assert!(open(first).is_err());
+    let store = open(second).unwrap();
+    let slot = store.view().slot(&X).unwrap();
+    assert_eq!(slot.authority, pins(X).next);
+    assert_eq!(slot.replica_epoch, 2);
+    let mut cancel = request(X, 9);
+    cancel.first = 1;
+    let stale = signed(cancel);
+    let mut control = create(&dir.path().join("control"));
+    for height in 1..=2 {
+        control = control.commit(height, [height as u8; 32], &[]).unwrap().0;
+    }
+    for candidate in [&tx, &stale] {
+        assert!(control.view().accepts_proposal(3, &[candidate]));
+        assert!(!store.view().accepts_proposal(3, &[candidate]));
+    }
+    let mut resumed = Session::resume_after_replacement(store).unwrap();
+    assert!(resumed.finalize_block(2, &[2; 32], &[&tx]).is_err());
+    drop(resumed);
+    let mut resumed = Session::resume_after_replacement(open(second).unwrap()).unwrap();
+    let next = resumed.finalize_block(3, &[3; 32], &[]).unwrap();
+    resumed.commit().unwrap();
+    drop(resumed);
+    let third = open(Head {
+        height: 3,
+        block: [3; 32],
+        app_hash: next.app_hash,
+    })
+    .unwrap();
+    assert_eq!(third.view().slot(&X), Some(slot));
+}
+
+#[test]
+fn managed_crash_replace_rejects_an_existing_second_commit_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let tx = replacement();
+    let mut app = Session::validator_lab(create(&dir.path().join("report")), Some(&tx)).unwrap();
+    let _pause = app.pause_first_commit().unwrap();
+    let _report = app.report_second_commit().unwrap();
+    assert!(app.interrupt_replacement_commit().is_err());
+}

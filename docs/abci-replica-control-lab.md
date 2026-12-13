@@ -1098,7 +1098,7 @@ Run `cargo test --locked --offline --test abci_state server_tests`.
 ## Node-managed five-validator lab
 
 ```text
-demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | (--anchor-rejoin-replace | --restart-five | --crash-five) replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
+demo-dhax-checkpoint abci-validator-lab <pins.txt> <labels.txt> <absolute-cometbft-path> <executable-sha256> [replacement.dhax | (--prove-replace | --prove-offline-replace | --prove-replay-replace | --prove-rejoin-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> | (--anchor-rejoin-replace | --restart-five | --crash-five | --crash-replace) replacement.dhax <absolute-dhre-export> <helper-sha256> <new-absolute-anchor-dir> | --catch-up-replace replacement.dhax cancellation-probe.dhax | --checked-rejoin replacement.dhax cancellation-probe.dhax <absolute-dhre-export> <helper-sha256> | (--cancel | --offline-cancel | --catch-up-cancel) cancellation.dhax [probe.dhax]]
 ```
 
 This opt-in experiment creates five temporary engine homes on one trusted
@@ -1406,6 +1406,30 @@ during the replacement itself.
 cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_crash_five
 ```
 
+### Interrupt the signed replacement before the Commit reply
+
+Use `--crash-replace` with the same arguments as `--restart-five` and
+a fresh anchor directory. All five validators participate from genesis.
+The supervisor records node4's first head and releases it. Once node4's
+application verifies the durable replacement at height two, it withholds
+the Commit reply until the supervisor kills and reaps its CometBFT process.
+
+All five application stores must agree on the replacement and reject
+its replay. Four engines must be aligned. The fifth must retain the
+matching FinalizeBlock result with its engine state still at height
+one. The supervisor verifies the first head using block two before
+restarting all five engines. The applications allow only an empty third
+block. The five stores must converge with the successor authority and
+replica epoch unchanged before block three can authenticate the second
+head and advance the anchor. The reported height is two.
+
+This exercises a lost acknowledgement with a live supervisor on one
+machine. It neither activates a replica nor simulates power loss.
+
+```text
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_crash_replace
+```
+
 In the fully online modes, after all five engines report the target commit,
 the supervisor stops
 and waits for the processes. Each server verifies its durable head. All
@@ -1434,7 +1458,7 @@ cargo test --locked --offline --test abci_auth --test abci_state -- --include-ig
 For the combined validator suite:
 
 ```text
-cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin managed_rejoin_proof managed_anchor managed_restart_five managed_crash_five
+cargo test --locked --offline --test abci_auth --test abci_state -- --include-ignored --test-threads=1 managed_validators managed_replacement managed_cancel managed_offline managed_catch_up managed_rejoin_replace managed_four_proof managed_verified_replay managed_aligned_rejoin managed_rejoin_proof managed_anchor managed_restart_five managed_crash_five managed_crash_replace
 ```
 
 ## Node-managed observer at genesis

@@ -43,13 +43,13 @@ struct Lab {
     pause: Option<(Sender<Head>, Receiver<()>)>,
     report: Option<Sender<Head>>,
     successor: bool,
-    resumed: bool,
+    resumed: Option<u64>,
 }
 
 impl Lab {
     fn target(&self) -> u64 {
-        if self.resumed {
-            4
+        if let Some(height) = self.resumed {
+            height
         } else if self.successor {
             3
         } else if self.operation.is_some() {
@@ -59,8 +59,12 @@ impl Lab {
         }
     }
     fn block(&self, h: i64) -> Result<Option<&[u8]>, Error> {
-        if self.resumed {
-            return if h == 4 { Ok(None) } else { Err(Error::Block) };
+        if let Some(height) = self.resumed {
+            return if h == height as i64 {
+                Ok(None)
+            } else {
+                Err(Error::Block)
+            };
         }
         match h {
             1 => Ok(None),
@@ -77,7 +81,7 @@ pub struct Session<'a> {
     phase: Phase,
     expected: Option<Head>,
     rejoin_report: Option<Sender<Head>>,
-    interrupt_third: Option<(Sender<Head>, Receiver<()>)>,
+    interrupt_at: Option<(u64, Sender<Head>, Receiver<()>)>,
     lab: Option<Lab>,
 }
 
@@ -95,7 +99,7 @@ impl<'a> Session<'a> {
             phase,
             expected: None,
             rejoin_report: None,
-            interrupt_third: None,
+            interrupt_at: None,
             lab: None,
         }
     }
@@ -114,14 +118,22 @@ impl<'a> Session<'a> {
             pause: None,
             report: None,
             successor: false,
-            resumed: false,
+            resumed: None,
         });
         Ok(app)
     }
 
     /// One empty block after a full laboratory restart at height three.
     pub fn resume_lab(store: Store<'a>) -> Result<Self, Error> {
-        if store.verified_head().map_err(|_| Error::Storage)?.height != 3 {
+        Self::resume_empty(store, 3)
+    }
+
+    pub fn resume_after_replacement(store: Store<'a>) -> Result<Self, Error> {
+        Self::resume_empty(store, 2)
+    }
+
+    fn resume_empty(store: Store<'a>, prior: u64) -> Result<Self, Error> {
+        if store.verified_head().map_err(|_| Error::Storage)?.height != prior {
             return Err(Error::Order);
         }
         let mut app = Self::new(store);
@@ -130,7 +142,7 @@ impl<'a> Session<'a> {
             pause: None,
             report: None,
             successor: false,
-            resumed: true,
+            resumed: Some(prior + 1),
         });
         Ok(app)
     }
@@ -154,7 +166,10 @@ impl<'a> Session<'a> {
     /// One notification from each online application after block two is durable.
     pub fn report_second_commit(&mut self) -> Result<Receiver<Head>, Error> {
         let lab = self.lab.as_mut().ok_or(Error::Order)?;
-        if lab.operation.is_none() || lab.report.is_some() || !matches!(self.phase, Phase::NeedInit)
+        if self.interrupt_at.is_some()
+            || lab.operation.is_none()
+            || lab.report.is_some()
+            || !matches!(self.phase, Phase::NeedInit)
         {
             return Err(Error::Order);
         }
@@ -210,7 +225,7 @@ impl<'a> Session<'a> {
     /// Only the returning lab validator can lose its height-three Commit reply.
     pub fn interrupt_third_commit(&mut self) -> Result<(Receiver<Head>, Sender<()>), Error> {
         if self.rejoin_report.is_none()
-            || self.interrupt_third.is_some()
+            || self.interrupt_at.is_some()
             || self.durable.height != 1
             || !matches!(self.phase, Phase::Ready)
         {
@@ -218,7 +233,29 @@ impl<'a> Session<'a> {
         }
         let (notify, published) = channel();
         let (stop, wait) = channel();
-        self.interrupt_third = Some((notify, wait));
+        self.interrupt_at = Some((3, notify, wait));
+        Ok((published, stop))
+    }
+
+    pub fn interrupt_replacement_commit(&mut self) -> Result<(Receiver<Head>, Sender<()>), Error> {
+        let lab = self.lab.as_ref().ok_or(Error::Order)?;
+        if self.interrupt_at.is_some()
+            || !matches!(self.phase, Phase::NeedInit)
+            || lab.pause.is_none()
+            || lab.report.is_some()
+            || lab.target() != 2
+            || !matches!(
+                wire::decode(lab.operation.as_deref().ok_or(Error::Order)?)
+                    .map_err(|_| Error::Block)?
+                    .action,
+                wire::Action::Replace { .. }
+            )
+        {
+            return Err(Error::Order);
+        }
+        let (notify, published) = channel();
+        let (stop, wait) = channel();
+        self.interrupt_at = Some((2, notify, wait));
         Ok((published, stop))
     }
 
@@ -356,7 +393,7 @@ impl<'a> Session<'a> {
                 pause: None,
                 report: Some(report),
                 successor: true,
-                resumed: false,
+                resumed: None,
             });
         }
         if self.durable.height == 2 {
@@ -364,8 +401,12 @@ impl<'a> Session<'a> {
                 send.send(self.durable).map_err(|_| Error::Order)?;
             }
         }
-        if self.durable.height == 3 {
-            if let Some((notify, wait)) = self.interrupt_third.take() {
+        if self
+            .interrupt_at
+            .as_ref()
+            .is_some_and(|(height, _, _)| *height == self.durable.height)
+        {
+            if let Some((_, notify, wait)) = self.interrupt_at.take() {
                 let head = self.store.verified_head().map_err(|_| Error::Storage)?;
                 if head != self.durable {
                     return Err(Error::Storage);

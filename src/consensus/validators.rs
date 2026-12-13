@@ -88,6 +88,7 @@ pub(super) enum ProofMode {
     AnchoredRejoin(PathBuf),
     Restart(PathBuf),
     Crash(PathBuf),
+    CrashReplace(PathBuf),
 }
 pub(super) enum Plan {
     Empty,
@@ -122,7 +123,8 @@ impl Plan {
                     ProofMode::Rejoin
                     | ProofMode::AnchoredRejoin(_)
                     | ProofMode::Restart(_)
-                    | ProofMode::Crash(_),
+                    | ProofMode::Crash(_)
+                    | ProofMode::CrashReplace(_),
                 helper,
                 digest,
                 ..
@@ -229,7 +231,11 @@ pub(super) fn run(
 ) -> Result<Head, &'static str> {
     plan.check(&pins, labels)?;
     if let Plan::ProveReplace {
-        mode: ProofMode::AnchoredRejoin(path) | ProofMode::Restart(path) | ProofMode::Crash(path),
+        mode:
+            ProofMode::AnchoredRejoin(path)
+            | ProofMode::Restart(path)
+            | ProofMode::Crash(path)
+            | ProofMode::CrashReplace(path),
         ..
     } = plan
     {
@@ -294,13 +300,22 @@ fn network(
             ..
         }
     );
+    let crash_replace = matches!(
+        plan,
+        Plan::ProveReplace {
+            mode: ProofMode::CrashReplace(_),
+            ..
+        }
+    );
     let check_engine = |home: &Path, prior: Head, app: Head| -> io::Result<()> {
         if let Some((helper, sha)) = plan.exporter() {
             verify(helper, *sha).map_err(|_| fail())?;
             let engine =
                 super::restart::export(helper, &home.join("data"), chain.as_bytes(), prior)
                     .map_err(|_| fail())?;
-            if crash && home == homes[4] && app.height == 3 {
+            if home == homes[4]
+                && ((crash && app.height == 3) || (crash_replace && app.height == 2))
+            {
                 if !matches!(
                     super::restart::decide(app, prior, app, engine),
                     Ok(super::restart::Decision::Saved)
@@ -407,7 +422,7 @@ fn network(
     };
     let second_hash = reference.app_hash();
     let proof = matches!(plan, Plan::ProveReplace { .. });
-    let target = if proof {
+    let target = if proof && !crash_replace {
         let before = reference.slot(&slot);
         reference.execute(3, &[]).map_err(|_| fail())?;
         if reference.slot(&slot) != before {
@@ -417,6 +432,7 @@ fn network(
     } else {
         target
     };
+    let mut replacement_fault = None;
     let mut pauses = Vec::new();
     let mut servers = Vec::new();
     let mut configs = Vec::new();
@@ -429,7 +445,12 @@ fn network(
             plan.operation()
         };
         let mut app = Session::validator_lab(store, operation).map_err(|_| fail())?;
-        if proof && !offline {
+        if crash_replace && i == 4 {
+            let first = app.pause_first_commit().map_err(|_| fail())?;
+            let fault = app.interrupt_replacement_commit().map_err(|_| fail())?;
+            replacement_fault = Some((first, fault));
+        }
+        if proof && !offline && !crash_replace {
             reports.push(app.enable_replacement_proof().map_err(|_| fail())?);
         }
         if offline && i < 4 {
@@ -491,6 +512,33 @@ timeout_commit = "{interval}"
             workers.push(scope.spawn(move || server.serve_validator_lab(cancel)));
         }
         let deadline = Instant::now() + Duration::from_secs(if rejoin { 65 } else { 45 });
+        let mut interrupted = None;
+        if let Some(((first_rx, release), (published, finish))) = replacement_fault {
+            let first = first_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| fail())?;
+            if first.height != 1 || first.app_hash != first_hash {
+                return Err(fail());
+            }
+            checked_prior = Some(first);
+            release.send(()).map_err(|_| fail())?;
+            let durable = published
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| fail())?;
+            if durable.height != 2 || durable.app_hash != second_hash {
+                return Err(fail());
+            }
+            let mut fifth = nodes.pop().ok_or_else(fail)?;
+            fifth.0.kill()?;
+            fifth.0.wait()?;
+            drop(fifth);
+            finish.send(()).map_err(|_| fail())?;
+            let result = workers.pop().ok_or_else(fail)?.join().map_err(|_| fail())?;
+            if result.is_ok() || committed(&homes[4], "height=2")? {
+                return Err(fail());
+            }
+            interrupted = Some(durable);
+        }
         let stopped = if offline {
             let mut first = None;
             for (published, _) in &pauses {
@@ -543,7 +591,6 @@ timeout_commit = "{interval}"
             }
             thread::sleep(Duration::from_millis(40));
         }
-        let mut interrupted = None;
         if rejoin {
             let first = stopped.ok_or_else(fail)?;
             let mut agreed = None;
@@ -684,7 +731,7 @@ timeout_commit = "{interval}"
             return Err(fail());
         }
     }
-    if let Some(second) = rejoin_second {
+    if let Some(second) = rejoin_second.or(checked_prior.filter(|_| crash_replace)) {
         for home in &homes {
             check_engine(home, second, head)?;
         }
@@ -699,34 +746,46 @@ timeout_commit = "{interval}"
     } = plan
     {
         let participants = if offline_proof { 4 } else { 5 };
-        if head.height != 3
-            || reports.len() != (if rejoin_proof { 1 } else { participants })
+        if head.height != (if crash_replace { 2 } else { 3 })
+            || reports.len()
+                != (if crash_replace {
+                    0
+                } else if rejoin_proof {
+                    1
+                } else {
+                    participants
+                })
             || stopped.is_some() != offline_proof
         {
             return Err(fail());
         }
-        let mut common = rejoin_second;
+        let mut common = rejoin_second.or(checked_prior.filter(|_| crash_replace));
         for rx in reports {
             let h = rx.try_recv().map_err(|_| fail())?;
             if h.height != 2 || h.app_hash != second_hash || *common.get_or_insert(h) != h {
                 return Err(fail());
             }
         }
-        let second = common.ok_or_else(fail)?;
+        let prior = common.ok_or_else(fail)?;
         verify(helper, *digest).map_err(|_| fail())?;
         verify_stopped_heads(
             helper,
             &homes[..participants],
             chain,
             &keys,
-            second,
+            prior,
             head,
             mode,
         )?;
-        if matches!(mode, ProofMode::Restart(_) | ProofMode::Crash(_)) {
+        if matches!(
+            mode,
+            ProofMode::Restart(_) | ProofMode::Crash(_) | ProofMode::CrashReplace(_)
+        ) {
             verify(exe, engine_digest).map_err(|_| fail())?;
             let before = reference.slot(&slot);
-            reference.execute(4, &[]).map_err(|_| fail())?;
+            reference
+                .execute(head.height + 1, &[])
+                .map_err(|_| fail())?;
             if reference.slot(&slot) != before {
                 return Err(fail());
             }
@@ -750,7 +809,12 @@ timeout_commit = "{interval}"
                 }
                 let store = Store::reopen(&home.join("lab"), &keys, &entries, head)?;
                 let server = Server::bind(
-                    Session::resume_lab(store).map_err(|_| fail())?,
+                    (if crash_replace {
+                        Session::resume_after_replacement(store)
+                    } else {
+                        Session::resume_lab(store)
+                    })
+                    .map_err(|_| fail())?,
                     entries.clone(),
                 )?;
                 let path = home.join("config/config.toml");
@@ -781,9 +845,9 @@ timeout_commit = "{interval}"
                     .arg(hex(key))
                     .arg(home.join("data"))
                     .arg(chain)
-                    .arg(second.height.to_string())
-                    .arg(hex(second.block))
-                    .arg(hex(second.app_hash))
+                    .arg(prior.height.to_string())
+                    .arg(hex(prior.block))
+                    .arg(hex(prior.app_hash))
                     .args(keys.map(hex))
                     .arg(hex(head.block))
                     .arg(head.height.to_string());
@@ -799,19 +863,28 @@ timeout_commit = "{interval}"
                     return Err(fail());
                 }
             }
-            let fourth = restart_all(exe, &homes, resumed)?;
-            if fourth.height != 4 || fourth.app_hash != reference.app_hash() {
+            let next_head = restart_all(
+                exe,
+                &homes,
+                resumed,
+                if crash_replace {
+                    "height=3"
+                } else {
+                    "height=4"
+                },
+            )?;
+            if next_head.height != head.height + 1 || next_head.app_hash != reference.app_hash() {
                 return Err(fail());
             }
             for home in &homes {
-                check_engine(home, head, fourth)?;
-                let reopened = Store::reopen(&home.join("lab"), &keys, &entries, fourth)?;
-                if reopened.verified_head()? != fourth || reopened.view().slot(&slot) != before {
+                check_engine(home, head, next_head)?;
+                let reopened = Store::reopen(&home.join("lab"), &keys, &entries, next_head)?;
+                if reopened.verified_head()? != next_head || reopened.view().slot(&slot) != before {
                     return Err(fail());
                 }
             }
             verify(helper, *digest).map_err(|_| fail())?;
-            verify_stopped_heads(helper, &homes, chain, &keys, head, fourth, mode)?;
+            verify_stopped_heads(helper, &homes, chain, &keys, head, next_head, mode)?;
             return Ok(head);
         }
         // Only after every stopped blockstore passed verification. Replay
@@ -828,17 +901,17 @@ timeout_commit = "{interval}"
             if store.verified_head()? != first || store.view().slot(&slot) != first_slot {
                 return Err(fail());
             }
-            let mut app = Session::pinned(store, second).map_err(|_| fail())?;
+            let mut app = Session::pinned(store, prior).map_err(|_| fail())?;
             let result = app
-                .finalize_block(2, &second.block, &[bytes])
+                .finalize_block(2, &prior.block, &[bytes])
                 .map_err(|_| fail())?;
-            if result.codes != [0] || result.app_hash != second.app_hash {
+            if result.codes != [0] || result.app_hash != prior.app_hash {
                 return Err(fail());
             }
             app.commit().map_err(|_| fail())?;
             drop(app);
-            let restored = Store::reopen(&path, &keys, &entries, second)?;
-            if restored.verified_head()? != second
+            let restored = Store::reopen(&path, &keys, &entries, prior)?;
+            if restored.verified_head()? != prior
                 || restored.view().slot(&slot) != reference.slot(&slot)
                 || restored.view().accepts_proposal(3, &[bytes])
             {
@@ -846,7 +919,7 @@ timeout_commit = "{interval}"
             }
         }
         // Report the authenticated replacement, never the unproven successor state.
-        return Ok(second);
+        return Ok(prior);
     }
     Ok(head)
 }
@@ -912,8 +985,10 @@ fn verify_stopped_heads(
         }
         agreed = Some(roster.to_owned());
     }
-    if let ProofMode::AnchoredRejoin(path) | ProofMode::Restart(path) | ProofMode::Crash(path) =
-        proof
+    if let ProofMode::AnchoredRejoin(path)
+    | ProofMode::Restart(path)
+    | ProofMode::Crash(path)
+    | ProofMode::CrashReplace(path) = proof
     {
         // Only publish after every store agreed. Reopen in fresh processes,
         // including the returning validator, before reporting success.
@@ -923,6 +998,8 @@ fn verify_stopped_heads(
         let roster = agreed.ok_or_else(fail)?;
         let saved = format!("DHASAVE1 {fields} validators={roster}\n");
         let action = match (proof, second.height) {
+            (ProofMode::CrashReplace(_), 1) => "--init-tip-anchor",
+            (ProofMode::CrashReplace(_), 2) => "--advance-tip-anchor",
             (_, 2) => "--init-tip-anchor",
             (ProofMode::Restart(_) | ProofMode::Crash(_), 3) => "--advance-tip-anchor",
             _ => return Err(fail()),
@@ -940,7 +1017,12 @@ fn verify_stopped_heads(
     Ok(())
 }
 
-fn restart_all(exe: &Path, homes: &[PathBuf; 5], servers: Vec<Server<'_>>) -> io::Result<Head> {
+fn restart_all(
+    exe: &Path,
+    homes: &[PathBuf; 5],
+    servers: Vec<Server<'_>>,
+    target: &str,
+) -> io::Result<Head> {
     if servers.len() != 5 {
         return Err(fail());
     }
@@ -965,7 +1047,7 @@ fn restart_all(exe: &Path, homes: &[PathBuf; 5], servers: Vec<Server<'_>>) -> io
                 if node.0.try_wait()?.is_some() {
                     return Err(fail());
                 }
-                done &= committed(home, "height=4")?;
+                done &= committed(home, target)?;
             }
             if done {
                 break;
