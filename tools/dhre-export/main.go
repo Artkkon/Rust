@@ -1,5 +1,5 @@
 // Command dhre-export reads two stopped, trusted CometBFT v0.38.27
-// GoLevelDB stores. Only a DHRE1 summary goes to stdout.
+// GoLevelDB stores. The separate verify-head mode only reads blockstore.db.
 package main
 
 import (
@@ -159,6 +159,17 @@ func export(data, chain string, prior ...string) (string, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--verify-head" {
+		out, err := verifyHead(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "head verification failed")
+			os.Exit(1)
+		}
+		if _, err := os.Stdout.WriteString(out); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 3 && len(os.Args) != 5 {
 		fmt.Fprintln(os.Stderr, "usage: dhre-export <stopped-data-directory> <expected-chain-id> [prior-block prior-apphash]")
 		os.Exit(2)

@@ -700,6 +700,39 @@ engines and checks each export against independently reopened DHAC state.
 cargo test --locked --offline --test abci_state network_engine_summary -- --ignored --nocapture
 ```
 
+### Verify one historical head with a fixed validator set
+
+Build the helper as above. This separate mode reads only the stopped
+lab blockstore. Provide the expected chain ID, positive decimal height H,
+block hash and AppHash at H, and five distinct trusted Ed25519 public keys.
+Use 64 hex digits for each hash and key. Use the original validator keys,
+not replica labels, peer IDs or keys from the database under inspection.
+
+```text
+dhre-export --verify-head DATA CHAIN H BLOCK APP KEY0 KEY1 KEY2 KEY3 KEY4
+```
+
+All five validators must have unit voting power. Key order is immaterial.
+The helper checks the header hash at H+1, the link to BLOCK, APP in that
+header, both validator hashes, and the seen commit for the complete H+1
+block ID using CometBFT v0.38.27 VerifyCommit. At least four validators
+must sign that block. Every present signature must verify. Missing or
+pruned H+1 metadata or seen commit fails closed, even if the state store
+reports H as committed. A two-block run can therefore authenticate height
+one only. To check a replacement executed at height two, a lab must also
+produce a signed third block.
+
+Success emits one DHHEAD1 line. Errors emit no report. This is a historical
+quorum check under an externally trusted static set. It does not establish
+freshness, validate a changing roster of validators, prove an individual
+slot without a separate state check, or authorize writer activation.
+Keep the database local and trusted as a file format. No remote database
+ingestion is supported. The DHRE1 recovery path does not consume DHHEAD1.
+
+```text
+go -C tools/dhre-export test -mod=readonly -run TestVerifyHead -count=1
+```
+
 ### Resume directly from stopped databases
 
 ```text
