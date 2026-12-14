@@ -1,0 +1,131 @@
+"""One bounded round of independent authenticated probes using dh_observer_lab."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
+import ipaddress
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def endpoint(value, *, local=False):
+    host, _, port = value.partition(":")
+    try:
+        ip = ipaddress.IPv4Address(host)
+        if port.isascii() and port.isdigit() and 0 < int(port) < 65536:
+            if ip == ipaddress.IPv4Address("127.0.0.1"):
+                return f"{ip}:{int(port)}"
+            if not local and any(ip in ipaddress.ip_network(net) for net in
+                                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+                return f"{ip}:{int(port)}"
+    except ValueError:
+        pass
+    raise ValueError("expected an explicit private IPv4 address and TCP port")
+
+
+def seconds(end):
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("deadline expired")
+    return left
+
+
+def probe(exe, client, slot, addr, end):
+    try:
+        result = subprocess.run(
+            [exe, "probe", client, str(slot), addr], stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=seconds(end),
+        )
+        expected = f"PASS client authenticated observer {slot}".encode()
+        if result.returncode or result.stdout.strip() != expected:
+            return "UNCONFIRMED"
+        return "OK" if time.monotonic() <= end else "TIMEOUT"
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return "TIMEOUT"
+
+
+def ready(child):
+    line = child.stdout.readline(128).decode("ascii").strip()
+    if not line.startswith("READY "):
+        raise RuntimeError("local observer failed before READY")
+    return endpoint(line[6:], local=True)
+
+
+def run_round(exe, base, remote, offline=()):
+    children = {}
+    addresses = {}
+    client = base / "node5"
+    if not client.is_dir():
+        raise ValueError("missing node5 client directory")
+    pool = ThreadPoolExecutor(max_workers=5)
+    try:
+        setup_end = time.monotonic() + 25
+        for slot in range(5):
+            if slot in offline:
+                continue
+            if slot == 0:
+                addresses[slot] = endpoint(remote)
+                continue
+            children[slot] = subprocess.Popen(
+                [exe, "serve-once", base / f"node{slot}", "127.0.0.1:0"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        startup = {slot: pool.submit(ready, child) for slot, child in children.items()}
+        for slot, future in startup.items():
+            addresses[slot] = future.result(timeout=seconds(setup_end))
+        if len(set(addresses.values())) != len(addresses):
+            raise RuntimeError("duplicate endpoint")
+        end = time.monotonic() + 20
+        jobs = {slot: pool.submit(probe, exe, client, slot, addr, end)
+                for slot, addr in addresses.items()}
+        wait(jobs.values(), timeout=seconds(end))
+        statuses = ["OFFLINE"] * 5
+        for slot, job in jobs.items():
+            statuses[slot] = job.result() if job.done() else "TIMEOUT"
+        for slot, child in children.items():
+            if statuses[slot] != "OK":
+                continue
+            try:
+                code = child.wait(timeout=seconds(end))
+                expected = f"PASS observer {slot} authenticated client".encode()
+                if code or child.stdout.read(128).strip() != expected:
+                    statuses[slot] = "UNCONFIRMED"
+            except (TimeoutError, subprocess.TimeoutExpired):
+                statuses[slot] = "TIMEOUT"
+        return statuses
+    finally:
+        # A failed startup or probe must leave no local listener behind.
+        for child in children.values():
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+        pool.shutdown(wait=True, cancel_futures=True)
+        for child in children.values():
+            child.stdout.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("base", type=Path)
+    parser.add_argument("observer0", help="Ubuntu private IPv4:port")
+    parser.add_argument("--offline", nargs="+", type=int, choices=range(5), default=[])
+    args = parser.parse_args()
+    if len(set(args.offline)) != len(args.offline):
+        parser.error("duplicate offline slot")
+    try:
+        statuses = run_round(args.binary.resolve(strict=True), args.base.resolve(strict=True),
+                             endpoint(args.observer0), args.offline)
+    except (OSError, ValueError, RuntimeError, FutureTimeout) as error:
+        print(f"Setup failed: {error}", file=sys.stderr)
+        return 2
+    for slot, status in enumerate(statuses):
+        print(f"slot{slot} {status}")
+    count = statuses.count("OK")
+    label = "PASS" if count == 5 else "DEGRADED" if count == 4 else "FAIL"
+    print(f"{label} authenticated connectivity {count}/5")
+    return 0 if count >= 4 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

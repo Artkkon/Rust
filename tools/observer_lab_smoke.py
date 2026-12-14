@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 
-def main(binary):
+def main(binary, rounds=False):
     exe = str(Path(binary).resolve(strict=True))
 
     def run(*args, expected=0):
@@ -17,7 +17,7 @@ def main(binary):
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
-        homes = [base / f"station{i}" for i in range(6)]
+        homes = [base / f"node{i}" for i in range(6)]
         public = base / "public"
         public.mkdir()
         cards = []
@@ -70,10 +70,45 @@ def main(binary):
             exchange(i, i)
         exchange(0, 1)
         exchange(0, 0)
+        if rounds:
+            # Exercise the actual CLI with a separately started slot 0.
+            runner = Path(__file__).with_name("observer_lan_round.py")
+            for remote, missing, label in [
+                (0, (), "PASS"), (0, (1,), "DEGRADED"), (0, (1, 4), "FAIL"),
+                (2, (), "DEGRADED"), (0, (), "PASS"),
+            ]:
+                with subprocess.Popen(
+                    [exe, "serve-once", homes[remote], "127.0.0.1:0"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, stdin=subprocess.DEVNULL,
+                ) as child:
+                    try:
+                        line = child.stdout.readline().strip()
+                        if not line.startswith("READY 127.0.0.1:"):
+                            raise RuntimeError("standalone observer failed before READY")
+                        args = [sys.executable, runner, exe, base, line.split()[1]]
+                        if missing:
+                            args.extend(["--offline", *map(str, missing)])
+                        check = subprocess.run(args, capture_output=True, text=True, timeout=55)
+                        count = 5 - len(missing) - int(remote != 0)
+                        expected = [f"slot{i} " + ("OFFLINE" if i in missing else
+                                    "UNCONFIRMED" if i == 0 and remote else "OK")
+                                    for i in range(5)]
+                        expected.append(f"{label} authenticated connectivity {count}/5")
+                        if check.returncode != int(count < 4) or check.stdout.splitlines() != expected:
+                            raise RuntimeError(f"unexpected round: {check.stdout} {check.stderr}")
+                        child.communicate(timeout=10)
+                        if child.returncode != int(remote != 0):
+                            raise RuntimeError("unexpected external observer result")
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait()
+            print("PASS simultaneous probes 5/5, 4/5, 3/5, wrong slot, 5/5")
         print("PASS five observers, wrong slot rejected, restart without public files")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: observer_lab_smoke.py PATH_TO_DH_OBSERVER_LAB")
-    main(sys.argv[1])
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--rounds"):
+        raise SystemExit("usage: observer_lab_smoke.py PATH_TO_DH_OBSERVER_LAB [--rounds]")
+    main(sys.argv[1], len(sys.argv) == 3)
