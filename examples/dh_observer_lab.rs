@@ -6,6 +6,8 @@ mod local;
 #[path = "../tests/abci_state/observer_noise.rs"]
 mod noise;
 include!("observer_lab/identity.rs");
+#[path = "observer_lab/snapshot.rs"]
+mod snapshot;
 
 use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -16,7 +18,7 @@ use std::{
 
 const CARD: usize = 4 + 1 + 64 + 64;
 const ROSTER: usize = 6 * CARD;
-const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT";
+const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4";
 const CARD_DOMAIN: &[u8] = b"DecentralHost/ObserverPreflight/card/v1\0";
 const REQUEST: &[u8] = b"DecentralHost/ObserverPreflight/request/v1\0";
 const RESPONSE: &[u8] = b"DecentralHost/ObserverPreflight/response/v1\0";
@@ -201,21 +203,25 @@ fn receive<const N: usize>(stream: &mut TcpStream, deadline: Instant) -> io::Res
     }
     Ok(data)
 }
-fn record(
+fn record<const N: usize>(
     stream: &mut TcpStream,
     session: &mut snow::TransportState,
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
-    let encrypted = receive::<112>(stream, deadline)?;
+    let encrypted = receive::<N>(stream, deadline)?;
     stream.set_read_timeout(Some(
         deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(invalid)?,
     ))?;
     require(stream.read(&mut [0])? == 0 && Instant::now() < deadline)?;
-    noise::open(session, &encrypted, 112).ok_or_else(invalid)
+    noise::open(session, &encrypted, N).ok_or_else(invalid)
 }
-fn serve(st: &Station, addr: SocketAddrV4) -> io::Result<()> {
+fn accept(
+    st: &Station,
+    addr: SocketAddrV4,
+    context: &Key,
+) -> io::Result<(TcpStream, snow::TransportState, Instant)> {
     let i = st.index;
     require(i < CLIENT)?;
     let listener = TcpListener::bind(addr)?;
@@ -241,16 +247,21 @@ fn serve(st: &Station, addr: SocketAddrV4) -> io::Result<()> {
     stream.set_write_timeout(Some(TIME))?;
     let end = Instant::now() + TIME;
     let first = receive(&mut stream, end)?;
-    let (mut session, second) = noise::respond(
+    let (session, second) = noise::respond(
         i as u8,
-        &st.channel_context(),
+        context,
         &first,
         &st.id.transport,
         &st.roster.transport[CLIENT],
     )
     .ok_or_else(invalid)?;
     stream.write_all(&second)?;
-    let request = record(&mut stream, &mut session, end)?;
+    Ok((stream, session, end))
+}
+fn serve(st: &Station, addr: SocketAddrV4) -> io::Result<()> {
+    let i = st.index;
+    let (mut stream, mut session, end) = accept(st, addr, &st.channel_context())?;
+    let request = record::<112>(&mut stream, &mut session, end)?;
     let nonce = st.verify(REQUEST, i, CLIENT, &request)?;
     let response = st.sign(RESPONSE, i, &nonce);
     stream.write_all(&noise::seal(&mut session, &response))?;
@@ -258,25 +269,35 @@ fn serve(st: &Station, addr: SocketAddrV4) -> io::Result<()> {
     println!("PASS observer {i} authenticated client");
     Ok(())
 }
-fn probe(st: &Station, i: usize, addr: SocketAddrV4) -> io::Result<()> {
+fn connect(
+    st: &Station,
+    i: usize,
+    addr: SocketAddrV4,
+    context: &Key,
+    end: Instant,
+) -> io::Result<(TcpStream, snow::TransportState)> {
     require(st.index == CLIENT && i < CLIENT && addr.port() != 0)?;
-    let mut stream = TcpStream::connect_timeout(&addr.into(), TIME)?;
-    stream.set_write_timeout(Some(TIME))?;
-    let end = Instant::now() + TIME;
-    let (state, first) = noise::start(
-        i as u8,
-        &st.channel_context(),
-        &st.id.transport,
-        &st.roster.transport[i],
-    );
+    let left = end
+        .checked_duration_since(Instant::now())
+        .ok_or_else(invalid)?;
+    let mut stream = TcpStream::connect_timeout(&addr.into(), left)?;
+    stream.set_write_timeout(Some(
+        end.checked_duration_since(Instant::now())
+            .ok_or_else(invalid)?,
+    ))?;
+    let (state, first) = noise::start(i as u8, context, &st.id.transport, &st.roster.transport[i]);
     stream.write_all(&first)?;
-    let mut session =
-        noise::finish(state, &receive::<48>(&mut stream, end)?).ok_or_else(invalid)?;
+    let session = noise::finish(state, &receive::<48>(&mut stream, end)?).ok_or_else(invalid)?;
+    Ok((stream, session))
+}
+fn probe(st: &Station, i: usize, addr: SocketAddrV4) -> io::Result<()> {
+    let end = Instant::now() + TIME;
+    let (mut stream, mut session) = connect(st, i, addr, &st.channel_context(), end)?;
     let nonce = random::<32>();
     let request = st.sign(REQUEST, i, &nonce);
     stream.write_all(&noise::seal(&mut session, &request))?;
     stream.shutdown(Shutdown::Write)?;
-    let reply = record(&mut stream, &mut session, end)?;
+    let reply = record::<112>(&mut stream, &mut session, end)?;
     require(st.verify(RESPONSE, i, i, &reply)? == *nonce)?;
     println!("PASS client authenticated observer {i}");
     Ok(())
@@ -307,6 +328,13 @@ fn run(args: &[String]) -> io::Result<()> {
             slot(i)?,
             address(addr)?,
         ),
+        [op, home] if op == "sample" => snapshot::sample(Path::new(home)),
+        [op, home, addr] if op == "observe-once" => {
+            snapshot::serve(Path::new(home), address(addr)?)
+        }
+        [op, home, addrs @ ..] if op == "confirm" && addrs.len() == CLIENT => {
+            snapshot::confirm(Path::new(home), addrs)
+        }
         _ => Err(io::Error::other(USAGE)),
     }
 }

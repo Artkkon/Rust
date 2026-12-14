@@ -1,4 +1,4 @@
-"""One bounded round of independent authenticated probes using dh_observer_lab."""
+"""Run independent connectivity probes or a single signed snapshot round."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 import ipaddress
@@ -51,7 +51,7 @@ def ready(child):
     return endpoint(line[6:], local=True)
 
 
-def run_round(exe, base, remote, offline=()):
+def run_round(exe, base, remote, offline=(), snapshot=False):
     children = {}
     addresses = {}
     client = base / "node5"
@@ -67,7 +67,7 @@ def run_round(exe, base, remote, offline=()):
                 addresses[slot] = endpoint(remote)
                 continue
             children[slot] = subprocess.Popen(
-                [exe, "serve-once", base / f"node{slot}", "127.0.0.1:0"],
+                [exe, "observe-once" if snapshot else "serve-once", base / f"node{slot}", "127.0.0.1:0"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
         startup = {slot: pool.submit(ready, child) for slot, child in children.items()}
@@ -75,6 +75,12 @@ def run_round(exe, base, remote, offline=()):
             addresses[slot] = future.result(timeout=seconds(setup_end))
         if len(set(addresses.values())) != len(addresses):
             raise RuntimeError("duplicate endpoint")
+        if snapshot:
+            # One Rust client owns the challenge, verification and decision.
+            args = [addresses.get(slot, "-") for slot in range(5)]
+            result = subprocess.run([exe, "confirm", client, *args], stdin=subprocess.DEVNULL,
+                                    timeout=30)
+            return result.returncode
         end = time.monotonic() + 20
         jobs = {slot: pool.submit(probe, exe, client, slot, addr, end)
                 for slot, addr in addresses.items()}
@@ -109,14 +115,17 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("base", type=Path)
     parser.add_argument("observer0", help="Ubuntu private IPv4:port")
+    parser.add_argument("--snapshot", action="store_true", help="compare signed replica.lab snapshots")
     parser.add_argument("--offline", nargs="+", type=int, choices=range(5), default=[])
     args = parser.parse_args()
     if len(set(args.offline)) != len(args.offline):
         parser.error("duplicate offline slot")
     try:
         statuses = run_round(args.binary.resolve(strict=True), args.base.resolve(strict=True),
-                             endpoint(args.observer0), args.offline)
-    except (OSError, ValueError, RuntimeError, FutureTimeout) as error:
+                             endpoint(args.observer0), args.offline, args.snapshot)
+        if args.snapshot:
+            return statuses
+    except (OSError, ValueError, RuntimeError, FutureTimeout, subprocess.TimeoutExpired) as error:
         print(f"Setup failed: {error}", file=sys.stderr)
         return 2
     for slot, status in enumerate(statuses):

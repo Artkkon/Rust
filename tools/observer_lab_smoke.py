@@ -105,6 +105,51 @@ def main(binary, rounds=False):
                             child.kill()
                             child.wait()
             print("PASS simultaneous probes 5/5, 4/5, 3/5, wrong slot, 5/5")
+            for home in homes:
+                run("sample", home)
+                run("sample", home, expected=1)
+            path = homes[0] / "replica.lab"
+            saved = path.read_bytes()
+            if any((home / "replica.lab").read_bytes() != saved for home in homes):
+                raise ValueError("different initial snapshots")
+            for version, altered, missing, label, matches in [
+                (1, False, (), "CONFIRMED", 5),
+                (1, False, (1,), "CONFIRMED", 4),
+                (1, False, (1, 4), "INSUFFICIENT", 3),
+                (1, True, (), "CONFLICT", 4),
+                (2, False, (), "CONFLICT", 4),
+                (1, False, (), "CONFIRMED", 5),
+            ]:
+                data = bytearray(saved)
+                data[4:12] = version.to_bytes(8, "big")
+                if altered:
+                    data[-1] ^= 1
+                path.write_bytes(data)
+                with subprocess.Popen(
+                    [exe, "observe-once", homes[0], "127.0.0.1:0"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, stdin=subprocess.DEVNULL,
+                ) as child:
+                    try:
+                        line = child.stdout.readline().strip()
+                        if not line.startswith("READY 127.0.0.1:"):
+                            raise RuntimeError("snapshot listener failed")
+                        args = [sys.executable, runner, exe, base, line.split()[1], "--snapshot"]
+                        if missing:
+                            args.extend(["--offline", *map(str, missing)])
+                        check = subprocess.run(args, capture_output=True, text=True, timeout=60)
+                        expected = f"{label} snapshot {matches}/5 version=1 SHA256 {hashlib.sha256(saved).hexdigest()}"
+                        output, _ = child.communicate(timeout=10)
+                        if (check.returncode != int(label != "CONFIRMED")
+                                or expected not in check.stdout.splitlines()
+                                or child.returncode != 0 or "SIGNED slot0" not in output
+                                or path.read_bytes() != data):
+                            raise RuntimeError(f"snapshot round failed: {check.stdout} {check.stderr}")
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait()
+            print("PASS snapshots 5/5, 4/5, 3/5, fork veto, newer veto, 5/5")
         print("PASS five observers, wrong slot rejected, restart without public files")
 
 
