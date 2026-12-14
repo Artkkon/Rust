@@ -1,5 +1,7 @@
 //! One active pair, two inbound sockets, four opaque fixed-size frames. No dialing by the relay.
 use super::*;
+#[path = "admission.rs"]
+pub(super) mod admission;
 
 const WAIT: Duration = Duration::from_secs(60);
 const PAIRED: [u8; 4] = *b"DHR1";
@@ -44,6 +46,7 @@ fn stage<T>(name: &str, result: io::Result<T>) -> io::Result<T> {
             TimedOut | WouldBlock => "TIMEOUT",
             UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe => "PEER_CLOSED",
             InvalidData => "INVALID_FRAME",
+            PermissionDenied => "ADMISSION_DENIED",
             _ => "IO_ERROR",
         };
         io::Error::new(err.kind(), format!("{reason} stage={name} ({err})"))
@@ -51,11 +54,25 @@ fn stage<T>(name: &str, result: io::Result<T>) -> io::Result<T> {
 }
 
 // Do not infer identity or authentication results from opaque bytes.
-fn exchange(left: &TcpListener, right: &TcpListener, until: Instant) -> io::Result<()> {
+fn exchange(
+    left: &TcpListener,
+    right: &TcpListener,
+    until: Instant,
+    gate: Option<&admission::Gate>,
+) -> io::Result<()> {
     let mut observer = stage("wait-observer", take(left, until))?;
+    let admission = gate.map(|g| (g, random::<32>()));
+    if let Some((g, n)) = &admission {
+        stage("admit-observer", g.check(&mut observer, false, n, until))?;
+    }
     println!("WAITING CLIENT");
     io::stdout().flush()?;
     let mut client = stage("wait-client", take(right, until))?;
+    if let Some((g, n)) = &admission {
+        stage("admit-client", g.check(&mut client, true, n, until))?;
+        stage("pair-client", send(&mut client, &PAIRED, until))?;
+        println!("ADMITTED both roles");
+    }
     let end = Instant::now() + TIME;
     stage("pair", send(&mut observer, &PAIRED, end))?;
     let first = stage("client-hello", receive::<48>(&mut client, end))?;
@@ -76,12 +93,17 @@ fn bind(observer: SocketAddrV4, client: SocketAddrV4) -> io::Result<(TcpListener
 
 pub(super) fn run(observer: SocketAddrV4, client: SocketAddrV4) -> io::Result<()> {
     let (left, right) = bind(observer, client)?;
-    exchange(&left, &right, Instant::now() + WAIT)?;
+    exchange(&left, &right, Instant::now() + WAIT, None)?;
     println!("FORWARDED one probe");
     Ok(())
 }
 
-pub(super) fn rounds(observer: SocketAddrV4, client: SocketAddrV4, count: &str) -> io::Result<()> {
+pub(super) fn rounds(
+    observer: SocketAddrV4,
+    client: SocketAddrV4,
+    count: &str,
+    gate: Option<&admission::Gate>,
+) -> io::Result<()> {
     let limit = count
         .parse::<u8>()
         .ok()
@@ -92,7 +114,7 @@ pub(super) fn rounds(observer: SocketAddrV4, client: SocketAddrV4, count: &str) 
     for n in 1..=limit {
         println!("ROUND {n}/{limit} WAITING OBSERVER");
         io::stdout().flush()?;
-        match exchange(&left, &right, Instant::now() + WAIT) {
+        match exchange(&left, &right, Instant::now() + WAIT, gate) {
             Ok(()) => println!("ROUND {n}/{limit} FORWARDED one probe"),
             Err(e) => {
                 failed += 1;
@@ -139,7 +161,7 @@ mod tests {
     fn pairing_has_a_deadline() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let right = TcpListener::bind("127.0.0.1:0").unwrap();
-        let err = exchange(&l, &right, Instant::now()).unwrap_err();
+        let err = exchange(&l, &right, Instant::now(), None).unwrap_err();
         assert!(err.to_string().starts_with("TIMEOUT stage=wait-observer"));
     }
     #[test]
@@ -148,7 +170,13 @@ mod tests {
         let right = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut observer = TcpStream::connect(left.local_addr().unwrap()).unwrap();
         observer.set_read_timeout(Some(TIME)).unwrap();
-        let err = exchange(&left, &right, Instant::now() + Duration::from_millis(100)).unwrap_err();
+        let err = exchange(
+            &left,
+            &right,
+            Instant::now() + Duration::from_millis(100),
+            None,
+        )
+        .unwrap_err();
         assert!(err.to_string().starts_with("TIMEOUT stage=wait-client"));
         assert_eq!(observer.read(&mut [0]).unwrap(), 0);
     }
@@ -157,7 +185,7 @@ mod tests {
         let addr = "127.0.0.1:0".parse().unwrap();
         for n in ["0", "33", "-1", "256", "x"] {
             assert_eq!(
-                rounds(addr, addr, n).unwrap_err().kind(),
+                rounds(addr, addr, n, None).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
         }

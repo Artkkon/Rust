@@ -85,22 +85,30 @@ def main(binary, rounds=False):
                     return child
 
                 try:
-                    count = [str(len(slots))] if mode == "relay-rounds" else []
+                    gated = mode == "relay-gated"
+                    count = [str(len(slots))] if mode != "relay-once" else []
+                    if gated:
+                        count.extend([relay_public, digest, "0"])
                     relay = start(mode, "127.0.0.1:0", "127.0.0.1:0", *count)
                     ready, left, right = relay.stdout.readline().split()
                     if ready != "READY" or left == right:
                         raise RuntimeError("invalid relay endpoints")
                     failures = 0
                     for requested in slots:
-                        observer = start("join-once", homes[0], left)
+                        if requested is None:
+                            run("join-gated", homes[1], left, expected=1)
+                            failures += 1
+                            continue
+                        observer = start("join-gated" if gated else "join-once", homes[0], left)
                         code = int(requested != 0)
                         failures += code
-                        reply = run("probe", homes[5], str(requested), right, expected=code)
+                        reply = run("probe-gated" if gated else "probe", homes[5],
+                                    str(requested), right, expected=code)
                         answer, err = observer.communicate(timeout=15)
                         if observer.returncode != code:
                             raise RuntimeError(f"observer status: {answer} {err}")
                         if code:
-                            if "AUTH_FAILED" not in err or "PASS" in answer + reply:
+                            if (not gated and "AUTH_FAILED" not in err) or "PASS" in answer + reply:
                                 raise RuntimeError("missing wrong-slot rejection")
                         elif ("PASS observer 0 authenticated client" not in answer
                               or "PASS client authenticated observer 0" not in reply):
@@ -113,8 +121,14 @@ def main(binary, rounds=False):
                         raise RuntimeError(f"unexpected relay result: {forwarded} {err}")
                     if count:
                         summary = f"SUMMARY forwarded={successes} failed={failures}"
-                        if (summary not in forwarded.splitlines()
-                                or forwarded.count("FAILED PEER_CLOSED stage=observer-hello") != failures):
+                        if summary not in forwarded.splitlines():
+                            raise RuntimeError(f"unexpected summary: {forwarded}")
+                        if gated:
+                            if (forwarded.count("ADMITTED both roles") != successes
+                                    or forwarded.count("ADMISSION_DENIED stage=admit-observer") != slots.count(None)
+                                    or forwarded.count("ADMISSION_DENIED stage=admit-client") != slots.count(1)):
+                                raise RuntimeError(f"unexpected admission results: {forwarded}")
+                        elif forwarded.count("FAILED PEER_CLOSED stage=observer-hello") != failures:
                             raise RuntimeError(f"unexpected diagnostics: {forwarded}")
                 finally:
                     for child in children:
@@ -130,6 +144,16 @@ def main(binary, rounds=False):
             relay_test("relay-rounds", [0, 1, 0])
             relay_test("relay-rounds", [0, 0])
             print("PASS relay rounds: recovery after rejection, clean batch")
+            relay_public = base / "relay-public"
+            relay_public.mkdir()
+            for i, card in enumerate(cards):
+                (relay_public / f"slot{i}.pub").write_bytes(card)
+            wrong_pin = ("0" if digest[0] != "0" else "1") + digest[1:]
+            run("relay-gated", "127.0.0.1:0", "127.0.0.1:0", "1",
+                relay_public, wrong_pin, "0", expected=1)
+            relay_test("relay-gated", [None, 0, 1, 0])
+            relay_test("relay-gated", [0])
+            print("PASS gated relay: pin, observer and client denials, fresh admission")
             # Exercise the actual CLI with a separately started slot 0.
             runner = Path(__file__).with_name("observer_lan_round.py")
             for remote, missing, label in [
