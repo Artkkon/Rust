@@ -1,4 +1,4 @@
-"""Run independent connectivity probes or a single signed snapshot round."""
+"""Run independent connectivity probes or a signed snapshot or fixture repair round."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 import ipaddress
@@ -51,7 +51,7 @@ def ready(child):
     return endpoint(line[6:], local=True)
 
 
-def run_round(exe, base, remote, offline=(), snapshot=False):
+def run_round(exe, base, remote, offline=(), snapshot=False, repair=None):
     children = {}
     addresses = {}
     client = base / "node5"
@@ -66,8 +66,11 @@ def run_round(exe, base, remote, offline=(), snapshot=False):
             if slot == 0:
                 addresses[slot] = endpoint(remote)
                 continue
+            mode = "observe-once" if snapshot or repair is not None else "serve-once"
+            if slot == repair:
+                mode = "repair-once"
             children[slot] = subprocess.Popen(
-                [exe, "observe-once" if snapshot else "serve-once", base / f"node{slot}", "127.0.0.1:0"],
+                [exe, mode, base / f"node{slot}", "127.0.0.1:0"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
         startup = {slot: pool.submit(ready, child) for slot, child in children.items()}
@@ -75,10 +78,11 @@ def run_round(exe, base, remote, offline=(), snapshot=False):
             addresses[slot] = future.result(timeout=seconds(setup_end))
         if len(set(addresses.values())) != len(addresses):
             raise RuntimeError("duplicate endpoint")
-        if snapshot:
+        if snapshot or repair is not None:
             # One Rust client owns the challenge, verification and decision.
             args = [addresses.get(slot, "-") for slot in range(5)]
-            result = subprocess.run([exe, "confirm", client, *args], stdin=subprocess.DEVNULL,
+            cmd = [exe, "confirm", client] if snapshot else [exe, "repair", client, str(repair)]
+            result = subprocess.run([*cmd, *args], stdin=subprocess.DEVNULL,
                                     timeout=30)
             return result.returncode
         end = time.monotonic() + 20
@@ -115,15 +119,19 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("base", type=Path)
     parser.add_argument("observer0", help="Ubuntu private IPv4:port")
-    parser.add_argument("--snapshot", action="store_true", help="compare signed replica.lab snapshots")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--repair", type=int, choices=range(5), help="repair one synthetic v1 sample")
+    mode.add_argument("--snapshot", action="store_true", help="compare signed replica.lab snapshots")
     parser.add_argument("--offline", nargs="+", type=int, choices=range(5), default=[])
     args = parser.parse_args()
+    if args.repair is not None and args.offline:
+        parser.error("repair requires all five observers")
     if len(set(args.offline)) != len(args.offline):
         parser.error("duplicate offline slot")
     try:
         statuses = run_round(args.binary.resolve(strict=True), args.base.resolve(strict=True),
-                             endpoint(args.observer0), args.offline, args.snapshot)
-        if args.snapshot:
+                             endpoint(args.observer0), args.offline, args.snapshot, args.repair)
+        if args.snapshot or args.repair is not None:
             return statuses
     except (OSError, ValueError, RuntimeError, FutureTimeout, subprocess.TimeoutExpired) as error:
         print(f"Setup failed: {error}", file=sys.stderr)

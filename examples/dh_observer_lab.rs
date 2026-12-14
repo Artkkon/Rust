@@ -1,4 +1,4 @@
-//! Standalone LAN preflight. No recovery, production identities or state updates.
+//! Standalone LAN preflight. No production recovery, production identities or state updates.
 #![forbid(unsafe_code)]
 #[path = "../tests/abci_state/observer_local.rs"]
 mod local;
@@ -18,7 +18,7 @@ use std::{
 
 const CARD: usize = 4 + 1 + 64 + 64;
 const ROSTER: usize = 6 * CARD;
-const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4";
+const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | repair-once HOME PRIVATE_IPV4:PORT | repair HOME SLOT ADDR0 ADDR1 ADDR2 ADDR3 ADDR4";
 const CARD_DOMAIN: &[u8] = b"DecentralHost/ObserverPreflight/card/v1\0";
 const REQUEST: &[u8] = b"DecentralHost/ObserverPreflight/request/v1\0";
 const RESPONSE: &[u8] = b"DecentralHost/ObserverPreflight/response/v1\0";
@@ -331,6 +331,12 @@ fn run(args: &[String]) -> io::Result<()> {
         [op, home] if op == "sample" => snapshot::sample(Path::new(home)),
         [op, home, addr] if op == "observe-once" => {
             snapshot::serve(Path::new(home), address(addr)?)
+        }
+        [op, home, addr] if op == "repair-once" => {
+            snapshot::repair::serve(Path::new(home), address(addr)?)
+        }
+        [op, home, target, addrs @ ..] if op == "repair" && addrs.len() == CLIENT => {
+            snapshot::repair::request(Path::new(home), slot(target)?, addrs)
         }
         [op, home, addrs @ ..] if op == "confirm" && addrs.len() == CLIENT => {
             snapshot::confirm(Path::new(home), addrs)

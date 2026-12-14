@@ -1,5 +1,7 @@
-//! Single synthetic snapshot per pinned LAN roster. Never authorizes recovery.
+//! Single synthetic snapshot per pinned LAN roster. Confirmation alone never authorizes repair.
 use super::*;
+#[path = "repair.rs"]
+pub(super) mod repair;
 
 const QUERY: &[u8] = b"DecentralHost/ObserverSnapshot/query/v1\0";
 const REPLY: &[u8] = b"DecentralHost/ObserverSnapshot/reply/v1\0";
@@ -20,11 +22,15 @@ fn context(st: &Station) -> Key {
         .into()
 }
 
-pub(super) fn sample(home: &Path) -> io::Result<()> {
-    let st = Station::load(home, None)?;
+fn sample_bytes(st: &Station) -> Vec<u8> {
     let mut data = b"DHS1".to_vec();
     data.extend(1u64.to_be_bytes());
-    data.extend(context(&st));
+    data.extend(context(st));
+    data
+}
+pub(super) fn sample(home: &Path) -> io::Result<()> {
+    let st = Station::load(home, None)?;
+    let data = sample_bytes(&st);
     local::publish(home, FILE, &data)?;
     println!(
         "SAMPLE slot{} SHA256 {}",
@@ -100,7 +106,7 @@ fn fetch(
     addr: SocketAddrV4,
     nonce: &Key,
     end: Instant,
-) -> io::Result<Snapshot> {
+) -> io::Result<(Snapshot, Vec<u8>)> {
     let (mut stream, mut session) = connect(st, i, addr, &context(st), end)?;
     let query = st.sign(QUERY, i, nonce);
     stream.write_all(&noise::seal(&mut session, &query))?;
@@ -108,7 +114,7 @@ fn fetch(
     let response = record::<152>(&mut stream, &mut session, end)?;
     let observed = verify(st, i, nonce, &response)?;
     require(Instant::now() < end)?;
-    Ok(observed)
+    Ok((observed, response))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -170,7 +176,7 @@ pub(super) fn confirm(home: &Path, addrs: &[String]) -> io::Result<()> {
         // Never stop at four matches. A valid final reply can veto them.
         for (i, job) in jobs {
             votes[i] = match job.join().map_err(|_| invalid())? {
-                Ok(remote) => classify(expected, remote),
+                Ok((remote, _)) => classify(expected, remote),
                 Err(_) => Vote::Unconfirmed,
             };
         }

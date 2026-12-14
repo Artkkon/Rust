@@ -150,6 +150,72 @@ def main(binary, rounds=False):
                             child.kill()
                             child.wait()
             print("PASS snapshots 5/5, 4/5, 3/5, fork veto, newer veto, 5/5")
+            damaged = saved[:-1] + bytes([saved[-1] ^ 1])
+            newer = saved[:4] + (2).to_bytes(8, "big") + saved[12:]
+            peer = homes[1] / "replica.lab"
+            backup = path.with_name("replica.lab.before-" + hashlib.sha256(damaged).hexdigest())
+            for before, witness, status in [
+                (newer, saved, None), (saved[:-1], saved, None),
+                (damaged, newer, None), (damaged, damaged, None),
+                (damaged, saved, "REPAIRED"), (saved, saved, "UNCHANGED"),
+            ]:
+                path.write_bytes(before)
+                peer.write_bytes(witness)
+                with subprocess.Popen(
+                    [exe, "repair-once", homes[0], "127.0.0.1:0"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    stdin=subprocess.DEVNULL,
+                ) as child:
+                    try:
+                        line = child.stdout.readline().strip()
+                        if not line.startswith("READY 127.0.0.1:"):
+                            raise RuntimeError("repair listener failed")
+                        check = subprocess.run(
+                            [sys.executable, runner, exe, base, line.split()[1], "--repair", "0"],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        output, err = child.communicate(timeout=10)
+                        code = int(status is None)
+                        if (check.returncode != code or child.returncode != code
+                                or path.read_bytes() != (saved if status else before)
+                                or peer.read_bytes() != witness):
+                            raise RuntimeError(f"repair mismatch: {check.stdout} {check.stderr} {err}")
+                        if status:
+                            if (f"{status} slot0" not in output or backup.read_bytes() != damaged
+                                    or "VERIFIED slot0 witnesses=4/4" not in check.stdout):
+                                raise RuntimeError("missing receipt or backup")
+                        elif backup.exists() or "VERIFIED" in check.stdout:
+                            raise RuntimeError("unexpected repair")
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait()
+            # Exercise the opposite placement with slot 0 as a witness.
+            local = homes[4] / "replica.lab"
+            local.write_bytes(damaged)
+            with subprocess.Popen(
+                [exe, "observe-once", homes[0], "127.0.0.1:0"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                stdin=subprocess.DEVNULL,
+            ) as child:
+                try:
+                    line = child.stdout.readline().strip()
+                    if not line.startswith("READY 127.0.0.1:"):
+                        raise RuntimeError("external witness failed")
+                    check = subprocess.run(
+                        [sys.executable, runner, exe, base, line.split()[1], "--repair", "4"],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    child.communicate(timeout=10)
+                    if (check.returncode or child.returncode or local.read_bytes() != saved
+                            or local.with_name(backup.name).read_bytes() != damaged
+                            or "VERIFIED slot4 witnesses=4/4" not in check.stdout):
+                        raise RuntimeError(f"local repair failed: {check.stdout} {check.stderr}")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+            print("PASS repair vetoes, backup, readback, idempotent retry, slots 0 and 4")
         print("PASS five observers, wrong slot rejected, restart without public files")
 
 
