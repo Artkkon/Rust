@@ -139,9 +139,72 @@ pub(crate) fn probe(st: &Station, target: usize, addr: SocketAddrV4, wait: bool)
     send_probe(st, target, stream, session, end)
 }
 
+fn unavailable(kind: io::ErrorKind) -> bool {
+    retryable(kind)
+        || matches!(
+            kind,
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+        )
+}
+
+// Only the result of the TCP dial can select the alternate route. Once connected,
+// even EOF or a timeout is terminal. Never try the ungated relay protocol.
+pub(crate) fn probe_auto(
+    st: &Station,
+    target: usize,
+    direct: SocketAddrV4,
+    via: SocketAddrV4,
+) -> io::Result<()> {
+    require(
+        st.index == CLIENT
+            && target < CLIENT
+            && direct.port() != 0
+            && via.port() != 0
+            && direct != via,
+    )?;
+    match TcpStream::connect_timeout(&direct.into(), Duration::from_secs(3)) {
+        Ok(stream) => {
+            println!("ROUTE DIRECT");
+            let end = Instant::now() + TIME;
+            let (stream, session) = initiate(st, target, stream, &st.channel_context(), end)?;
+            send_probe(st, target, stream, session, end)
+        }
+        Err(e) if unavailable(e.kind()) => {
+            println!("DIRECT UNAVAILABLE {:?}", e.kind());
+            println!("ROUTE GATED_RELAY");
+            io::stdout().flush()?;
+            probe(st, target, via, true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fallback_only_for_unavailable_direct_addresses() {
+        use io::ErrorKind::*;
+        for e in [
+            ConnectionRefused,
+            TimedOut,
+            WouldBlock,
+            HostUnreachable,
+            NetworkUnreachable,
+        ] {
+            assert!(unavailable(e));
+        }
+        for e in [
+            UnexpectedEof,
+            PermissionDenied,
+            InvalidInput,
+            ConnectionReset,
+            InvalidData,
+            AddrNotAvailable,
+        ] {
+            assert!(!unavailable(e));
+        }
+    }
     #[test]
     fn startup_retries_only_temporary_connect_errors() {
         use io::ErrorKind::*;

@@ -1,6 +1,7 @@
 """One-host process test of the standalone observer lab. Python 3.9+."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import select
 import socket
 from pathlib import Path
 import subprocess
@@ -92,7 +93,7 @@ def main(binary, rounds=False):
         run("serve-once", homes[5], "127.0.0.1:0", expected=1)
         run("probe", homes[0], "1", "127.0.0.1:1", expected=1)
 
-        def exchange(actual, requested):
+        def exchange(actual, requested, via=None):
             with subprocess.Popen(
                 [exe, "serve-once", homes[actual], "127.0.0.1:0"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -103,8 +104,13 @@ def main(binary, rounds=False):
                     if not line.startswith("READY 127.0.0.1:"):
                         raise RuntimeError("observer failed before listening")
                     expected = int(actual != requested)
-                    reply = run("probe", homes[5], str(requested), line.split()[1],
-                                expected=expected)
+                    args = [homes[5], str(requested), line.split()[1]]
+                    if via is None:
+                        reply = run("probe", *args, expected=expected)
+                    else:
+                        reply = run("probe-auto", *args, via, expected=expected)
+                        if "ROUTE DIRECT" not in reply or "GATED_RELAY" in reply:
+                            raise RuntimeError(f"unexpected direct route: {reply}")
                     output, _ = child.communicate(timeout=15)
                     if child.returncode != expected:
                         raise RuntimeError("unexpected observer status")
@@ -122,7 +128,7 @@ def main(binary, rounds=False):
         if rounds:
             run("relay-once", "0.0.0.0:0", "127.0.0.1:0", expected=1)
             run("join-once", homes[5], "127.0.0.1:1", expected=1)
-            def relay_test(mode, slots):
+            def relay_test(mode, slots, direct=None):
                 children = []
 
                 def start(*args):
@@ -151,8 +157,15 @@ def main(binary, rounds=False):
                         observer = start("join-gated" if gated else "join-once", homes[0], left)
                         code = int(requested != 0)
                         failures += code
-                        reply = run("probe-gated" if gated else "probe", homes[5],
-                                    str(requested), right, expected=code)
+                        if direct is None:
+                            reply = run("probe-gated" if gated else "probe", homes[5],
+                                        str(requested), right, expected=code)
+                        else:
+                            reply = run("probe-auto", homes[5], str(requested), direct,
+                                        right, expected=code)
+                            if ("DIRECT UNAVAILABLE" not in reply
+                                    or reply.count("ROUTE GATED_RELAY") != 1):
+                                raise RuntimeError(f"expected gated fallback: {reply}")
                         answer, err = observer.communicate(timeout=15)
                         if observer.returncode != code:
                             raise RuntimeError(f"observer status: {answer} {err}")
@@ -206,6 +219,21 @@ def main(binary, rounds=False):
             for slot in (0, 1):
                 delayed_relay(exe, homes, relay_public, digest, slot)
             print("PASS delayed relay: both participants wait, no retry after denial")
+            # A listening sentinel must receive no connection, even on a wrong slot.
+            with socket.socket() as sentinel:
+                sentinel.bind(("127.0.0.1", 0))
+                sentinel.listen()
+                via = f"127.0.0.1:{sentinel.getsockname()[1]}"
+                exchange(0, 0, via)
+                exchange(0, 1, via)
+                run("probe-auto", homes[5], "0", via, via, expected=1)
+                if select.select([sentinel], [], [], 0)[0]:
+                    raise RuntimeError("unexpected relay contact after direct connection")
+            with socket.socket() as closed:
+                closed.bind(("127.0.0.1", 0))
+                direct = f"127.0.0.1:{closed.getsockname()[1]}"
+                relay_test("relay-gated", [0, 1, 0], direct)
+            print("PASS auto route: direct, wrong slot stops, gated fallback, denial")
             # Exercise the actual CLI with a separately started slot 0.
             runner = Path(__file__).with_name("observer_lan_round.py")
             for remote, missing, label in [
