@@ -20,7 +20,7 @@ use std::{
 
 const CARD: usize = 4 + 1 + 64 + 64;
 const ROSTER: usize = 6 * CARD;
-const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | repair-once HOME PRIVATE_IPV4:PORT | repair HOME SLOT ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | relay-once OBSERVER_BIND CLIENT_BIND | join-once HOME RELAY_ADDR";
+const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | repair-once HOME PRIVATE_IPV4:PORT | repair HOME SLOT ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | relay-once OBSERVER_BIND CLIENT_BIND | relay-rounds OBSERVER_BIND CLIENT_BIND COUNT | join-once HOME RELAY_ADDR";
 const CARD_DOMAIN: &[u8] = b"DecentralHost/ObserverPreflight/card/v1\0";
 const REQUEST: &[u8] = b"DecentralHost/ObserverPreflight/request/v1\0";
 const RESPONSE: &[u8] = b"DecentralHost/ObserverPreflight/response/v1\0";
@@ -190,17 +190,32 @@ fn address(raw: &str) -> io::Result<SocketAddrV4> {
     Ok(addr)
 }
 const TIME: Duration = Duration::from_secs(8);
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let time = deadline.saturating_duration_since(Instant::now());
+    if time.is_zero() {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "deadline expired"))
+    } else {
+        Ok(time)
+    }
+}
+fn authentication_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "AUTH_FAILED cryptographic verification",
+    )
+}
 fn receive<const N: usize>(stream: &mut TcpStream, deadline: Instant) -> io::Result<[u8; N]> {
     let mut data = [0; N];
     let mut n = 0;
     while n < N {
-        stream.set_read_timeout(Some(
-            deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(invalid)?,
-        ))?;
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
         let count = stream.read(&mut data[n..])?;
-        require(count != 0)?;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer closed before complete frame",
+            ));
+        }
         n += count;
     }
     Ok(data)
@@ -211,13 +226,9 @@ fn record<const N: usize>(
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
     let encrypted = receive::<N>(stream, deadline)?;
-    stream.set_read_timeout(Some(
-        deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(invalid)?,
-    ))?;
+    stream.set_read_timeout(Some(remaining(deadline)?))?;
     require(stream.read(&mut [0])? == 0 && Instant::now() < deadline)?;
-    noise::open(session, &encrypted, N).ok_or_else(invalid)
+    noise::open(session, &encrypted, N).ok_or_else(authentication_error)
 }
 fn accept(
     st: &Station,
@@ -265,7 +276,7 @@ fn respond(
         &st.id.transport,
         &st.roster.transport[CLIENT],
     )
-    .ok_or_else(invalid)?;
+    .ok_or_else(authentication_error)?;
     stream.write_all(&second)?;
     Ok((stream, session, end))
 }
@@ -281,7 +292,9 @@ fn answer_probe(
 ) -> io::Result<()> {
     let i = st.index;
     let request = record::<112>(&mut stream, &mut session, end)?;
-    let nonce = st.verify(REQUEST, i, CLIENT, &request)?;
+    let nonce = st
+        .verify(REQUEST, i, CLIENT, &request)
+        .map_err(|_| authentication_error())?;
     let response = st.sign(RESPONSE, i, &nonce);
     stream.write_all(&noise::seal(&mut session, &response))?;
     stream.shutdown(Shutdown::Write)?;
@@ -306,7 +319,8 @@ fn connect(
     ))?;
     let (state, first) = noise::start(i as u8, context, &st.id.transport, &st.roster.transport[i]);
     stream.write_all(&first)?;
-    let session = noise::finish(state, &receive::<48>(&mut stream, end)?).ok_or_else(invalid)?;
+    let session =
+        noise::finish(state, &receive::<48>(&mut stream, end)?).ok_or_else(authentication_error)?;
     Ok((stream, session))
 }
 fn probe(st: &Station, i: usize, addr: SocketAddrV4) -> io::Result<()> {
@@ -317,7 +331,13 @@ fn probe(st: &Station, i: usize, addr: SocketAddrV4) -> io::Result<()> {
     stream.write_all(&noise::seal(&mut session, &request))?;
     stream.shutdown(Shutdown::Write)?;
     let reply = record::<112>(&mut stream, &mut session, end)?;
-    require(st.verify(RESPONSE, i, i, &reply)? == *nonce)?;
+    if st
+        .verify(RESPONSE, i, i, &reply)
+        .map_err(|_| authentication_error())?
+        != *nonce
+    {
+        return Err(authentication_error());
+    }
     println!("PASS client authenticated observer {i}");
     Ok(())
 }
@@ -338,6 +358,9 @@ fn run(args: &[String]) -> io::Result<()> {
             let st = Station::load(Path::new(home), Some((Path::new(dir), pin)))?;
             println!("PINNED {} {}", st.index, hex(&st.roster.digest));
             Ok(())
+        }
+        [op, observer, client, count] if op == "relay-rounds" => {
+            relay::rounds(address(observer)?, address(client)?, count)
         }
         [op, observer, client] if op == "relay-once" => {
             relay::run(address(observer)?, address(client)?)

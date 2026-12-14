@@ -73,7 +73,7 @@ def main(binary, rounds=False):
         if rounds:
             run("relay-once", "0.0.0.0:0", "127.0.0.1:0", expected=1)
             run("join-once", homes[5], "127.0.0.1:1", expected=1)
-            for requested in (0, 1, 0):
+            def relay_test(mode, slots):
                 children = []
 
                 def start(*args):
@@ -85,21 +85,37 @@ def main(binary, rounds=False):
                     return child
 
                 try:
-                    relay = start("relay-once", "127.0.0.1:0", "127.0.0.1:0")
+                    count = [str(len(slots))] if mode == "relay-rounds" else []
+                    relay = start(mode, "127.0.0.1:0", "127.0.0.1:0", *count)
                     ready, left, right = relay.stdout.readline().split()
                     if ready != "READY" or left == right:
                         raise RuntimeError("invalid relay endpoints")
-                    observer = start("join-once", homes[0], left)
-                    code = int(requested != 0)
-                    reply = run("probe", homes[5], str(requested), right, expected=code)
-                    answer, _ = observer.communicate(timeout=15)
-                    forwarded, _ = relay.communicate(timeout=15)
-                    if observer.returncode != code or relay.returncode != code:
-                        raise RuntimeError("unexpected relayed probe result")
-                    if not code and ("PASS observer 0 authenticated client" not in answer
-                                     or "PASS client authenticated observer 0" not in reply
-                                     or "FORWARDED one probe" not in forwarded):
-                        raise RuntimeError("missing relayed authentication")
+                    failures = 0
+                    for requested in slots:
+                        observer = start("join-once", homes[0], left)
+                        code = int(requested != 0)
+                        failures += code
+                        reply = run("probe", homes[5], str(requested), right, expected=code)
+                        answer, err = observer.communicate(timeout=15)
+                        if observer.returncode != code:
+                            raise RuntimeError(f"observer status: {answer} {err}")
+                        if code:
+                            if "AUTH_FAILED" not in err or "PASS" in answer + reply:
+                                raise RuntimeError("missing wrong-slot rejection")
+                        elif ("PASS observer 0 authenticated client" not in answer
+                              or "PASS client authenticated observer 0" not in reply):
+                            raise RuntimeError("missing relayed authentication")
+                    relay.wait(timeout=15)
+                    forwarded, err = relay.stdout.read(), relay.stderr.read()
+                    successes = len(slots) - failures
+                    if (relay.returncode != int(failures > 0)
+                            or forwarded.count("FORWARDED one probe") != successes):
+                        raise RuntimeError(f"unexpected relay result: {forwarded} {err}")
+                    if count:
+                        summary = f"SUMMARY forwarded={successes} failed={failures}"
+                        if (summary not in forwarded.splitlines()
+                                or forwarded.count("FAILED PEER_CLOSED stage=observer-hello") != failures):
+                            raise RuntimeError(f"unexpected diagnostics: {forwarded}")
                 finally:
                     for child in children:
                         if child.poll() is None:
@@ -107,7 +123,13 @@ def main(binary, rounds=False):
                         child.wait()
                         child.stdout.close()
                         child.stderr.close()
+
+            for requested in (0, 1, 0):
+                relay_test("relay-once", [requested])
             print("PASS relay: mutual authentication, wrong slot rejected, fresh session")
+            relay_test("relay-rounds", [0, 1, 0])
+            relay_test("relay-rounds", [0, 0])
+            print("PASS relay rounds: recovery after rejection, clean batch")
             # Exercise the actual CLI with a separately started slot 0.
             runner = Path(__file__).with_name("observer_lan_round.py")
             for remote, missing, label in [
