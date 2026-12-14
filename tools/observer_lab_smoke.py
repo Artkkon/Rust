@@ -1,9 +1,58 @@
 """One-host process test of the standalone observer lab. Python 3.9+."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import socket
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+
+
+def delayed_relay(exe, homes, public, digest, slot):
+    children = []
+
+    def launch(*args):
+        process = subprocess.Popen(
+            [exe, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        children.append(process)
+        return process
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            # Reserve two distinct ports without listening until both retries start.
+            with socket.socket() as left, socket.socket() as right:
+                left.bind(("127.0.0.1", 0))
+                right.bind(("127.0.0.1", 0))
+                a = f"127.0.0.1:{left.getsockname()[1]}"
+                b = f"127.0.0.1:{right.getsockname()[1]}"
+                client = launch("probe-wait", homes[5], str(slot), b)
+                observer = launch("join-wait", homes[0], a)
+                waiting = [pool.submit(child.stdout.readline) for child in children]
+                for line in waiting:
+                    if line.result(timeout=15).strip() != "WAITING RELAY":
+                        raise RuntimeError("participant failed before waiting")
+            relay = launch("relay-gated", a, b, "1", public, digest, "0")
+            for child in children:
+                child.wait(timeout=20)
+                output, err = child.stdout.read(), child.stderr.read()
+                if child.returncode != int(slot != 0):
+                    raise RuntimeError(f"unexpected delayed status: {output} {err}")
+                if child is relay:
+                    expected = "ADMISSION_DENIED stage=admit-client" if slot else "SUMMARY forwarded=1 failed=0"
+                    if expected not in output:
+                        raise RuntimeError(f"unexpected delayed relay: {output}")
+                elif (output.count("TCP CONNECTED attempts=") != 1
+                      or ("PASS" in output) != (slot == 0) or "WAITING RELAY" in output):
+                    raise RuntimeError(f"unexpected participant: {output} {err}")
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+                child.stdout.close()
+                child.stderr.close()
 
 
 def main(binary, rounds=False):
@@ -154,6 +203,9 @@ def main(binary, rounds=False):
             relay_test("relay-gated", [None, 0, 1, 0])
             relay_test("relay-gated", [0])
             print("PASS gated relay: pin, observer and client denials, fresh admission")
+            for slot in (0, 1):
+                delayed_relay(exe, homes, relay_public, digest, slot)
+            print("PASS delayed relay: both participants wait, no retry after denial")
             # Exercise the actual CLI with a separately started slot 0.
             runner = Path(__file__).with_name("observer_lan_round.py")
             for remote, missing, label in [

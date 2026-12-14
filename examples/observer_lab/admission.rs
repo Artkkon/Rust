@@ -58,13 +58,64 @@ fn context(st: &Station, nonce: &Key) -> Key {
         .into()
 }
 
+const STARTUP: Duration = Duration::from_secs(300);
+
+fn retryable(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(kind, ConnectionRefused | TimedOut | WouldBlock)
+}
+
+// Retry TCP establishment only. A connected socket is handed off exactly once.
+// In particular an admission failure must never consume the next relay round.
+fn wait_for_relay(addr: SocketAddrV4, deadline: Instant) -> io::Result<TcpStream> {
+    let mut attempts = 0;
+    loop {
+        let timeout = remaining(deadline)?.min(Duration::from_secs(3));
+        attempts += 1;
+        match TcpStream::connect_timeout(&addr.into(), timeout) {
+            Ok(stream) => {
+                remaining(deadline)?;
+                println!("TCP CONNECTED attempts={attempts}");
+                io::stdout().flush()?;
+                return Ok(stream);
+            }
+            Err(e) if retryable(e.kind()) => {
+                if attempts == 1 {
+                    println!("WAITING RELAY");
+                    io::stdout().flush()?;
+                }
+                std::thread::sleep(remaining(deadline)?.min(Duration::from_secs(2)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 // Sign only the locally selected target and role. Never accept role selection on the wire.
-fn enter(st: &Station, target: usize, addr: SocketAddrV4) -> io::Result<(TcpStream, Key)> {
+fn enter(
+    st: &Station,
+    target: usize,
+    addr: SocketAddrV4,
+    wait: bool,
+) -> io::Result<(TcpStream, Key)> {
     require(target < CLIENT && addr.port() != 0 && (st.index == target || st.index == CLIENT))?;
     let domain = if st.index == CLIENT { PROBER } else { OBSERVER };
-    let end = Instant::now() + TIME;
-    let mut s = TcpStream::connect_timeout(&addr.into(), TIME)?;
-    let challenge = receive::<36>(&mut s, end)?;
+    let start = Instant::now();
+    let mut s = if wait {
+        wait_for_relay(addr, start + STARTUP)?
+    } else {
+        TcpStream::connect_timeout(&addr.into(), TIME)?
+    };
+    // A client may connect first and sit in the queue until observer admission.
+    let now = Instant::now();
+    let end = if wait { now + TIME } else { start + TIME };
+    let challenge_end = if wait && st.index == CLIENT {
+        now + WAIT
+    } else {
+        end
+    };
+    let challenge = receive::<36>(&mut s, challenge_end)?;
+    let end = if wait { Instant::now() + TIME } else { end };
     require(&challenge[..4] == MAGIC)?;
     let nonce: Key = challenge[4..].try_into().unwrap();
     let proof = st.sign(domain, target, &nonce);
@@ -72,16 +123,16 @@ fn enter(st: &Station, target: usize, addr: SocketAddrV4) -> io::Result<(TcpStre
     Ok((s, context(st, &nonce)))
 }
 
-pub(crate) fn join(st: &Station, addr: SocketAddrV4) -> io::Result<()> {
-    let (mut s, ctx) = enter(st, st.index, addr)?;
+pub(crate) fn join(st: &Station, addr: SocketAddrV4, wait: bool) -> io::Result<()> {
+    let (mut s, ctx) = enter(st, st.index, addr, wait)?;
     require(receive::<4>(&mut s, Instant::now() + WAIT)? == PAIRED)?;
     let (stream, session, end) = respond(st, s, &ctx)?;
     answer_probe(st, stream, session, end)
 }
 
-pub(crate) fn probe(st: &Station, target: usize, addr: SocketAddrV4) -> io::Result<()> {
+pub(crate) fn probe(st: &Station, target: usize, addr: SocketAddrV4, wait: bool) -> io::Result<()> {
     require(st.index == CLIENT)?;
-    let (mut s, ctx) = enter(st, target, addr)?;
+    let (mut s, ctx) = enter(st, target, addr, wait)?;
     require(receive::<4>(&mut s, Instant::now() + TIME)? == PAIRED)?;
     let end = Instant::now() + TIME;
     let (stream, session) = initiate(st, target, s, &ctx, end)?;
@@ -91,6 +142,38 @@ pub(crate) fn probe(st: &Station, target: usize, addr: SocketAddrV4) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_retries_only_temporary_connect_errors() {
+        use io::ErrorKind::*;
+        for e in [ConnectionRefused, TimedOut, WouldBlock] {
+            assert!(retryable(e));
+        }
+        for e in [
+            InvalidInput,
+            InvalidData,
+            PermissionDenied,
+            UnexpectedEof,
+            ConnectionReset,
+        ] {
+            assert!(!retryable(e));
+        }
+    }
+    #[test]
+    fn expired_startup_does_not_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            wait_for_relay(addr, Instant::now()).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
     #[test]
     fn proofs_bind_role_slot_round_and_roster() {
         let dir = tempfile::tempdir().unwrap();
