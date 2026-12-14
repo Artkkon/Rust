@@ -71,6 +71,43 @@ def main(binary, rounds=False):
         exchange(0, 1)
         exchange(0, 0)
         if rounds:
+            run("relay-once", "0.0.0.0:0", "127.0.0.1:0", expected=1)
+            run("join-once", homes[5], "127.0.0.1:1", expected=1)
+            for requested in (0, 1, 0):
+                children = []
+
+                def start(*args):
+                    child = subprocess.Popen(
+                        [exe, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        stdin=subprocess.DEVNULL, text=True,
+                    )
+                    children.append(child)
+                    return child
+
+                try:
+                    relay = start("relay-once", "127.0.0.1:0", "127.0.0.1:0")
+                    ready, left, right = relay.stdout.readline().split()
+                    if ready != "READY" or left == right:
+                        raise RuntimeError("invalid relay endpoints")
+                    observer = start("join-once", homes[0], left)
+                    code = int(requested != 0)
+                    reply = run("probe", homes[5], str(requested), right, expected=code)
+                    answer, _ = observer.communicate(timeout=15)
+                    forwarded, _ = relay.communicate(timeout=15)
+                    if observer.returncode != code or relay.returncode != code:
+                        raise RuntimeError("unexpected relayed probe result")
+                    if not code and ("PASS observer 0 authenticated client" not in answer
+                                     or "PASS client authenticated observer 0" not in reply
+                                     or "FORWARDED one probe" not in forwarded):
+                        raise RuntimeError("missing relayed authentication")
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait()
+                        child.stdout.close()
+                        child.stderr.close()
+            print("PASS relay: mutual authentication, wrong slot rejected, fresh session")
             # Exercise the actual CLI with a separately started slot 0.
             runner = Path(__file__).with_name("observer_lan_round.py")
             for remote, missing, label in [

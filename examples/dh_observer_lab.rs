@@ -6,6 +6,8 @@ mod local;
 #[path = "../tests/abci_state/observer_noise.rs"]
 mod noise;
 include!("observer_lab/identity.rs");
+#[path = "observer_lab/relay.rs"]
+mod relay;
 #[path = "observer_lab/snapshot.rs"]
 mod snapshot;
 
@@ -18,7 +20,7 @@ use std::{
 
 const CARD: usize = 4 + 1 + 64 + 64;
 const ROSTER: usize = 6 * CARD;
-const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | repair-once HOME PRIVATE_IPV4:PORT | repair HOME SLOT ADDR0 ADDR1 ADDR2 ADDR3 ADDR4";
+const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | repair-once HOME PRIVATE_IPV4:PORT | repair HOME SLOT ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | relay-once OBSERVER_BIND CLIENT_BIND | join-once HOME RELAY_ADDR";
 const CARD_DOMAIN: &[u8] = b"DecentralHost/ObserverPreflight/card/v1\0";
 const REQUEST: &[u8] = b"DecentralHost/ObserverPreflight/request/v1\0";
 const RESPONSE: &[u8] = b"DecentralHost/ObserverPreflight/response/v1\0";
@@ -229,7 +231,7 @@ fn accept(
     println!("READY {}", listener.local_addr()?);
     io::stdout().flush()?;
     let until = Instant::now() + Duration::from_secs(60);
-    let mut stream = loop {
+    let stream = loop {
         require(Instant::now() < until)?;
         match listener.accept() {
             Ok((s, peer)) => {
@@ -243,6 +245,15 @@ fn accept(
         }
     };
     drop(listener);
+    respond(st, stream, context)
+}
+fn respond(
+    st: &Station,
+    mut stream: TcpStream,
+    context: &Key,
+) -> io::Result<(TcpStream, snow::TransportState, Instant)> {
+    let i = st.index;
+    require(i < CLIENT)?;
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(TIME))?;
     let end = Instant::now() + TIME;
@@ -259,8 +270,16 @@ fn accept(
     Ok((stream, session, end))
 }
 fn serve(st: &Station, addr: SocketAddrV4) -> io::Result<()> {
+    let (stream, session, end) = accept(st, addr, &st.channel_context())?;
+    answer_probe(st, stream, session, end)
+}
+fn answer_probe(
+    st: &Station,
+    mut stream: TcpStream,
+    mut session: snow::TransportState,
+    end: Instant,
+) -> io::Result<()> {
     let i = st.index;
-    let (mut stream, mut session, end) = accept(st, addr, &st.channel_context())?;
     let request = record::<112>(&mut stream, &mut session, end)?;
     let nonce = st.verify(REQUEST, i, CLIENT, &request)?;
     let response = st.sign(RESPONSE, i, &nonce);
@@ -319,6 +338,12 @@ fn run(args: &[String]) -> io::Result<()> {
             let st = Station::load(Path::new(home), Some((Path::new(dir), pin)))?;
             println!("PINNED {} {}", st.index, hex(&st.roster.digest));
             Ok(())
+        }
+        [op, observer, client] if op == "relay-once" => {
+            relay::run(address(observer)?, address(client)?)
+        }
+        [op, home, addr] if op == "join-once" => {
+            relay::join(&Station::load(Path::new(home), None)?, address(addr)?)
         }
         [op, home, addr] if op == "serve-once" => {
             serve(&Station::load(Path::new(home), None)?, address(addr)?)
