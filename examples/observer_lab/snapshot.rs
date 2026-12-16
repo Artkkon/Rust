@@ -84,11 +84,25 @@ fn verify(st: &Station, i: usize, nonce: &Key, bytes: &[u8]) -> io::Result<Snaps
 
 pub(super) fn serve(home: &Path, addr: SocketAddrV4) -> io::Result<()> {
     let st = Station::load(home, None)?;
-    let (mut stream, mut session, end) = accept(&st, addr, &context(&st))?;
+    let (stream, session, end) = accept(&st, addr, &context(&st))?;
+    answer_connected(home, &st, stream, session, end)
+}
+
+// Keep signed snapshot messages independent of socket establishment.
+// A future admitted relay can supply an authenticated snapshot session;
+// this handler neither chooses a route nor grants repair authority.
+fn answer_connected(
+    home: &Path,
+    st: &Station,
+    mut stream: TcpStream,
+    mut session: snow::TransportState,
+    end: Instant,
+) -> io::Result<()> {
+    require(st.index < CLIENT)?;
     let request = record::<112>(&mut stream, &mut session, end)?;
     let nonce = st.verify(QUERY, st.index, CLIENT, &request)?;
     let local = read(home)?;
-    let frame = reply(&st, &nonce, local);
+    let frame = reply(st, &nonce, local);
     stream.write_all(&noise::seal(&mut session, &frame))?;
     stream.shutdown(Shutdown::Write)?;
     println!(
@@ -107,7 +121,19 @@ fn fetch(
     nonce: &Key,
     end: Instant,
 ) -> io::Result<(Snapshot, Vec<u8>)> {
-    let (mut stream, mut session) = connect(st, i, addr, &context(st), end)?;
+    let (stream, session) = connect(st, i, addr, &context(st), end)?;
+    fetch_connected(st, i, nonce, stream, session, end)
+}
+
+fn fetch_connected(
+    st: &Station,
+    i: usize,
+    nonce: &Key,
+    mut stream: TcpStream,
+    mut session: snow::TransportState,
+    end: Instant,
+) -> io::Result<(Snapshot, Vec<u8>)> {
+    require(st.index == CLIENT && i < CLIENT)?;
     let query = st.sign(QUERY, i, nonce);
     stream.write_all(&noise::seal(&mut session, &query))?;
     stream.shutdown(Shutdown::Write)?;
@@ -223,6 +249,45 @@ mod tests {
         frame[40] ^= 1;
         assert!(verify(&client, 1, &nonce, &frame).is_err());
     }
+    #[test]
+    fn connected_snapshot_exchange_keeps_signature_and_nonce_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let homes: Vec<_> = (0..=CLIENT).map(|i| data.join(i.to_string())).collect();
+        for (i, home) in homes.iter().enumerate() {
+            init(home, i).unwrap();
+            export(home, data).unwrap();
+        }
+        let digest = hex(&Roster::parse(&read_cards(data).unwrap()).unwrap().digest);
+        let observer = Station::load(&homes[0], Some((data, &digest))).unwrap();
+        let client = Station::load(&homes[CLIENT], Some((data, &digest))).unwrap();
+        sample(&homes[0]).unwrap();
+        let expected = read(&homes[0]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let nonce = [11; 32];
+        std::thread::scope(|scope| {
+            let home = &homes[0];
+            let observer = &observer;
+            let job = scope.spawn(move || {
+                let (stream, _) = listener.accept()?;
+                let (stream, session, end) = respond(observer, stream, &context(observer))?;
+                answer_connected(home, observer, stream, session, end)
+            });
+            let end = Instant::now() + TIME;
+            let (stream, session) = connect(&client, 0, addr, &context(&client), end).unwrap();
+            let (observed, frame) = fetch_connected(&client, 0, &nonce, stream, session, end).unwrap();
+            assert!(observed == expected);
+            assert!(verify(&client, 0, &nonce, &frame).unwrap() == expected);
+            assert!(verify(&client, 0, &[12; 32], &frame).is_err());
+            assert!(verify(&client, 1, &nonce, &frame).is_err());
+            job.join().unwrap().unwrap();
+        });
+        assert!(read(&homes[0]).unwrap() == expected);
+    }
+
     #[test]
     fn older_does_not_count_or_veto() {
         let snap = Snapshot {
