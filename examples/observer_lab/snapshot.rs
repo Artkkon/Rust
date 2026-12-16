@@ -268,16 +268,21 @@ mod tests {
             unreachable!()
         };
         let nonce = [11; 32];
+        // Establish the TCP pair before spawning: a failed dial must not
+        // leave a scoped thread blocked forever in listener.accept().
+        let client_stream = TcpStream::connect_timeout(&addr.into(), TIME).unwrap();
+        let (observer_stream, _) = listener.accept().unwrap();
+        drop(listener);
         std::thread::scope(|scope| {
             let home = &homes[0];
             let observer = &observer;
             let job = scope.spawn(move || {
-                let (stream, _) = listener.accept()?;
-                let (stream, session, end) = respond(observer, stream, &context(observer))?;
+                let (stream, session, end) = respond(observer, observer_stream, &context(observer))?;
                 answer_connected(home, observer, stream, session, end)
             });
             let end = Instant::now() + TIME;
-            let (stream, session) = connect(&client, 0, addr, &context(&client), end).unwrap();
+            let (stream, session) =
+                initiate(&client, 0, client_stream, &context(&client), end).unwrap();
             let (observed, frame) = fetch_connected(&client, 0, &nonce, stream, session, end).unwrap();
             assert!(observed == expected);
             assert!(verify(&client, 0, &nonce, &frame).unwrap() == expected);
