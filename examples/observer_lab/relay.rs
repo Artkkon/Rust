@@ -196,7 +196,7 @@ mod tests {
         }
         snapshot::sample(&homes[0]).unwrap();
         let original = fs::read(homes[0].join("replica.lab")).unwrap();
-        for mixed in [false, true] {
+        for case in 0..3 {
             let gate = admission::Gate::load_snapshot(public, &digest, 0).unwrap();
             let left = TcpListener::bind("127.0.0.1:0").unwrap();
             let right = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -204,13 +204,24 @@ mod tests {
             let std::net::SocketAddr::V4(b) = right.local_addr().unwrap() else { unreachable!() };
             std::thread::scope(|scope| {
                 let relay = scope.spawn(|| exchange(&left, &right, Instant::now() + TIME, Some(&gate)));
-                if mixed {
+                if case == 1 {
                     let st = Station::load(&homes[0], None).unwrap();
                     assert!(admission::join(&st, a, false).is_err());
                     assert!(relay.join().unwrap().is_err());
                 } else {
                     let observer = scope.spawn(|| snapshot::join_gated(&homes[0], a));
-                    let client = snapshot::inspect_gated(&homes[CLIENT], 0, b);
+                    let client = if case == 2 {
+                        // Release an ephemeral local port to exercise real TCP
+                        // refusal. The two relay listeners remain bound.
+                        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let std::net::SocketAddr::V4(direct) = unused.local_addr().unwrap() else {
+                            unreachable!()
+                        };
+                        drop(unused);
+                        snapshot::inspect_auto(&homes[CLIENT], 0, direct, b)
+                    } else {
+                        snapshot::inspect_gated(&homes[CLIENT], 0, b)
+                    };
                     assert!(client.is_ok(), "{client:?}");
                     assert!(observer.join().unwrap().is_ok());
                     assert!(relay.join().unwrap().is_ok());

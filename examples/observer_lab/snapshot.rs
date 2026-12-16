@@ -103,6 +103,7 @@ fn answer_connected(
     let nonce = st.verify(QUERY, st.index, CLIENT, &request)?;
     let local = read(home)?;
     let frame = reply(st, &nonce, local);
+    stream.set_write_timeout(Some(remaining(end)?))?;
     stream.write_all(&noise::seal(&mut session, &frame))?;
     stream.shutdown(Shutdown::Write)?;
     println!(
@@ -126,7 +127,56 @@ pub(super) fn inspect_gated(home: &Path, i: usize, addr: SocketAddrV4) -> io::Re
     let nonce = random::<32>();
     let (stream, session, end) = relay::admission::snapshot_client_session(&st, i, addr)?;
     let (observed, _) = fetch_connected(&st, i, &nonce, stream, session, end)?;
-    println!("VERIFIED snapshot slot{i} version={} SHA256 {}", observed.version, hex(&observed.hash));
+    print_verified(i, observed);
+    Ok(())
+}
+
+fn print_verified(i: usize, observed: Snapshot) {
+    println!(
+        "VERIFIED snapshot slot{i} version={} SHA256 {}",
+        observed.version,
+        hex(&observed.hash)
+    );
+}
+
+// Only a failed direct TCP dial can select the snapshot relay. Errors from
+// Noise, admission, framing and signed observations are terminal.
+pub(super) fn inspect_auto(
+    home: &Path,
+    i: usize,
+    direct: SocketAddrV4,
+    via: SocketAddrV4,
+) -> io::Result<()> {
+    let st = Station::load(home, None)?;
+    require(
+        st.index == CLIENT
+            && i < CLIENT
+            && direct.port() != 0
+            && via.port() != 0
+            && direct != via
+            && (direct.ip().is_loopback() || direct.ip().is_private())
+            && (via.ip().is_loopback() || via.ip().is_private()),
+    )?;
+    let (stream, session, end) =
+        match TcpStream::connect_timeout(&direct.into(), Duration::from_secs(3)) {
+            Ok(stream) => {
+                println!("ROUTE DIRECT");
+                io::stdout().flush()?;
+                let end = Instant::now() + TIME;
+                let (stream, session) = initiate(&st, i, stream, &context(&st), end)?;
+                (stream, session, end)
+            }
+            Err(e) if relay::admission::unavailable(e.kind()) => {
+                println!("DIRECT UNAVAILABLE {:?}", e.kind());
+                println!("ROUTE GATED_RELAY");
+                io::stdout().flush()?;
+                relay::admission::snapshot_client_session(&st, i, via)?
+            }
+            Err(e) => return Err(e),
+        };
+    let nonce = random::<32>();
+    let (observed, _) = fetch_connected(&st, i, &nonce, stream, session, end)?;
+    print_verified(i, observed);
     Ok(())
 }
 
@@ -151,6 +201,7 @@ fn fetch_connected(
 ) -> io::Result<(Snapshot, Vec<u8>)> {
     require(st.index == CLIENT && i < CLIENT)?;
     let query = st.sign(QUERY, i, nonce);
+    stream.set_write_timeout(Some(remaining(end)?))?;
     stream.write_all(&noise::seal(&mut session, &query))?;
     stream.shutdown(Shutdown::Write)?;
     let response = record::<152>(&mut stream, &mut session, end)?;
@@ -307,6 +358,94 @@ mod tests {
             job.join().unwrap().unwrap();
         });
         assert!(read(&homes[0]).unwrap() == expected);
+    }
+
+    #[test]
+    fn auto_direct_never_contacts_relay_after_tcp_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let homes: Vec<_> = (0..=CLIENT).map(|i| data.join(i.to_string())).collect();
+        for (i, home) in homes.iter().enumerate() {
+            init(home, i).unwrap();
+            export(home, data).unwrap();
+        }
+        let digest = hex(&Roster::parse(&read_cards(data).unwrap()).unwrap().digest);
+        for home in &homes {
+            Station::load(home, Some((data, &digest))).unwrap();
+        }
+        sample(&homes[0]).unwrap();
+        let original = fs::read(homes[0].join(FILE)).unwrap();
+        let sentinel = TcpListener::bind("127.0.0.1:0").unwrap();
+        sentinel.set_nonblocking(true).unwrap();
+        let std::net::SocketAddr::V4(via) = sentinel.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let observer = Station::load(&homes[0], None).unwrap();
+        for case in 0..5 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let std::net::SocketAddr::V4(direct) = listener.local_addr().unwrap() else {
+                unreachable!()
+            };
+            std::thread::scope(|scope| {
+                let home = &homes[0];
+                let observer = &observer;
+                let server = scope.spawn(move || -> io::Result<()> {
+                    let until = Instant::now() + TIME;
+                    let stream = loop {
+                        remaining(until)?;
+                        match listener.accept() {
+                            Ok((s, _)) => break s,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    stream.set_nonblocking(false)?;
+                    // EOF, wrong pinned slot, wrong Noise context, and invalid
+                    // signed response must never be treated as dial failures.
+                    if case == 1 {
+                        return Ok(());
+                    }
+                    let ctx = if case == 2 {
+                        observer.channel_context()
+                    } else {
+                        context(observer)
+                    };
+                    let (mut stream, mut session, end) = respond(observer, stream, &ctx)?;
+                    if case == 3 {
+                        let request = record::<112>(&mut stream, &mut session, end)?;
+                        let nonce = observer.verify(QUERY, observer.index, CLIENT, &request)?;
+                        let mut frame = reply(observer, &nonce, read(home)?);
+                        frame[135] ^= 1;
+                        stream.set_write_timeout(Some(remaining(end)?))?;
+                        stream.write_all(&noise::seal(&mut session, &frame))?;
+                        return stream.shutdown(Shutdown::Write);
+                    }
+                    answer_connected(home, observer, stream, session, end)
+                });
+                let target = if case == 4 { 1 } else { 0 };
+                let result = inspect_auto(&homes[CLIENT], target, direct, via);
+                assert_eq!(result.is_ok(), case == 0, "{result:?}");
+                let served = server.join().unwrap();
+                assert_eq!(served.is_ok(), matches!(case, 0 | 1 | 3), "{served:?}");
+                assert!(matches!(sentinel.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            });
+        }
+        // Reject invalid role, slot and addresses before either socket is used.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let std::net::SocketAddr::V4(direct) = other.local_addr().unwrap() else {
+            unreachable!()
+        };
+        assert!(inspect_auto(&homes[0], 0, direct, via).is_err());
+        assert!(inspect_auto(&homes[CLIENT], CLIENT, direct, via).is_err());
+        assert!(inspect_auto(&homes[CLIENT], 0, via, via).is_err());
+        assert!(inspect_auto(&homes[CLIENT], 0, direct, "127.0.0.1:0".parse().unwrap()).is_err());
+        assert!(matches!(other.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert!(matches!(sentinel.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert_eq!(fs::read(homes[0].join(FILE)).unwrap(), original);
     }
 
     #[test]

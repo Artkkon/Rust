@@ -215,7 +215,7 @@ pub(crate) fn snapshot_client_session(
     Ok((stream, session, end))
 }
 
-fn unavailable(kind: io::ErrorKind) -> bool {
+pub(crate) fn unavailable(kind: io::ErrorKind) -> bool {
     retryable(kind)
         || matches!(
             kind,
@@ -277,6 +277,8 @@ mod tests {
             ConnectionReset,
             InvalidData,
             AddrNotAvailable,
+            Interrupted,
+            Other,
         ] {
             assert!(!unavailable(e));
         }
