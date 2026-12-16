@@ -89,7 +89,7 @@ pub(super) fn serve(home: &Path, addr: SocketAddrV4) -> io::Result<()> {
 }
 
 // Keep signed snapshot messages independent of socket establishment.
-// A future admitted relay can supply an authenticated snapshot session;
+// An admitted relay can supply an authenticated snapshot session;
 // this handler neither chooses a route nor grants repair authority.
 fn answer_connected(
     home: &Path,
@@ -111,6 +111,22 @@ fn answer_connected(
         local.version,
         hex(&local.hash)
     );
+    Ok(())
+}
+
+pub(super) fn join_gated(home: &Path, addr: SocketAddrV4) -> io::Result<()> {
+    let st = Station::load(home, None)?;
+    let (stream, session, end) = relay::admission::snapshot_join_session(&st, addr)?;
+    answer_connected(home, &st, stream, session, end)
+}
+
+// One signed observation only, not a quorum or permission to repair.
+pub(super) fn inspect_gated(home: &Path, i: usize, addr: SocketAddrV4) -> io::Result<()> {
+    let st = Station::load(home, None)?;
+    let nonce = random::<32>();
+    let (stream, session, end) = relay::admission::snapshot_client_session(&st, i, addr)?;
+    let (observed, _) = fetch_connected(&st, i, &nonce, stream, session, end)?;
+    println!("VERIFIED snapshot slot{i} version={} SHA256 {}", observed.version, hex(&observed.hash));
     Ok(())
 }
 

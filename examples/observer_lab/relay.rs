@@ -29,8 +29,8 @@ fn send(stream: &mut TcpStream, data: &[u8], end: Instant) -> io::Result<()> {
     stream.write_all(data)
 }
 
-fn finish(from: &mut TcpStream, to: &mut TcpStream, end: Instant) -> io::Result<()> {
-    let frame = receive::<112>(from, end)?;
+fn finish<const N: usize>(from: &mut TcpStream, to: &mut TcpStream, end: Instant) -> io::Result<()> {
+    let frame = receive::<N>(from, end)?;
     from.set_read_timeout(Some(remaining(end)?))?;
     if from.read(&mut [0])? != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing bytes"));
@@ -62,6 +62,8 @@ fn exchange(
 ) -> io::Result<()> {
     let mut observer = stage("wait-observer", take(left, until))?;
     let admission = gate.map(|g| (g, random::<32>()));
+    let paired = gate.map_or(PAIRED, |g| g.paired());
+    let snapshot = gate.is_some_and(|g| g.is_snapshot());
     if let Some((g, n)) = &admission {
         stage("admit-observer", g.check(&mut observer, false, n, until))?;
     }
@@ -70,17 +72,21 @@ fn exchange(
     let mut client = stage("wait-client", take(right, until))?;
     if let Some((g, n)) = &admission {
         stage("admit-client", g.check(&mut client, true, n, until))?;
-        stage("pair-client", send(&mut client, &PAIRED, until))?;
+        stage("pair-client", send(&mut client, &paired, until))?;
         println!("ADMITTED both roles");
     }
     let end = Instant::now() + TIME;
-    stage("pair", send(&mut observer, &PAIRED, end))?;
+    stage("pair", send(&mut observer, &paired, end))?;
     let first = stage("client-hello", receive::<48>(&mut client, end))?;
     stage("to-observer", send(&mut observer, &first, end))?;
     let second = stage("observer-hello", receive::<48>(&mut observer, end))?;
     stage("to-client", send(&mut client, &second, end))?;
-    stage("request", finish(&mut client, &mut observer, end))?;
-    stage("response", finish(&mut observer, &mut client, end))
+    stage("request", finish::<112>(&mut client, &mut observer, end))?;
+    if snapshot {
+        stage("response", finish::<152>(&mut observer, &mut client, end))
+    } else {
+        stage("response", finish::<112>(&mut observer, &mut client, end))
+    }
 }
 
 fn bind(observer: SocketAddrV4, client: SocketAddrV4) -> io::Result<(TcpListener, TcpListener)> {
@@ -111,11 +117,12 @@ pub(super) fn rounds(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "COUNT must be 1..32"))?;
     let (left, right) = bind(observer, client)?;
     let mut failed = 0;
+    let label = if gate.is_some_and(|g| g.is_snapshot()) { "snapshot" } else { "probe" };
     for n in 1..=limit {
         println!("ROUND {n}/{limit} WAITING OBSERVER");
         io::stdout().flush()?;
         match exchange(&left, &right, Instant::now() + WAIT, gate) {
-            Ok(()) => println!("ROUND {n}/{limit} FORWARDED one probe"),
+            Ok(()) => println!("ROUND {n}/{limit} FORWARDED one {label}"),
             Err(e) => {
                 failed += 1;
                 println!("ROUND {n}/{limit} FAILED {e}");
@@ -152,11 +159,67 @@ mod tests {
             let (mut output, mut sink) = pair();
             source.write_all(&vec![0; n]).unwrap();
             source.shutdown(Shutdown::Write).unwrap();
-            assert!(finish(&mut input, &mut output, Instant::now() + TIME).is_err());
+            assert!(finish::<112>(&mut input, &mut output, Instant::now() + TIME).is_err());
             drop(output);
             assert_eq!(sink.read(&mut [0]).unwrap(), 0);
         }
     }
+    #[test]
+    fn snapshot_frames_are_exact_and_reject_trailing_bytes() {
+        for n in [151, 152, 153] {
+            let (mut source, mut input) = pair();
+            let (mut output, mut sink) = pair();
+            source.write_all(&vec![7; n]).unwrap();
+            source.shutdown(Shutdown::Write).unwrap();
+            let result = finish::<152>(&mut input, &mut output, Instant::now() + TIME);
+            assert_eq!(result.is_ok(), n == 152);
+            drop(output);
+            sink.set_read_timeout(Some(TIME)).unwrap();
+            let mut observed = Vec::new();
+            sink.read_to_end(&mut observed).unwrap();
+            assert_eq!(observed, if n == 152 { vec![7; 152] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn gated_snapshot_round_and_probe_mode_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path();
+        let homes: Vec<_> = (0..=CLIENT).map(|i| public.join(i.to_string())).collect();
+        for (i, home) in homes.iter().enumerate() {
+            init(home, i).unwrap();
+            export(home, public).unwrap();
+        }
+        let digest = hex(&Roster::parse(&read_cards(public).unwrap()).unwrap().digest);
+        for home in &homes {
+            Station::load(home, Some((public, &digest))).unwrap();
+        }
+        snapshot::sample(&homes[0]).unwrap();
+        let original = fs::read(homes[0].join("replica.lab")).unwrap();
+        for mixed in [false, true] {
+            let gate = admission::Gate::load_snapshot(public, &digest, 0).unwrap();
+            let left = TcpListener::bind("127.0.0.1:0").unwrap();
+            let right = TcpListener::bind("127.0.0.1:0").unwrap();
+            let std::net::SocketAddr::V4(a) = left.local_addr().unwrap() else { unreachable!() };
+            let std::net::SocketAddr::V4(b) = right.local_addr().unwrap() else { unreachable!() };
+            std::thread::scope(|scope| {
+                let relay = scope.spawn(|| exchange(&left, &right, Instant::now() + TIME, Some(&gate)));
+                if mixed {
+                    let st = Station::load(&homes[0], None).unwrap();
+                    assert!(admission::join(&st, a, false).is_err());
+                    assert!(relay.join().unwrap().is_err());
+                } else {
+                    let observer = scope.spawn(|| snapshot::join_gated(&homes[0], a));
+                    let client = snapshot::inspect_gated(&homes[CLIENT], 0, b);
+                    assert!(client.is_ok(), "{client:?}");
+                    assert!(observer.join().unwrap().is_ok());
+                    assert!(relay.join().unwrap().is_ok());
+                }
+            });
+        }
+        assert_eq!(fs::read(homes[0].join("replica.lab")).unwrap(), original);
+    }
+
     #[test]
     fn pairing_has_a_deadline() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();

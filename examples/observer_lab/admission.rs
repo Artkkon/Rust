@@ -5,13 +5,60 @@ const MAGIC: &[u8; 4] = b"DHA1";
 const OBSERVER: &[u8] = b"DecentralHost/RelayAdmission/observer/v1\0";
 const PROBER: &[u8] = b"DecentralHost/RelayAdmission/client/v1\0";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Probe,
+    Snapshot,
+}
+
+impl Mode {
+    fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Probe => MAGIC,
+            Self::Snapshot => b"DHA2",
+        }
+    }
+
+    fn domain(self, client: bool) -> &'static [u8] {
+        match (self, client) {
+            (Self::Probe, false) => OBSERVER,
+            (Self::Probe, true) => PROBER,
+            (Self::Snapshot, false) => b"DecentralHost/RelaySnapshot/observer/v1\0",
+            (Self::Snapshot, true) => b"DecentralHost/RelaySnapshot/client/v1\0",
+        }
+    }
+
+    fn paired(self) -> [u8; 4] {
+        match self {
+            Self::Probe => PAIRED,
+            Self::Snapshot => *b"DHS2",
+        }
+    }
+
+    fn channel_domain(self) -> &'static [u8] {
+        match self {
+            Self::Probe => b"DecentralHost/RelayAdmission/channel/v1\0",
+            Self::Snapshot => b"DecentralHost/RelaySnapshot/channel/v1\0",
+        }
+    }
+}
+
 pub(crate) struct Gate {
     roster: Roster,
     target: usize,
+    mode: Mode,
 }
 
 impl Gate {
     pub(crate) fn load(dir: &Path, digest: &str, target: usize) -> io::Result<Self> {
+        Self::load_mode(dir, digest, target, Mode::Probe)
+    }
+
+    pub(crate) fn load_snapshot(dir: &Path, digest: &str, target: usize) -> io::Result<Self> {
+        Self::load_mode(dir, digest, target, Mode::Snapshot)
+    }
+
+    fn load_mode(dir: &Path, digest: &str, target: usize, mode: Mode) -> io::Result<Self> {
         let roster = Roster::parse(&read_cards(dir)?)?;
         if target >= CLIENT || hex(&roster.digest) != digest {
             return Err(io::Error::new(
@@ -19,15 +66,20 @@ impl Gate {
                 "invalid relay roster pin or observer slot",
             ));
         }
-        Ok(Self { roster, target })
+        Ok(Self { roster, target, mode })
+    }
+
+    pub(super) fn is_snapshot(&self) -> bool {
+        self.mode == Mode::Snapshot
+    }
+
+    pub(super) fn paired(&self) -> [u8; 4] {
+        self.mode.paired()
     }
 
     fn verify(&self, client: bool, nonce: &Key, sig: &[u8; 64]) -> io::Result<()> {
-        let (domain, index) = if client {
-            (PROBER, CLIENT)
-        } else {
-            (OBSERVER, self.target)
-        };
+        let domain = self.mode.domain(client);
+        let index = if client { CLIENT } else { self.target };
         let msg = [domain, &self.roster.digest, &[self.target as u8], nonce].concat();
         self.roster.signing[index]
             .verify_strict(&msg, &Signature::from_bytes(sig))
@@ -42,16 +94,16 @@ impl Gate {
         until: Instant,
     ) -> io::Result<()> {
         let end = until.min(Instant::now() + TIME);
-        send(s, &[MAGIC.as_slice(), nonce].concat(), end)?;
+        send(s, &[self.mode.magic().as_slice(), nonce].concat(), end)?;
         self.verify(client, nonce, &receive::<64>(s, end)?)?;
         remaining(end)?;
         Ok(())
     }
 }
 
-fn context(st: &Station, nonce: &Key) -> Key {
+fn context(st: &Station, nonce: &Key, mode: Mode) -> Key {
     Sha256::new()
-        .chain_update(b"DecentralHost/RelayAdmission/channel/v1\0")
+        .chain_update(mode.channel_domain())
         .chain_update(st.roster.digest)
         .chain_update(nonce)
         .finalize()
@@ -97,9 +149,10 @@ fn enter(
     target: usize,
     addr: SocketAddrV4,
     wait: bool,
+    mode: Mode,
 ) -> io::Result<(TcpStream, Key)> {
     require(target < CLIENT && addr.port() != 0 && (st.index == target || st.index == CLIENT))?;
-    let domain = if st.index == CLIENT { PROBER } else { OBSERVER };
+    let domain = mode.domain(st.index == CLIENT);
     let start = Instant::now();
     let mut s = if wait {
         wait_for_relay(addr, start + STARTUP)?
@@ -116,15 +169,15 @@ fn enter(
     };
     let challenge = receive::<36>(&mut s, challenge_end)?;
     let end = if wait { Instant::now() + TIME } else { end };
-    require(&challenge[..4] == MAGIC)?;
+    require(&challenge[..4] == mode.magic())?;
     let nonce: Key = challenge[4..].try_into().unwrap();
     let proof = st.sign(domain, target, &nonce);
     send(&mut s, &proof[32..], end)?;
-    Ok((s, context(st, &nonce)))
+    Ok((s, context(st, &nonce, mode)))
 }
 
 pub(crate) fn join(st: &Station, addr: SocketAddrV4, wait: bool) -> io::Result<()> {
-    let (mut s, ctx) = enter(st, st.index, addr, wait)?;
+    let (mut s, ctx) = enter(st, st.index, addr, wait, Mode::Probe)?;
     require(receive::<4>(&mut s, Instant::now() + WAIT)? == PAIRED)?;
     let (stream, session, end) = respond(st, s, &ctx)?;
     answer_probe(st, stream, session, end)
@@ -132,11 +185,34 @@ pub(crate) fn join(st: &Station, addr: SocketAddrV4, wait: bool) -> io::Result<(
 
 pub(crate) fn probe(st: &Station, target: usize, addr: SocketAddrV4, wait: bool) -> io::Result<()> {
     require(st.index == CLIENT)?;
-    let (mut s, ctx) = enter(st, target, addr, wait)?;
+    let (mut s, ctx) = enter(st, target, addr, wait, Mode::Probe)?;
     require(receive::<4>(&mut s, Instant::now() + TIME)? == PAIRED)?;
     let end = Instant::now() + TIME;
     let (stream, session) = initiate(st, target, s, &ctx, end)?;
     send_probe(st, target, stream, session, end)
+}
+
+// Snapshot admission is deliberately incompatible with probe admission.
+pub(crate) fn snapshot_join_session(
+    st: &Station,
+    addr: SocketAddrV4,
+) -> io::Result<(TcpStream, snow::TransportState, Instant)> {
+    let (mut s, ctx) = enter(st, st.index, addr, false, Mode::Snapshot)?;
+    require(receive::<4>(&mut s, Instant::now() + WAIT)? == Mode::Snapshot.paired())?;
+    respond(st, s, &ctx)
+}
+
+pub(crate) fn snapshot_client_session(
+    st: &Station,
+    target: usize,
+    addr: SocketAddrV4,
+) -> io::Result<(TcpStream, snow::TransportState, Instant)> {
+    require(st.index == CLIENT)?;
+    let (mut s, ctx) = enter(st, target, addr, false, Mode::Snapshot)?;
+    require(receive::<4>(&mut s, Instant::now() + TIME)? == Mode::Snapshot.paired())?;
+    let end = Instant::now() + TIME;
+    let (stream, session) = initiate(st, target, s, &ctx, end)?;
+    Ok((stream, session, end))
 }
 
 fn unavailable(kind: io::ErrorKind) -> bool {
@@ -253,6 +329,12 @@ mod tests {
         let proof = client.sign(PROBER, 0, &nonce);
         let sig = proof[32..].try_into().unwrap();
         gate.verify(true, &nonce, sig).unwrap();
+        let snapshot = Gate::load_snapshot(data, &digest, 0).unwrap();
+        assert!(snapshot.verify(true, &nonce, sig).is_err());
+        let proof = client.sign(Mode::Snapshot.domain(true), 0, &nonce);
+        snapshot.verify(true, &nonce, proof[32..].try_into().unwrap()).unwrap();
+        assert!(gate.verify(true, &nonce, proof[32..].try_into().unwrap()).is_err());
+        assert_ne!(context(&client, &nonce, Mode::Probe), context(&client, &nonce, Mode::Snapshot));
         assert!(gate.verify(false, &nonce, sig).is_err());
         assert!(gate.verify(true, &[8; 32], sig).is_err());
         gate.target = 1;

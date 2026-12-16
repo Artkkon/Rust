@@ -20,7 +20,7 @@ use std::{
 
 const CARD: usize = 4 + 1 + 64 + 64;
 const ROSTER: usize = 6 * CARD;
-const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | repair-once HOME PRIVATE_IPV4:PORT | repair HOME SLOT ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | relay-once OBSERVER_BIND CLIENT_BIND | relay-rounds OBSERVER_BIND CLIENT_BIND COUNT | join-once HOME RELAY_ADDR | relay-gated OBSERVER_BIND CLIENT_BIND COUNT PUBLIC_DIR ROSTER_SHA256 SLOT | join-gated HOME RELAY_ADDR | probe-gated HOME SLOT RELAY_ADDR | join-wait HOME RELAY_ADDR | probe-wait HOME SLOT RELAY_ADDR | probe-auto HOME SLOT DIRECT_ADDR RELAY_ADDR";
+const USAGE:&str="dh_observer_lab init HOME SLOT | export HOME PUBLIC_DIR | inspect PUBLIC_DIR | pin HOME PUBLIC_DIR SHA256 | serve-once HOME PRIVATE_IPV4:PORT | probe HOME OBSERVER_SLOT PRIVATE_IPV4:PORT | sample HOME | observe-once HOME PRIVATE_IPV4:PORT | confirm HOME ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | repair-once HOME PRIVATE_IPV4:PORT | repair HOME SLOT ADDR0 ADDR1 ADDR2 ADDR3 ADDR4 | relay-once OBSERVER_BIND CLIENT_BIND | relay-rounds OBSERVER_BIND CLIENT_BIND COUNT | join-once HOME RELAY_ADDR | relay-gated OBSERVER_BIND CLIENT_BIND COUNT PUBLIC_DIR ROSTER_SHA256 SLOT | join-gated HOME RELAY_ADDR | probe-gated HOME SLOT RELAY_ADDR | join-wait HOME RELAY_ADDR | probe-wait HOME SLOT RELAY_ADDR | probe-auto HOME SLOT DIRECT_ADDR RELAY_ADDR | relay-snapshot-gated OBSERVER_BIND CLIENT_BIND COUNT PUBLIC_DIR ROSTER_SHA256 SLOT | snapshot-join-gated HOME RELAY_ADDR | snapshot-inspect-gated HOME SLOT RELAY_ADDR";
 const CARD_DOMAIN: &[u8] = b"DecentralHost/ObserverPreflight/card/v1\0";
 const REQUEST: &[u8] = b"DecentralHost/ObserverPreflight/request/v1\0";
 const RESPONSE: &[u8] = b"DecentralHost/ObserverPreflight/response/v1\0";
@@ -377,6 +377,16 @@ fn run(args: &[String]) -> io::Result<()> {
             let st = Station::load(Path::new(home), Some((Path::new(dir), pin)))?;
             println!("PINNED {} {}", st.index, hex(&st.roster.digest));
             Ok(())
+        }
+        [op, observer, client, count, public, digest, i] if op == "relay-snapshot-gated" => {
+            let gate = relay::admission::Gate::load_snapshot(Path::new(public), digest, slot(i)?)?;
+            relay::rounds(address(observer)?, address(client)?, count, Some(&gate))
+        }
+        [op, home, addr] if op == "snapshot-join-gated" => {
+            snapshot::join_gated(Path::new(home), address(addr)?)
+        }
+        [op, home, i, addr] if op == "snapshot-inspect-gated" => {
+            snapshot::inspect_gated(Path::new(home), slot(i)?, address(addr)?)
         }
         [op, observer, client, count, public, digest, i] if op == "relay-gated" => {
             let gate = relay::admission::Gate::load(Path::new(public), digest, slot(i)?)?;
