@@ -526,9 +526,109 @@ mod tests {
             let (stream, session, limit) =
                 snapshot_client_until(&client, 0, addr, Some(end)).unwrap();
             assert_eq!(limit, end);
-            snapshot::check_queued_snapshot(&client, &homes[0], stream, session, limit);
+            snapshot::check_queued_snapshot(&client, &homes[0], stream, session, limit).unwrap();
             observer.join().unwrap().unwrap();
             relay.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn snapshot_relay_deadline_waiting_for_noise() {
+        delayed_observer(Delay::Noise);
+    }
+
+    #[test]
+    fn snapshot_relay_deadline_waiting_for_signed_reply() {
+        delayed_observer(Delay::Reply);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Delay {
+        Noise,
+        Reply,
+    }
+
+    fn delayed_observer(delay: Delay) {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, client, gate) = snapshot_fixture(dir.path());
+        let observer = Station::load(&homes[0], None).unwrap();
+        let left = TcpListener::bind("127.0.0.1:0").unwrap();
+        let right = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(a) = left.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let std::net::SocketAddr::V4(b) = right.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let deadline = Instant::now() + Duration::from_millis(2400);
+        std::thread::scope(|scope| {
+            let relay = scope.spawn(|| exchange(&left, &right, Instant::now() + TIME, Some(&gate)));
+            let peer = scope.spawn(|| {
+                // Consume part of the shared budget before pairing.
+                std::thread::sleep(Duration::from_millis(1000));
+                let stream = match delay {
+                    Delay::Noise => {
+                        let (mut stream, ctx) =
+                            enter(&observer, 0, a, false, Mode::Snapshot, None).unwrap();
+                        assert_eq!(
+                            receive::<4>(&mut stream, deadline).unwrap(),
+                            Mode::Snapshot.paired()
+                        );
+                        let hello = receive(&mut stream, deadline).unwrap();
+                        noise::respond(
+                            0,
+                            &ctx,
+                            &hello,
+                            &observer.id.transport,
+                            &observer.roster.transport[CLIENT],
+                        )
+                        .unwrap();
+                        stream
+                    }
+                    Delay::Reply => {
+                        let (mut stream, session, _) = snapshot_join_session(&observer, a).unwrap();
+                        snapshot::prepare_delayed_reply(
+                            &observer,
+                            &homes[0],
+                            &mut stream,
+                            session,
+                            deadline,
+                        );
+                        stream
+                    }
+                };
+                // The join handle owns the open socket until the client returns.
+                (stream, Instant::now())
+            });
+            let session = snapshot_client_until(&client, 0, b, Some(deadline));
+            let (err, stage) = match delay {
+                Delay::Noise => (
+                    session.err().expect("unexpected Noise response"),
+                    "observer-hello",
+                ),
+                Delay::Reply => {
+                    let (stream, session, limit) = session.unwrap();
+                    assert_eq!(limit, deadline);
+                    (
+                        snapshot::check_queued_snapshot(&client, &homes[0], stream, session, limit)
+                            .unwrap_err(),
+                        "response",
+                    )
+                }
+            };
+            let finished = Instant::now();
+            let (stream, ready) = peer.join().unwrap();
+            drop(stream);
+            let failure = relay.join().unwrap().unwrap_err().to_string();
+            assert!(
+                failure.starts_with(&format!("PEER_CLOSED stage={stage} ")),
+                "{failure}"
+            );
+            assert!(
+                ready + Duration::from_millis(200) < deadline,
+                "observer reached phase too late"
+            );
+            assert_timeout(err, finished, deadline, Duration::from_millis(800));
         });
     }
 
@@ -609,7 +709,7 @@ mod tests {
                 assert_eq!(receive::<4>(&mut queued, end).unwrap(), mode.paired());
                 let ctx = context(&client, &nonce, mode);
                 let (stream, session) = initiate(&client, 0, queued, &ctx, end).unwrap();
-                snapshot::check_queued_snapshot(&client, &homes[0], stream, session, end);
+                snapshot::check_queued_snapshot(&client, &homes[0], stream, session, end).unwrap();
             } else {
                 assert!(
                     matches!(case, QueueCase::CloseFirst | QueueCase::Deadline),

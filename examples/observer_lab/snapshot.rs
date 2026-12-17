@@ -138,9 +138,24 @@ pub(super) fn check_queued_snapshot(
     stream: TcpStream,
     session: snow::TransportState,
     end: Instant,
-) {
-    let (observed, _) = fetch_connected(st, 0, &random::<32>(), stream, session, end).unwrap();
+) -> io::Result<()> {
+    let (observed, _) = fetch_connected(st, 0, &random::<32>(), stream, session, end)?;
     assert!(observed == read(home).unwrap());
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn prepare_delayed_reply(
+    st: &Station,
+    home: &Path,
+    stream: &mut TcpStream,
+    mut session: snow::TransportState,
+    end: Instant,
+) {
+    let query = record::<112>(stream, &mut session, end).unwrap();
+    let nonce = st.verify(QUERY, st.index, CLIENT, &query).unwrap();
+    let signed = reply(st, &nonce, read(home).unwrap());
+    assert_eq!(noise::seal(&mut session, &signed).len(), 152);
 }
 
 fn print_verified(i: usize, observed: Snapshot) {
