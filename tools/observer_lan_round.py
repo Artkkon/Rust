@@ -51,9 +51,10 @@ def ready(child):
     return endpoint(line[6:], local=True)
 
 
-def run_round(exe, base, remote, offline=(), snapshot=False, repair=None, gated=False):
-    if gated and (repair is not None or not snapshot or 0 in offline):
-        raise ValueError("gated snapshot requires observer 0 and excludes repair")
+def run_round(exe, base, remote, offline=(), snapshot=False, repair=None, gated=False,
+              require_remote=False):
+    if (gated or require_remote) and (repair is not None or not snapshot or 0 in offline):
+        raise ValueError("physical snapshot requires observer 0 and excludes repair")
     children = {}
     addresses = {}
     client = base / "node5"
@@ -85,8 +86,10 @@ def run_round(exe, base, remote, offline=(), snapshot=False, repair=None, gated=
             args = [addresses.get(slot, "-") for slot in range(5)]
             if gated:
                 args[0] = "gated@" + args[0]
+            if gated or require_remote:
+                op = "confirm-routed" if gated else "confirm"
                 result = subprocess.run(
-                    [exe, "confirm-routed", client, *args], stdin=subprocess.DEVNULL,
+                    [exe, op, client, *args], stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, timeout=30,
                 )
                 sys.stdout.buffer.write(result.stdout)
@@ -96,7 +99,8 @@ def run_round(exe, base, remote, offline=(), snapshot=False, repair=None, gated=
                 if result.returncode:
                     return result.returncode
                 if result.stdout.splitlines().count(b"slot0 Match") != 1:
-                    print("INCOMPLETE gated snapshot: slot0 did not match", file=sys.stderr)
+                    route = "gated" if gated else "direct"
+                    print(f"INCOMPLETE {route} snapshot: slot0 did not match", file=sys.stderr)
                     return 1
                 return 0
             cmd = [exe, "confirm", client] if snapshot else [exe, "repair", client, str(repair)]
@@ -140,12 +144,15 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--repair", type=int, choices=range(5), help="repair one synthetic v1 sample")
     mode.add_argument("--snapshot", action="store_true", help="compare signed replica.lab snapshots")
+    mode.add_argument("--snapshot-direct", action="store_true",
+                      help="require a direct match from slot 0 and a confirmed round")
     mode.add_argument("--snapshot-gated", action="store_true",
                       help="require slot 0 via a snapshot relay and a confirmed round")
     parser.add_argument("--offline", nargs="+", type=int, choices=range(5), default=[])
     args = parser.parse_args()
-    if args.snapshot_gated and 0 in args.offline:
-        parser.error("--snapshot-gated requires observer 0")
+    physical = args.snapshot_direct or args.snapshot_gated
+    if physical and 0 in args.offline:
+        parser.error("physical snapshot requires observer 0")
     if args.repair is not None and args.offline:
         parser.error("repair requires all five observers")
     if len(set(args.offline)) != len(args.offline):
@@ -153,9 +160,9 @@ def main():
     try:
         statuses = run_round(args.binary.resolve(strict=True), args.base.resolve(strict=True),
                              endpoint(args.observer0), args.offline,
-                             snapshot=args.snapshot or args.snapshot_gated,
-                             repair=args.repair, gated=args.snapshot_gated)
-        if args.snapshot or args.snapshot_gated or args.repair is not None:
+                             snapshot=args.snapshot or physical, repair=args.repair,
+                             gated=args.snapshot_gated, require_remote=physical)
+        if args.snapshot or physical or args.repair is not None:
             return statuses
     except (OSError, ValueError, RuntimeError, FutureTimeout, subprocess.TimeoutExpired) as error:
         print(f"Setup failed: {error}", file=sys.stderr)

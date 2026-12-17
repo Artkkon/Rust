@@ -80,24 +80,30 @@ def reject_duplicate_before_dial(run, homes):
     print("PASS duplicate final route rejected before any direct or gated dial")
 
 
-def gated_runner_checks(exe, homes, public, digest, runner):
+def physical_runner_checks(exe, homes, public, digest, runner):
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))
         remote = f"127.0.0.1:{closed.getsockname()[1]}"
-        cmd = [sys.executable, runner, exe, homes[5].parent, remote, "--snapshot-gated"]
-        for invalid in (["--offline", "0"], ["--repair", "1"], ["--snapshot"]):
-            result = subprocess.run([*cmd, *invalid], capture_output=True, timeout=10)
-            if result.returncode != 2:
-                raise RuntimeError("incompatible gated mode accepted")
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
-        if (result.returncode != 1 or "slot0 Unconfirmed" not in result.stdout.splitlines()
-                or "CONFIRMED snapshot 4/5" not in result.stdout
-                or "INCOMPLETE gated snapshot" not in result.stderr):
-            raise RuntimeError(f"missing remote not detected: {result.stdout} {result.stderr}")
+        cmd = [sys.executable, runner, exe, homes[5].parent, remote]
+        for mode in ("direct", "gated"):
+            for invalid in (["--offline", "0"], ["--repair", "1"], ["--snapshot"]):
+                result = subprocess.run([*cmd, f"--snapshot-{mode}", *invalid],
+                                        capture_output=True, timeout=10)
+                if result.returncode != 2:
+                    raise RuntimeError(f"incompatible {mode} mode accepted")
+        # Same unavailable endpoint: legacy quorum succeeds, physical checks fail.
+        for mode in ("", "-direct", "-gated"):
+            result = subprocess.run([*cmd, "--snapshot" + mode], capture_output=True,
+                                    text=True, timeout=35)
+            if (result.returncode != int(bool(mode))
+                    or "slot0 Unconfirmed" not in result.stdout.splitlines()
+                    or "CONFIRMED snapshot 4/5" not in result.stdout
+                    or (mode and f"INCOMPLETE {mode[1:]} snapshot" not in result.stderr)):
+                raise RuntimeError(f"unexpected {mode} result: {result.stdout} {result.stderr}")
 
     routed_round(exe, homes, public, digest, (), "CONFIRMED", 5, runner=runner)
     routed_round(exe, homes, public, digest, (1,), "CONFIRMED", 4, runner=runner)
-    print("PASS gated runner: 5/5, 4/5, missing remote despite local quorum, invalid flags")
+    print("PASS physical runners: missing slot0 despite quorum, legacy 4/5, invalid flags")
 
 
 def routed_round(exe, homes, public, digest, missing, label, matches, runner=None):
@@ -424,7 +430,8 @@ def main(binary, rounds=False):
                         line = child.stdout.readline().strip()
                         if not line.startswith("READY 127.0.0.1:"):
                             raise RuntimeError("snapshot listener failed")
-                        args = [sys.executable, runner, exe, base, line.split()[1], "--snapshot"]
+                        flag = "--snapshot-direct" if missing or (not altered and version == 1) else "--snapshot"
+                        args = [sys.executable, runner, exe, base, line.split()[1], flag]
                         if missing:
                             args.extend(["--offline", *map(str, missing)])
                         check = subprocess.run(args, capture_output=True, text=True, timeout=60)
@@ -439,11 +446,11 @@ def main(binary, rounds=False):
                         if child.poll() is None:
                             child.kill()
                             child.wait()
-            print("PASS snapshots 5/5, 4/5, 3/5, fork veto, newer veto, 5/5")
+            print("PASS direct snapshots 5/5, 4/5, 3/5, fork veto, newer veto, 5/5")
             damaged = saved[:-1] + bytes([saved[-1] ^ 1])
             newer = saved[:4] + (2).to_bytes(8, "big") + saved[12:]
             reject_duplicate_before_dial(run, homes)
-            gated_runner_checks(exe, homes, relay_public, digest, runner)
+            physical_runner_checks(exe, homes, relay_public, digest, runner)
             last = homes[4] / "replica.lab"
             for data, missing, label, matches in [
                 (saved, (), "CONFIRMED", 5),
