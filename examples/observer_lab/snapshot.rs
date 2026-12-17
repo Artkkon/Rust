@@ -238,19 +238,40 @@ fn verdict(votes: &[Vote; CLIENT]) -> (&'static str, usize) {
     };
     (label, count)
 }
-pub(super) fn confirm(home: &Path, addrs: &[String]) -> io::Result<()> {
-    let st = Station::load(home, None)?;
-    require(st.index == CLIENT && addrs.len() == CLIENT)?;
-    let expected = read(home)?;
+
+#[derive(Clone, Copy)]
+enum Route {
+    Direct(SocketAddrV4),
+    Gated(SocketAddrV4),
+}
+
+fn routes(addrs: &[String], routed: bool) -> io::Result<[Option<Route>; CLIENT]> {
+    require(addrs.len() == CLIENT)?;
     let mut endpoints = [None; CLIENT];
+    let mut seen = Vec::new();
     for (i, text) in addrs.iter().enumerate() {
         if text == "-" {
             continue;
         }
-        let addr = address(text)?;
-        require(addr.port() != 0 && !endpoints.contains(&Some(addr)))?;
-        endpoints[i] = Some(addr);
+        let via = text.strip_prefix("gated@");
+        require(routed || via.is_none())?;
+        let addr = address(via.unwrap_or(text))?;
+        require(addr.port() != 0 && !seen.contains(&addr))?;
+        seen.push(addr);
+        endpoints[i] = Some(if via.is_some() {
+            Route::Gated(addr)
+        } else {
+            Route::Direct(addr)
+        });
     }
+    Ok(endpoints)
+}
+
+pub(super) fn confirm(home: &Path, addrs: &[String], routed: bool) -> io::Result<()> {
+    let endpoints = routes(addrs, routed)?;
+    let st = Station::load(home, None)?;
+    require(st.index == CLIENT)?;
+    let expected = read(home)?;
     let nonce = random::<32>();
     let end = Instant::now() + TIME;
     let mut votes = std::array::from_fn(|_| Vote::Offline);
@@ -259,11 +280,17 @@ pub(super) fn confirm(home: &Path, addrs: &[String]) -> io::Result<()> {
         let station = &st;
         let challenge = &*nonce;
         for (i, endpoint) in endpoints.into_iter().enumerate() {
-            if let Some(addr) = endpoint {
-                jobs.push((
-                    i,
-                    scope.spawn(move || fetch(station, i, addr, challenge, end)),
-                ));
+            if let Some(route) = endpoint {
+                let job = scope.spawn(move || match route {
+                    Route::Direct(addr) => fetch(station, i, addr, challenge, end),
+                    Route::Gated(addr) => {
+                        let (stream, session, _) = relay::admission::snapshot_client_until(
+                            station, i, addr, Some(end),
+                        )?;
+                        fetch_connected(station, i, challenge, stream, session, end)
+                    }
+                });
+                jobs.push((i, job));
             }
         }
         // Never stop at four matches. A valid final reply can veto them.
@@ -291,6 +318,32 @@ pub(super) fn confirm(home: &Path, addrs: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn routed_inputs_are_explicit_and_unique_before_dial() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut args = [addr.clone(), "-".into(), "-".into(), "-".into(), "-".into()];
+        assert!(routes(&args[..4], true).is_err());
+        for bad in [
+            &addr[..],
+            &format!("gated@{addr}"),
+            "gated@127.0.0.1:0",
+            "gated@192.0.2.1:80",
+            "gated@",
+            "auto@127.0.0.1:80",
+            "gated@[::1]:80",
+        ] {
+            args[4] = bad.into();
+            assert!(routes(&args, true).is_err());
+        }
+        args[0] = "-".into();
+        args[4] = format!("gated@{addr}");
+        assert!(routes(&args, false).is_err());
+        assert!(matches!(routes(&args, true).unwrap()[4], Some(Route::Gated(_))));
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
+
     #[test]
     fn signatures_bind_round_slot_and_hash() {
         let dir = tempfile::tempdir().unwrap();

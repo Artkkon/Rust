@@ -56,6 +56,65 @@ def delayed_relay(exe, homes, public, digest, slot):
                 child.stderr.close()
 
 
+def routed_round(exe, homes, public, digest, missing, label, matches):
+    children = []
+    before = [(home / "replica.lab").read_bytes() for home in homes]
+
+    def start(marker, *args):
+        child = subprocess.Popen(
+            [exe, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        children.append((child, marker))
+        return child
+
+    def ready(child):
+        line = pool.submit(child.stdout.readline).result(timeout=10).split()
+        if not line or line[0] != "READY":
+            raise RuntimeError("missing listener readiness")
+        return line[1:]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            routes = []
+            for i in range(5):
+                if i in missing:
+                    routes.append("-")
+                elif i in (0, 4):
+                    left, right = ready(start(
+                        "FORWARDED one snapshot", "relay-snapshot-gated",
+                        "127.0.0.1:0", "127.0.0.1:0", "1", public, digest, str(i),
+                    ))
+                    start(f"SIGNED slot{i}", "snapshot-join-gated", homes[i], left)
+                    routes.append("gated@" + right)
+                else:
+                    addr, = ready(start(f"SIGNED slot{i}", "observe-once", homes[i], "127.0.0.1:0"))
+                    routes.append(addr)
+            result = subprocess.run(
+                [exe, "confirm-routed", homes[5], *routes],
+                capture_output=True, text=True, timeout=15,
+            )
+            expected = [f"slot{i} " + ("Offline" if i in missing else
+                        "Conflict" if i == 4 and label == "CONFLICT" else "Match")
+                        for i in range(5)]
+            expected.append(f"{label} snapshot {matches}/5 version=1 SHA256 {hashlib.sha256(before[5]).hexdigest()}")
+            if result.returncode != int(label != "CONFIRMED") or result.stdout.splitlines() != expected:
+                raise RuntimeError(f"routed result: {result.stdout} {result.stderr}")
+            for child, marker in children:
+                output, err = child.communicate(timeout=10)
+                if child.returncode or marker not in output:
+                    raise RuntimeError(f"routed participant: {output} {err}")
+            if before != [(home / "replica.lab").read_bytes() for home in homes]:
+                raise RuntimeError("routed confirmation changed a sample")
+        finally:
+            for child, _ in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+                child.stdout.close()
+                child.stderr.close()
+
+
 def main(binary, rounds=False):
     exe = str(Path(binary).resolve(strict=True))
 
@@ -315,6 +374,18 @@ def main(binary, rounds=False):
             print("PASS snapshots 5/5, 4/5, 3/5, fork veto, newer veto, 5/5")
             damaged = saved[:-1] + bytes([saved[-1] ^ 1])
             newer = saved[:4] + (2).to_bytes(8, "big") + saved[12:]
+            last = homes[4] / "replica.lab"
+            for data, missing, label, matches in [
+                (saved, (), "CONFIRMED", 5),
+                (saved, (1,), "CONFIRMED", 4),
+                (saved, (1, 2), "INSUFFICIENT", 3),
+                (damaged, (), "CONFLICT", 4),
+                (newer, (), "CONFLICT", 4),
+            ]:
+                last.write_bytes(data)
+                routed_round(exe, homes, relay_public, digest, missing, label, matches)
+            last.write_bytes(saved)
+            print("PASS mixed snapshots: two gated slots, 5/5, 4/5, 3/5, fork and newer veto")
             peer = homes[1] / "replica.lab"
             backup = path.with_name("replica.lab.before-" + hashlib.sha256(damaged).hexdigest())
             for before, witness, status in [

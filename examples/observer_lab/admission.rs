@@ -150,18 +150,20 @@ fn enter(
     addr: SocketAddrV4,
     wait: bool,
     mode: Mode,
+    round_end: Option<Instant>,
 ) -> io::Result<(TcpStream, Key)> {
     require(target < CLIENT && addr.port() != 0 && (st.index == target || st.index == CLIENT))?;
     let domain = mode.domain(st.index == CLIENT);
     let start = Instant::now();
+    let limit = round_end.unwrap_or(start + TIME);
     let mut s = if wait {
         wait_for_relay(addr, start + STARTUP)?
     } else {
-        TcpStream::connect_timeout(&addr.into(), TIME)?
+        TcpStream::connect_timeout(&addr.into(), remaining(limit)?)?
     };
     // A client may connect first and sit in the queue until observer admission.
     let now = Instant::now();
-    let end = if wait { now + TIME } else { start + TIME };
+    let end = if wait { now + TIME } else { limit };
     let challenge_end = if wait && st.index == CLIENT {
         now + WAIT
     } else {
@@ -177,7 +179,7 @@ fn enter(
 }
 
 pub(crate) fn join(st: &Station, addr: SocketAddrV4, wait: bool) -> io::Result<()> {
-    let (mut s, ctx) = enter(st, st.index, addr, wait, Mode::Probe)?;
+    let (mut s, ctx) = enter(st, st.index, addr, wait, Mode::Probe, None)?;
     require(receive::<4>(&mut s, Instant::now() + WAIT)? == PAIRED)?;
     let (stream, session, end) = respond(st, s, &ctx)?;
     answer_probe(st, stream, session, end)
@@ -185,7 +187,7 @@ pub(crate) fn join(st: &Station, addr: SocketAddrV4, wait: bool) -> io::Result<(
 
 pub(crate) fn probe(st: &Station, target: usize, addr: SocketAddrV4, wait: bool) -> io::Result<()> {
     require(st.index == CLIENT)?;
-    let (mut s, ctx) = enter(st, target, addr, wait, Mode::Probe)?;
+    let (mut s, ctx) = enter(st, target, addr, wait, Mode::Probe, None)?;
     require(receive::<4>(&mut s, Instant::now() + TIME)? == PAIRED)?;
     let end = Instant::now() + TIME;
     let (stream, session) = initiate(st, target, s, &ctx, end)?;
@@ -197,7 +199,7 @@ pub(crate) fn snapshot_join_session(
     st: &Station,
     addr: SocketAddrV4,
 ) -> io::Result<(TcpStream, snow::TransportState, Instant)> {
-    let (mut s, ctx) = enter(st, st.index, addr, false, Mode::Snapshot)?;
+    let (mut s, ctx) = enter(st, st.index, addr, false, Mode::Snapshot, None)?;
     require(receive::<4>(&mut s, Instant::now() + WAIT)? == Mode::Snapshot.paired())?;
     respond(st, s, &ctx)
 }
@@ -207,10 +209,22 @@ pub(crate) fn snapshot_client_session(
     target: usize,
     addr: SocketAddrV4,
 ) -> io::Result<(TcpStream, snow::TransportState, Instant)> {
+    snapshot_client_until(st, target, addr, None)
+}
+
+// A confirmation round shares one deadline across all slots and phases.
+// Single inspections retain their independent per-phase timeouts.
+pub(crate) fn snapshot_client_until(
+    st: &Station,
+    target: usize,
+    addr: SocketAddrV4,
+    round_end: Option<Instant>,
+) -> io::Result<(TcpStream, snow::TransportState, Instant)> {
     require(st.index == CLIENT)?;
-    let (mut s, ctx) = enter(st, target, addr, false, Mode::Snapshot)?;
-    require(receive::<4>(&mut s, Instant::now() + TIME)? == Mode::Snapshot.paired())?;
-    let end = Instant::now() + TIME;
+    let (mut s, ctx) = enter(st, target, addr, false, Mode::Snapshot, round_end)?;
+    let deadline = || round_end.unwrap_or_else(|| Instant::now() + TIME);
+    require(receive::<4>(&mut s, deadline())? == Mode::Snapshot.paired())?;
+    let end = deadline();
     let (stream, session) = initiate(st, target, s, &ctx, end)?;
     Ok((stream, session, end))
 }
@@ -315,6 +329,27 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
     }
+    #[test]
+    fn expired_snapshot_round_never_dials_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        for i in 0..=CLIENT {
+            let home = data.join(i.to_string());
+            init(&home, i).unwrap();
+            export(&home, data).unwrap();
+        }
+        let digest = hex(&Roster::parse(&read_cards(data).unwrap()).unwrap().digest);
+        let client = Station::load(&data.join("5"), Some((data, &digest))).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let result = snapshot_client_until(&client, 0, addr, Some(Instant::now()));
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
+
     #[test]
     fn proofs_bind_role_slot_round_and_roster() {
         let dir = tempfile::tempdir().unwrap();
