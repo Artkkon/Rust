@@ -144,6 +144,34 @@
       </section>
 
       <section id="planner" hidden>
+        <article class="panel readiness" aria-labelledby="readiness-title">
+          <div class="readiness-heading">
+            <h2 id="readiness-title" data-msg="replicaTitle"></h2>
+            <span class="replica-source" data-msg="replicaSource"></span>
+          </div>
+          <div class="readiness-grid">
+            <div class="replica-summary" id="replica-summary" aria-live="polite" aria-atomic="true">
+              <strong id="replica-state"></strong>
+              <div class="replica-count"><b id="replica-verified">—</b><span id="replica-total"></span></div>
+              <progress id="replica-progress" value="0" max="1" aria-labelledby="replica-label"></progress>
+              <span id="replica-label" data-msg="replicaVerified"></span>
+              <div class="replica-stats">
+                <div><span data-msg="replicaRequired"></span><b id="replica-required">—</b></div>
+                <div><span data-msg="replicaMissing"></span><b id="replica-missing">—</b></div>
+              </div>
+            </div>
+            <form id="replica-form">
+              <label for="replica-input" data-msg="replicaPaste"></label>
+              <code>dh-owner replica-readiness-status --json …</code>
+              <textarea id="replica-input" rows="3" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="replica-help"></textarea>
+              <div class="replica-actions">
+                <button class="primary-button" type="submit" data-msg="replicaShow"></button>
+                <button id="replica-clear" type="button" data-msg="replicaClear"></button>
+              </div>
+              <p id="replica-help" data-msg="replicaHelp"></p>
+            </form>
+          </div>
+        </article>
         <form class="panel" id="estimate-form" novalidate>
           <h2 data-msg="plan">План размещения</h2>
           <p data-msg="hint"></p>

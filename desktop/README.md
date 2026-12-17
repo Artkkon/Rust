@@ -45,11 +45,19 @@ starts at zero, stays local, and does not reserve resources, configure
 runtime limits or publish a host offer.
 
 The preview exposes two workspaces. Host shows local resources. Tenant
-offers an in-memory five-copy storage estimate in decimal GB. Switching workspaces
+offers an in-memory five-copy storage estimate in decimal GB and a replica readiness panel. Switching workspaces
 does not enable a role, create keys, upload data, or place an order.
 The initial language follows the browser locale (Russian fallback). The
 manual Russian or English selection is saved in local storage when available.
 These selectors currently apply only to preview and browser mode.
+
+### Replica readiness in the tenant preview
+
+Select Tenant and paste just the JSON object from [dh-owner replica-readiness-status --json](../README.md#local-readiness-threshold-aggregation-dhrg-v1) into the panel. Use the full owner command with its usual arguments in a separate trusted terminal. Keep recovery words, keys and paths out of Desktop. Choose **Show summary** to display the verified count, roster size, required threshold and shortfall for that rotation. **Clear** or changing workspaces removes the input and result.
+
+The preview accepts a single CLI v1 object up to 1024 characters. It checks the schema, counts and strict majority threshold. An error report or invalid input clears previous counts. The panel never invokes dh-owner, sends the input to the host or saves it to local storage. Pasted data is untrusted. Desktop cannot authenticate its origin, check the process exit code, verify signatures or establish freshness. No operation is authorized by this display.
+
+### Resource units
 
 Desktop displays RAM in GiB (2^30 bytes) and disk space in GB (10^9 bytes).
 Both values originate from whole MiB in the host snapshot. The planner uses

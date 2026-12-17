@@ -1,5 +1,21 @@
 // Stable keys shared by both preview workspaces. Values are [ru, en].
 const messages = {
+  "replicaTitle": ["Готовность реплик", "Replica readiness"],
+  "replicaSource": ["Снимок из CLI", "CLI snapshot"],
+  "replicaVerified": ["Подтверждения при ротации ключей", "Key rotation receipts"],
+  "replicaRequired": ["Порог", "Required"],
+  "replicaMissing": ["Не хватает", "Still needed"],
+  "replicaPaste": ["Вставьте JSON из команды", "Paste JSON from this command"],
+  "replicaPlaceholder": ["Одна сводка JSON v1", "One JSON v1 summary"],
+  "replicaShow": ["Показать сводку", "Show summary"],
+  "replicaClear": ["Очистить", "Clear"],
+  "replicaHelp": ["Вставляйте только сводку, без ключей и слов восстановления. Desktop не проверяет подписи и актуальность снимка.", "Paste only the summary. Never enter keys or recovery words. Desktop cannot verify signatures or snapshot freshness."],
+  "replicaEmpty": ["Нет сводки", "No summary"],
+  "replicaPending": ["Сводка не применена", "Summary pending"],
+  "replicaReady": ["Порог достигнут", "Threshold met"],
+  "replicaShort": ["Недостаточно подтверждений", "Below threshold"],
+  "replicaError": ["Ошибка проверки в dh-owner", "dh-owner check failed"],
+  "replicaInvalid": ["Нужна корректная сводка JSON v1", "Expected a valid JSON v1 summary"],
   "trend": ["Загрузка за последнюю минуту","Usage over the last minute"],
   "loadGPU": ["Загрузка GPU","GPU usage"],
   "tempGPU": ["Температура GPU","GPU temperature"],
@@ -423,8 +439,8 @@ const messages = {
     "Five copies on five nodes. This estimate excludes overhead."
   ],
   "localOnly": [
-    "Предпросмотр арендатора · Расчёт выполняется на устройстве. Размещение и оплата недоступны.",
-    "Tenant preview · This calculation stays on your device. Deployment and payment are unavailable."
+    "Предпросмотр арендатора · Данные обрабатываются на устройстве. Размещение и оплата недоступны.",
+    "Tenant preview · Data stays on this device. Deployment and payment are unavailable."
   ],
   "preview": [
     "Предпросмотр · Можно обновить показатели и сменить кабинет. Управление узлом и журнал отключены.",

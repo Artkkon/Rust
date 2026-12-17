@@ -12,6 +12,44 @@ const preview = (() => {
   let timestamp;
   let estimate = null;
   let failed = false;
+  let summary = { state: "replicaEmpty" };
+
+  // Only accept the flat ASCII form emitted by dh-owner. Count keys before
+  // JSON.parse can silently discard a duplicate. Never echo imported text.
+  function parseSummary(raw) {
+    const invalid = { state: "replicaInvalid" };
+    if (raw.length > 1024 || /[^0-9{},:\s]/.test(raw.replace(/"[a-z]+"/g, ""))) return invalid;
+    let data;
+    try { data = JSON.parse(raw); } catch { return invalid; }
+    if (!data || data.version !== 1) return invalid;
+    const keys = Object.keys(data);
+    if ((raw.match(/:/g) || []).length !== keys.length) return invalid;
+    if (data.status === "error" && keys.length === 2) return { state: "replicaError" };
+    const { verified, total, required, missing, status } = data;
+    if (keys.length !== 6 || ![verified, total, required, missing].every(Number.isSafeInteger) ||
+        total < 1 || total > 1024 || required <= total / 2 || required > total ||
+        verified < 0 || verified > total || missing !== Math.max(required - verified, 0) ||
+        status !== (missing ? "insufficient" : "ready")) return invalid;
+    return { state: missing ? "replicaShort" : "replicaReady", verified, total, required, missing };
+  }
+
+  function showSummary() {
+    const { state, verified, total, required, missing } = summary;
+    $("replica-summary").dataset.state = state;
+    setText("replica-state", t(state));
+    setText("replica-verified", verified ?? "—");
+    setText("replica-total", total ? "/ " + total : "");
+    setText("replica-required", required ?? "—");
+    setText("replica-missing", missing ?? "—");
+    $("replica-progress").max = total ?? 1;
+    $("replica-progress").value = verified ?? 0;
+  }
+
+  function clearSummary() {
+    $("replica-input").value = "";
+    summary = { state: "replicaEmpty" };
+    showSummary();
+  }
 
   function t(key, args = {}, language = locale) {
     const entry = messages[key];
@@ -46,10 +84,12 @@ const preview = (() => {
     for (const el of document.querySelectorAll("[data-msg]")) el.textContent = t(el.dataset.msg);
     for (const input of document.querySelectorAll(".policy-fields input")) input.placeholder = t("unchanged");
     $("planner").hidden = !tenant;
+    $("replica-input").placeholder = t("replicaPlaceholder");
+    showSummary();
     $("refresh").disabled = !invoke;
     $("refresh").title = t("refresh");
     $("reload-logs").title = t("journalOff");
-    setText("page-title", t(tenant ? "plan" : view));
+    setText("page-title", t(tenant ? "tenantView" : view));
     setText("access-note", t(tenant ? "localOnly" : failed ? "offline" : invoke ? "preview" : "browser"));
     setText("node-state", t("readOnly"));
     $("node-state").className = "state readonly";
@@ -93,7 +133,28 @@ const preview = (() => {
       });
       $("workspace").addEventListener("change", () => {
         tenant = $("workspace").value === "tenant";
+        clearSummary();
         paint();
+      });
+      const input = $("replica-input");
+      clearSummary();
+      $("replica-clear").addEventListener("click", clearSummary);
+      input.addEventListener("input", () => {
+        if (!tenant || input.value.length > 1024) {
+          clearSummary();
+          if (!tenant) return;
+          summary = { state: "replicaInvalid" };
+        } else {
+          summary = { state: input.value ? "replicaPending" : "replicaEmpty" };
+        }
+        showSummary();
+      });
+      $("replica-form").addEventListener("submit", event => {
+        event.preventDefault();
+        if (!tenant) return clearSummary();
+        summary = parseSummary(input.value);
+        input.value = "";
+        showSummary();
       });
       $("copy-size").addEventListener("input", () => { estimate = null; result(); });
       $("estimate-form").addEventListener("submit", event => {

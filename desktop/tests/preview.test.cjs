@@ -94,7 +94,7 @@ test("preview switches roles and locales without host commands", async () => {
   get("locale").value = "en";
   get("locale").change();
   for (const tick of timers) await tick();
-  assert.equal(get("page-title").textContent, "Deployment plan");
+  assert.equal(get("page-title").textContent, "Tenant workspace");
   assert.match(get("estimate-result").textContent, /100 GB/);
   get("workspace").value = "host";
   get("workspace").change();
@@ -106,6 +106,80 @@ test("preview switches roles and locales without host commands", async () => {
   const reopened = openConsole(true, false, storage, "ru-RU");
   await new Promise(setImmediate);
   assert.equal(reopened.documentElement.lang, "en");
+});
+
+function showReplicaReport(get, data) {
+  get("replica-input").value = typeof data === "string" ? data : JSON.stringify(data);
+  get("replica-input").input();
+  get("replica-form").submit({ preventDefault() {} });
+  assert.equal(get("replica-input").value, "");
+  return get("replica-summary").dataset.state;
+}
+
+const ready = { version: 1, status: "ready", verified: 4, total: 5, required: 4, missing: 0 };
+
+test("tenant displays local CLI reports, clears stale counts and never sends input", async () => {
+  const saved = new Map();
+  const storage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) };
+  const { get, calls } = openConsole(true, false, storage);
+  await new Promise(setImmediate);
+  assert.equal(showReplicaReport(get, ready), "replicaEmpty");
+  get("workspace").value = "tenant";
+  get("workspace").change();
+  assert.equal(showReplicaReport(get, ready), "replicaReady");
+  assert.equal(get("replica-progress").max, 5);
+  assert.equal(get("replica-progress").value, 4);
+  assert.equal(get("replica-state").textContent, "Threshold met");
+  get("locale").value = "ru";
+  get("locale").change();
+  assert.equal(get("replica-state").textContent, "Порог достигнут");
+  assert.equal(get("replica-required").textContent, 4);
+  assert.equal(get("replica-missing").textContent, 0);
+  get("replica-input").value = "new";
+  get("replica-input").input();
+  assert.equal(get("replica-summary").dataset.state, "replicaPending");
+  assert.equal(get("replica-verified").textContent, "—");
+  assert.equal(showReplicaReport(get, { ...ready, status: "insufficient", verified: 3, missing: 1 }), "replicaShort");
+  assert.equal(get("replica-missing").textContent, 1);
+  assert.equal(showReplicaReport(get, { version: 1, status: "error" }), "replicaError");
+  for (const id of ["verified", "required", "missing"]) assert.equal(get("replica-" + id).textContent, "—");
+  assert.equal(get("replica-total").textContent, "");
+  assert.equal(get("replica-progress").value, 0);
+  showReplicaReport(get, ready);
+  get("replica-clear").click();
+  assert.equal(get("replica-summary").dataset.state, "replicaEmpty");
+  showReplicaReport(get, ready);
+  get("replica-input").value = "discard";
+  get("workspace").value = "host";
+  get("workspace").change();
+  assert.equal(get("replica-input").value, "");
+  assert.equal(get("replica-summary").dataset.state, "replicaEmpty");
+  assert.deepEqual(calls, ["get_host_snapshot"]);
+  assert.deepEqual([...saved], [["decentralhost.preview.locale", "ru"]]);
+});
+
+test("readiness rejects inconsistent, oversized or ambiguous CLI reports", async () => {
+  const { get } = openConsole(true, true);
+  await new Promise(setImmediate);
+  get("workspace").value = "tenant";
+  get("workspace").change();
+  for (const data of [
+    { ...ready, total: 1024, verified: 0, required: 513, missing: 513, status: "insufficient" },
+    { ...ready, total: 1, verified: 1, required: 1 },
+    { ...ready, verified: 5 },
+  ]) assert.equal(showReplicaReport(get, data), data.missing ? "replicaShort" : "replicaReady");
+  for (const invalid of [
+    "", "null", [ready], " ".repeat(1025), '{ "version":2, "version":1, "status":"error" }',
+    JSON.stringify(ready).replace('"verified":4', '"verified":4.0000000000000001'),
+    { ...ready, version: 2 }, { ...ready, total: 0 }, { ...ready, total: 1025, verified: 900, required: 800 },
+    { ...ready, total: 8 }, { ...ready, required: 6 }, { ...ready, verified: 6 },
+    { ...ready, verified: "4" }, { ...ready, verified: 3, missing: 1 }, { ...ready, missing: 1 },
+    { ...ready, status: "insufficient" }, { ...ready, status: "error" }, { ...ready, extra: "untrusted" },
+  ]) {
+    showReplicaReport(get, ready);
+    assert.equal(showReplicaReport(get, invalid), "replicaInvalid");
+    assert.equal(get("replica-verified").textContent, "—");
+  }
 });
 
 test("preview catalogue covers markup with matching parameters", () => {
