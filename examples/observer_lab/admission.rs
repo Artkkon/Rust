@@ -401,6 +401,99 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_queued_client_survives_observer_rejection() {
+        queued_client(false);
+    }
+
+    #[test]
+    fn snapshot_closed_queued_client_costs_one_round() {
+        queued_client(true);
+    }
+
+    fn queued_client(close: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let homes: Vec<_> = (0..=CLIENT).map(|i| data.join(i.to_string())).collect();
+        for (i, home) in homes.iter().enumerate() {
+            init(home, i).unwrap();
+            export(home, data).unwrap();
+        }
+        let digest = hex(&Roster::parse(&read_cards(data).unwrap()).unwrap().digest);
+        for home in &homes {
+            Station::load(home, Some((data, &digest))).unwrap();
+        }
+        snapshot::sample(&homes[0]).unwrap();
+        let client = Station::load(&homes[CLIENT], None).unwrap();
+        let gate = Gate::load_snapshot(data, &digest, 0).unwrap();
+        let left = TcpListener::bind("127.0.0.1:0").unwrap();
+        let right = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(a) = left.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let std::net::SocketAddr::V4(b) = right.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let round = || exchange(&left, &right, Instant::now() + TIME, Some(&gate));
+
+        // Complete TCP connect before even starting the first exchange.
+        let mut queued = TcpStream::connect_timeout(&b.into(), TIME).unwrap();
+        std::thread::scope(|scope| {
+            let relay = scope.spawn(round);
+            assert!(snapshot::join_gated(&homes[1], a).is_err());
+            let err = relay.join().unwrap().unwrap_err();
+            assert!(err
+                .to_string()
+                .starts_with("ADMISSION_DENIED stage=admit-observer"));
+        });
+        queued.set_nonblocking(true).unwrap();
+        assert_eq!(
+            queued.peek(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        queued.set_nonblocking(false).unwrap();
+
+        if close {
+            drop(queued);
+            std::thread::scope(|scope| {
+                let relay = scope.spawn(round);
+                assert!(snapshot::join_gated(&homes[0], a).is_err());
+                let err = relay.join().unwrap().unwrap_err();
+                assert!(
+                    err.to_string()
+                        .starts_with("PEER_CLOSED stage=admit-client"),
+                    "{err}"
+                );
+            });
+            std::thread::scope(|scope| {
+                let relay = scope.spawn(round);
+                let observer = scope.spawn(|| snapshot::join_gated(&homes[0], a));
+                snapshot::inspect_gated(&homes[CLIENT], 0, b).unwrap();
+                observer.join().unwrap().unwrap();
+                relay.join().unwrap().unwrap();
+            });
+        } else {
+            std::thread::scope(|scope| {
+                let relay = scope.spawn(round);
+                let observer = scope.spawn(|| snapshot::join_gated(&homes[0], a));
+                // No redial: answer the next challenge on the original connection.
+                let end = Instant::now() + TIME;
+                let mode = Mode::Snapshot;
+                let challenge = receive::<36>(&mut queued, end).unwrap();
+                assert_eq!(&challenge[..4], mode.magic());
+                let nonce: Key = challenge[4..].try_into().unwrap();
+                let proof = client.sign(mode.domain(true), 0, &nonce);
+                send(&mut queued, &proof[32..], end).unwrap();
+                assert_eq!(receive::<4>(&mut queued, end).unwrap(), mode.paired());
+                let ctx = context(&client, &nonce, mode);
+                let (stream, session) = initiate(&client, 0, queued, &ctx, end).unwrap();
+                snapshot::check_queued_snapshot(&client, &homes[0], stream, session, end);
+                observer.join().unwrap().unwrap();
+                relay.join().unwrap().unwrap();
+            });
+        }
+    }
+
+    #[test]
     fn proofs_bind_role_slot_round_and_roster() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();

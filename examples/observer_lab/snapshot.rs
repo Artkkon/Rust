@@ -131,6 +131,18 @@ pub(super) fn inspect_gated(home: &Path, i: usize, addr: SocketAddrV4) -> io::Re
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn check_queued_snapshot(
+    st: &Station,
+    home: &Path,
+    stream: TcpStream,
+    session: snow::TransportState,
+    end: Instant,
+) {
+    let (observed, _) = fetch_connected(st, 0, &random::<32>(), stream, session, end).unwrap();
+    assert!(observed == read(home).unwrap());
+}
+
 fn print_verified(i: usize, observed: Snapshot) {
     println!(
         "VERIFIED snapshot slot{i} version={} SHA256 {}",
