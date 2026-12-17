@@ -444,7 +444,15 @@ mod tests {
         }
     }
 
-    fn check_direct_timeout(after_query: bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DirectReply {
+        SilentHandshake,
+        SilentReply,
+        SlowPrefix,
+        SlowComplete,
+    }
+
+    fn check_direct_deadline(mode: DirectReply) {
         let dir = tempfile::tempdir().unwrap();
         let homes = pinned_homes(dir.path());
         let observer = Station::load(&homes[0], None).unwrap();
@@ -467,19 +475,54 @@ mod tests {
                 let _ = tx.send((result, start.elapsed()));
             });
             let mut stream = accept_direct(&listener).unwrap();
-            if after_query {
+            let accepted = Instant::now();
+            if mode != DirectReply::SilentHandshake {
                 let ctx = context(&observer);
                 let (s, mut session, end) = respond(&observer, stream, &ctx).unwrap();
                 stream = s;
                 let query = record::<112>(&mut stream, &mut session, end).unwrap();
-                observer.verify(QUERY, 0, CLIENT, &query).unwrap();
+                let nonce = observer.verify(QUERY, 0, CLIENT, &query).unwrap();
+                if matches!(mode, DirectReply::SlowPrefix | DirectReply::SlowComplete) {
+                    let snap = Snapshot {
+                        version: 1,
+                        hash: [7; 32],
+                    };
+                    let frame = noise::seal(&mut session, &reply(&observer, &nonce, snap));
+                    assert_eq!(frame.len(), 152);
+                    stream.set_nodelay(true).unwrap();
+                    // Send the first 13 bytes at the same pace in both cases.
+                    let (prefix, tail) = frame.split_at(13);
+                    for (i, byte) in prefix.iter().enumerate() {
+                        if i != 0 {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        stream
+                            .set_write_timeout(Some(remaining(end).unwrap()))
+                            .unwrap();
+                        stream.write_all(&[*byte]).unwrap();
+                    }
+                    if mode == DirectReply::SlowComplete {
+                        stream
+                            .set_write_timeout(Some(remaining(end).unwrap()))
+                            .unwrap();
+                        stream.write_all(tail).unwrap();
+                        stream.shutdown(Shutdown::Write).unwrap();
+                    }
+                }
             } else {
                 receive::<{ noise::HELLO }>(&mut stream, Instant::now() + TIME).unwrap();
             }
-            // Keep the socket open without replying. A query half-closes the
-            // client's write side, so EOF cannot signal that inspect_auto ended.
-            let (result, elapsed) = rx.recv_timeout(TIME * 2).unwrap();
+            // Keep incomplete streams open. A fresh eight-second timeout after
+            // the last byte would exceed this watchdog measured from accept.
+            let limit = accepted + TIME + Duration::from_secs(2);
+            let (result, elapsed) = rx
+                .recv_timeout(remaining(limit).unwrap())
+                .expect("client exceeded the original exchange window plus test tolerance");
             drop(stream);
+            if mode == DirectReply::SlowComplete {
+                result.unwrap();
+                return;
+            }
             let err = result.unwrap_err();
             assert!(
                 matches!(
@@ -498,12 +541,22 @@ mod tests {
 
     #[test]
     fn auto_direct_timeout_during_noise_never_dials_relay() {
-        check_direct_timeout(false);
+        check_direct_deadline(DirectReply::SilentHandshake);
     }
 
     #[test]
     fn auto_direct_timeout_after_signed_query_never_dials_relay() {
-        check_direct_timeout(true);
+        check_direct_deadline(DirectReply::SilentReply);
+    }
+
+    #[test]
+    fn auto_direct_timeout_slow_prefix_does_not_extend_deadline() {
+        check_direct_deadline(DirectReply::SlowPrefix);
+    }
+
+    #[test]
+    fn auto_direct_slow_complete_reply_is_verified() {
+        check_direct_deadline(DirectReply::SlowComplete);
     }
 
     #[test]
