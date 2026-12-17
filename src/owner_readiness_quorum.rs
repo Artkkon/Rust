@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) enum Action {
     Status,
+    Json,
     Collect(PathBuf),
     Verify(PathBuf),
 }
@@ -127,6 +128,24 @@ impl Outstanding {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Summary {
+    verified: usize,
+    total: usize,
+    required: usize,
+}
+
+impl Summary {
+    pub(super) fn json(&self) -> (serde_json::Value, u8) {
+        let missing = self.required.saturating_sub(self.verified);
+        let (status, code) = if missing == 0 { ("ready", 0) } else { ("insufficient", 1) };
+        (serde_json::json!({
+            "version": 1, "status": status, "verified": self.verified,
+            "total": self.total, "required": self.required, "missing": missing
+        }), code)
+    }
+}
+
 fn readiness_summary(roster: &Roster, verified: usize) -> String {
     format!("Replica readiness: {verified}/{} verified, {} required, {} more needed.",
         roster.members.len(), roster.required, roster.required.saturating_sub(verified))
@@ -135,8 +154,8 @@ fn readiness_summary(roster: &Roster, verified: usize) -> String {
 /// All requests are checked against the exact report and independently
 /// pinned outstanding list, including requests without receipts. Missing
 /// receipts may reduce readiness; malformed receipts always reject.
-fn collect(roster: &Roster, outstanding: &Outstanding, report: &[u8],
-    decision: &[u8;32], directory: &Path, diagnostics: &mut dyn std::io::Write)
+fn verified_receipts(roster: &Roster, outstanding: &Outstanding, report: &[u8],
+    decision: &[u8;32], directory: &Path)
     -> Result<Vec<Vec<u8>>, &'static str> {
     if report.get(6..38) != Some(roster.workload.as_slice()) {
         return Err("readiness roster belongs to another workload");
@@ -157,13 +176,17 @@ fn collect(roster: &Roster, outstanding: &Outstanding, report: &[u8],
         request.verify(&receipt)?;
         receipts.push(receipt);
     }
-    let count = receipts.len();
+    Ok(receipts)
+}
+
+fn require_threshold(roster: &Roster, count: usize, diagnostics: &mut dyn std::io::Write)
+    -> Result<(), &'static str> {
     // Only missing receipts may produce a shortfall. Never summarize a partial scan.
     if count < roster.required {
         let _ = writeln!(diagnostics, "{}", readiness_summary(roster, count));
         return Err("insufficient distinct replica readiness receipts");
     }
-    Ok(receipts)
+    Ok(())
 }
 
 fn encode(roster: &Roster, outstanding: &Outstanding, decision: &[u8;32], receipts: Vec<Vec<u8>>) -> Vec<u8> {
@@ -180,21 +203,26 @@ fn encode(roster: &Roster, outstanding: &Outstanding, decision: &[u8;32], receip
 
 pub(super) fn run(roster_path: &Path, roster_pin: &[u8;32], requests_path: &Path,
     requests_pin: &[u8;32], directory: &Path, report: &[u8],
-    decision: &[u8;32], action: Action) -> Result<(), &'static str> {
+    decision: &[u8;32], action: Action) -> Result<Option<Summary>, &'static str> {
     let roster = Roster::load(roster_path,roster_pin)?;
     let outstanding = Outstanding::parse(&readiness::read(requests_path,MAX_INPUT)?,
         requests_pin,&roster,decision)?;
-    let receipts = collect(&roster,&outstanding,report,decision,directory,&mut std::io::stderr())?;
+    let receipts = verified_receipts(&roster,&outstanding,report,decision,directory)?;
     let count = receipts.len();
     let (output, create) = match &action {
+        Action::Json => return Ok(Some(Summary {
+            verified: count, total: roster.members.len(), required: roster.required,
+        })),
         Action::Status => {
+            require_threshold(&roster, count, &mut std::io::stderr())?;
             println!("{} No aggregate checked or written. No consensus or activation.",
                 readiness_summary(&roster, count));
-            return Ok(());
+            return Ok(None);
         }
         Action::Collect(path) => (path.as_path(), true),
         Action::Verify(path) => (path.as_path(), false),
     };
+    require_threshold(&roster, count, &mut std::io::stderr())?;
     let result = encode(&roster,&outstanding,decision,receipts);
     if create {
         match std::fs::symlink_metadata(output) {
@@ -209,7 +237,7 @@ pub(super) fn run(roster_path: &Path, roster_pin: &[u8;32], requests_path: &Path
     }
     println!("{} No consensus or activation.", readiness_summary(&roster, count));
     println!("DHRG v1 aggregate BLAKE3 hash: {}",blake3::hash(&result).to_hex());
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -259,7 +287,11 @@ mod tests {
         })).unwrap();
         let bytes = list(&entries);
         let outstanding = Outstanding::parse(&bytes,&pin(&bytes),&roster,&decision).unwrap();
-        let scan = |log: &mut Vec<u8>| collect(&roster,&outstanding,&report,&decision,dir.path(),log);
+        let scan = |log: &mut Vec<u8>| -> Result<_, &'static str> {
+            let verified = verified_receipts(&roster,&outstanding,&report,&decision,dir.path())?;
+            require_threshold(&roster, verified.len(), log)?;
+            Ok(verified)
+        };
         let mut log = Vec::new();
         assert_eq!(scan(&mut log).unwrap_err(), "insufficient distinct replica readiness receipts");
         assert_eq!(log, b"Replica readiness: 0/5 verified, 4 required, 4 more needed.\n");
@@ -289,6 +321,18 @@ mod tests {
             assert_eq!(files(), before, "status changed private files");
             result
         };
+        let json_status = |expected: serde_json::Value, code: u8| {
+            let before = files();
+            let result = check(Action::Json).map(|s| s.expect("JSON summary"));
+            let mut out = Vec::new();
+            assert_eq!(crate::write_readiness_json(&mut out, result), std::process::ExitCode::from(code));
+            assert_eq!(out.last(), Some(&b'\n'));
+            assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&out).unwrap(), expected);
+            assert_eq!(files(), before, "JSON status changed private files");
+        };
+        json_status(serde_json::json!({"version":1,"status":"insufficient",
+            "verified":3,"total":5,"required":4,"missing":1}), 1);
         assert_eq!(status().unwrap_err(), "insufficient distinct replica readiness receipts");
         assert_eq!(aggregate(true).unwrap_err(), "insufficient distinct replica readiness receipts");
         assert_eq!(aggregate(false).unwrap_err(), "insufficient distinct replica readiness receipts");
@@ -302,6 +346,8 @@ mod tests {
         std::fs::write(&receipt_paths[2],&receipts[2]).unwrap();
         crate::owner_file_access::publish_new_private(&receipt_paths[3],&receipts[3]).unwrap();
         status().unwrap();
+        json_status(serde_json::json!({"version":1,"status":"ready",
+            "verified":4,"total":5,"required":4,"missing":0}), 0);
         assert!(!output.try_exists().unwrap());
         let verified = scan(&mut log).unwrap();
         let count = verified.len();
@@ -318,11 +364,14 @@ mod tests {
         assert_eq!(scan(&mut log).unwrap_err(), "invalid readiness signature");
         assert!(log.is_empty());
         assert_eq!(status().unwrap_err(), "invalid readiness signature");
+        json_status(serde_json::json!({"version":1,"status":"error"}), 2);
         assert_eq!(aggregate(true).unwrap_err(), "invalid readiness signature");
         assert_eq!(std::fs::read(&output).unwrap(),expected);
         std::fs::write(&receipt_paths[4],&receipts[4]).unwrap();
         // A fifth receipt changes the aggregate. Status must ignore the old file.
         status().unwrap();
+        json_status(serde_json::json!({"version":1,"status":"ready",
+            "verified":5,"total":5,"required":4,"missing":0}), 0);
         assert_eq!(aggregate(false).unwrap_err(), "readiness aggregate differs from verified receipts");
         let count = scan(&mut log).unwrap().len();
         assert_eq!(count,5);
@@ -334,7 +383,7 @@ mod tests {
         duplicate[4] = duplicate[0].clone();
         let bytes = list(&duplicate);
         assert!(Outstanding::parse(&bytes,&pin(&bytes),&roster,&decision).is_err());
-        assert!(collect(&roster,&outstanding,&report,&[9;32],dir.path(),&mut log).is_err());
+        assert!(verified_receipts(&roster,&outstanding,&report,&[9;32],dir.path()).is_err());
         assert!(roster.check_member(&[1;32],8,&keys[0].verifying_key().to_bytes()).is_err());
         assert!(roster.check_member(&[1;32],7,&SigningKey::generate(&mut OsRng).verifying_key().to_bytes()).is_err());
     }

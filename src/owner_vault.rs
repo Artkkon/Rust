@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>\n       dh-owner select-key-rotation or verify-rotation-decision <same verify-rotation-inventory arguments> --expect-report-hash <64 hex>\n       dh-owner request-replica-readiness <same verify-rotation-decision arguments> --replica-key <64 hex> --membership <private-roster> --expect-membership-hash <64 hex> --writer-epoch <u64> --request <new-private-file>\n       dh-owner replica-readiness-status <same verify-rotation-decision arguments> --membership <private-roster> --expect-membership-hash <64 hex> --outstanding <private-request-list> --expect-outstanding-hash <64 hex> --receipt-dir <private-directory>\n       dh-owner collect-replica-readiness or verify-readiness-aggregate <same verify-rotation-decision arguments> --membership <private-roster> --expect-membership-hash <64 hex> --outstanding <private-request-list> --expect-outstanding-hash <64 hex> --receipt-dir <private-directory> --aggregate <private-file>";
+const USAGE: &str = "usage: dh-owner create-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex>\n       dh-owner verify-workload-key <descriptor> <envelope> --expect-fingerprint <32 hex> --workload-id <64 hex> --profile <standard|preferred|confidential> --manifest-hash <64 hex> --epoch <1..2147483647> --expect-envelope-hash <64 hex>\n       dh-owner register-workload-key <same verify arguments, epoch 1> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner verify-registered-key <same verify arguments, replace --expect-envelope-hash with --expect-checkpoint-hash <64 hex>> --registry <private-directory> --freshness <separate-private-directory>\n       dh-owner prepare-key-rotation or verify-prepared-rotation <same verify-registered-key arguments> --prepared <package-path>\n       dh-owner stage-rotation-data <same verify-prepared-rotation arguments> --data-kind <payload|state> --sequence <u64> --record-id <64 hex> --expect-source-hash <64 hex> --expect-prepared-hash <64 hex> --source <private-record> --output <new-private-record>\n       dh-owner sign-rotation-inventory or verify-rotation-inventory <same verify-prepared-rotation arguments> --expect-prepared-hash <64 hex> --expect-inventory-hash <64 hex> --inventory <private-json> --source-dir <private-dir> --staged-dir <private-dir> --report <private-report>\n       dh-owner select-key-rotation or verify-rotation-decision <same verify-rotation-inventory arguments> --expect-report-hash <64 hex>\n       dh-owner request-replica-readiness <same verify-rotation-decision arguments> --replica-key <64 hex> --membership <private-roster> --expect-membership-hash <64 hex> --writer-epoch <u64> --request <new-private-file>\n       dh-owner replica-readiness-status [--json] <same verify-rotation-decision arguments> --membership <private-roster> --expect-membership-hash <64 hex> --outstanding <private-request-list> --expect-outstanding-hash <64 hex> --receipt-dir <private-directory>\n       dh-owner collect-replica-readiness or verify-readiness-aggregate <same verify-rotation-decision arguments> --membership <private-roster> --expect-membership-hash <64 hex> --outstanding <private-request-list> --expect-outstanding-hash <64 hex> --receipt-dir <private-directory> --aggregate <private-file>";
 
 #[derive(Clone, Copy)]
 struct KeyContext {
@@ -160,6 +160,7 @@ enum Mode {
     VerifyRotationDecision,
     RequestReplicaReadiness,
     ReplicaReadinessStatus,
+    ReplicaReadinessJson,
     CollectReplicaReadiness,
     VerifyReadinessAggregate,
 }
@@ -342,6 +343,11 @@ pub(super) fn run_readiness_status(args: impl Iterator<Item = OsString>) -> Resu
     run_mode(args, Mode::ReplicaReadinessStatus)
 }
 
+pub(super) fn readiness_json(args: impl Iterator<Item = OsString>)
+    -> Result<crate::owner_readiness_quorum::Summary, &'static str> {
+    execute_mode(args, Mode::ReplicaReadinessJson)?.ok_or("missing readiness result")
+}
+
 struct AggregateArgs {
     roster: OsString,
     membership: [u8;32],
@@ -381,7 +387,7 @@ fn rotation_inventory(
     descriptor: &TenantRecoveryBundleV2, phrase: &RecoveryPhrase, passphrase: &RecoveryPassphrase,
     checkpoint: &KeyCheckpoint, current: &SignedOwnerEnvelope, package: &PreparedRotation,
     context: KeyContext, args: InventoryArgs, sign: bool, decision: Option<DecisionArgs>,
-) -> Result<(), &'static str> {
+) -> Result<Option<crate::owner_readiness_quorum::Summary>, &'static str> {
     use crate::owner_rotation_inventory as inventory;
     if blake3::hash(package.as_bytes()).as_bytes() != &args.package_hash {
         return Err("prepared rotation does not match trusted package hash");
@@ -433,9 +439,12 @@ fn rotation_inventory(
                 descriptor.fingerprint(), context.workload_id, checkpoint.epoch(), &checkpoint.hash())?;
             crate::owner_rotation_decision::persist(Path::new(&decision.registry),
                 checkpoint, &bytes, &old_authority, &next_authority, decision.create)?;
-            println!("Owner-local rotation decision {}. No activation or replica commitment occurred.",
-                if decision.create { "selected" } else { "verified" });
-            println!("DHRD v1 decision BLAKE3 hash: {}", blake3::hash(&bytes).to_hex());
+            if !matches!(decision.aggregate.as_ref().map(|a| &a.action),
+                Some(crate::owner_readiness_quorum::Action::Json)) {
+                println!("Owner-local rotation decision {}. No activation or replica commitment occurred.",
+                    if decision.create { "selected" } else { "verified" });
+                println!("DHRD v1 decision BLAKE3 hash: {}", blake3::hash(&bytes).to_hex());
+            }
             if let Some(request) = decision.readiness {
                 let roster = crate::owner_readiness_quorum::Roster::load(
                     Path::new(&request.roster), &request.membership)?;
@@ -449,23 +458,28 @@ fn rotation_inventory(
                 println!("Transfer request and independently trusted hash to the intended replica. No key release.");
             }
             if let Some(aggregate) = decision.aggregate {
-                crate::owner_readiness_quorum::run(
+                return crate::owner_readiness_quorum::run(
                     Path::new(&aggregate.roster), &aggregate.membership,
                     Path::new(&aggregate.requests), &aggregate.requests_hash,
                     Path::new(&aggregate.directory), &report, blake3::hash(&bytes).as_bytes(),
-                    aggregate.action)?;
+                    aggregate.action);
             }
         } else {
             println!("Rotation inventory verified against pinned source list. No activation occurred.");
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
+fn run_mode(args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), &'static str> {
+    execute_mode(args, mode).map(|_| ())
+}
+
+fn execute_mode(mut args: impl Iterator<Item = OsString>, mode: Mode)
+    -> Result<Option<crate::owner_readiness_quorum::Summary>, &'static str> {
     let create = mode == Mode::Create;
     let payload_mode = matches!(mode, Mode::SealPayload | Mode::OpenPayload);
-    let decision_mode = matches!(mode, Mode::SelectRotation | Mode::VerifyRotationDecision | Mode::RequestReplicaReadiness | Mode::ReplicaReadinessStatus | Mode::CollectReplicaReadiness | Mode::VerifyReadinessAggregate);
+    let decision_mode = matches!(mode, Mode::SelectRotation | Mode::VerifyRotationDecision | Mode::RequestReplicaReadiness | Mode::ReplicaReadinessStatus | Mode::ReplicaReadinessJson | Mode::CollectReplicaReadiness | Mode::VerifyReadinessAggregate);
     let inventory_mode = decision_mode || matches!(mode, Mode::SignRotationInventory | Mode::VerifyRotationInventory);
     let rotation = inventory_mode || matches!(mode, Mode::PrepareRotation | Mode::VerifyPreparedRotation | Mode::StageRotationData);
     let descriptor_path = args.next().ok_or(USAGE)?;
@@ -576,7 +590,7 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
                     output: path_option(&mut args, "--request")?,
                 })
             } else { None },
-            aggregate: if matches!(mode, Mode::ReplicaReadinessStatus | Mode::CollectReplicaReadiness | Mode::VerifyReadinessAggregate) {
+            aggregate: if matches!(mode, Mode::ReplicaReadinessStatus | Mode::ReplicaReadinessJson | Mode::CollectReplicaReadiness | Mode::VerifyReadinessAggregate) {
                 Some(AggregateArgs {
                     roster: path_option(&mut args, "--membership")?,
                     membership: hex_field::<32>(&option(&mut args, "--expect-membership-hash")?)?,
@@ -587,6 +601,7 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
                         use crate::owner_readiness_quorum::Action;
                         match mode {
                             Mode::ReplicaReadinessStatus => Action::Status,
+                            Mode::ReplicaReadinessJson => Action::Json,
                             Mode::CollectReplicaReadiness => Action::Collect(path_option(&mut args, "--aggregate")?.into()),
                             Mode::VerifyReadinessAggregate => Action::Verify(path_option(&mut args, "--aggregate")?.into()),
                             _ => return Err(USAGE),
@@ -641,12 +656,12 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
                 return rotation_inventory(&descriptor,&phrase,&passphrase,&checkpoint,&current,&package,context,inventory,mode == Mode::SignRotationInventory,decision_args);
             }
             if let Some(stage) = stage_args {
-                return stage_rotation_data(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context, stage);
+                return stage_rotation_data(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context, stage).map(|_| None);
             }
             verify_prepared_rotation(&descriptor, &phrase, &passphrase, &checkpoint, &current, &package, context)?;
             println!("Prepared rotation verified. No activation or execution key release occurred.");
         }
-        return Ok(());
+        return Ok(None);
     }
     if create {
         match std::fs::symlink_metadata(path) {
@@ -711,7 +726,7 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
             } else {
                 println!("Pinned owner payload decrypted to a new private file. No deployment.");
             }
-            return Ok(());
+            return Ok(None);
         }
         verify_envelope(&descriptor, &phrase, &passphrase, &envelope, context, epoch)?;
         drop(phrase);
@@ -732,7 +747,7 @@ fn run_mode(mut args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), 
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -766,11 +781,13 @@ mod tests {
         ].into_iter().map(OsString::from));
         let separate = "freshness journal must be in a separate nonnested private directory";
         assert_eq!(run_readiness_status(args.clone().into_iter()), Err(separate));
+        assert_eq!(readiness_json(args.clone().into_iter()), Err(separate));
         for create in [true, false] {
             assert_eq!(run_readiness_aggregate(args.clone().into_iter(), create), Err(USAGE));
         }
         args.extend(["--aggregate".into(), "output.dhrg".into()]);
         assert_eq!(run_readiness_status(args.clone().into_iter()), Err(USAGE));
+        assert_eq!(readiness_json(args.clone().into_iter()), Err(USAGE));
         for create in [true, false] {
             assert_eq!(run_readiness_aggregate(args.clone().into_iter(), create), Err(separate));
         }

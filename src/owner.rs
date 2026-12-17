@@ -159,7 +159,7 @@ fn verify_and_save_identity(
     Ok(())
 }
 
-fn run() -> Result<(), &'static str> {
+fn protect_process() -> Result<(), &'static str> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: PR_SET_DUMPABLE takes an integer flag and no pointers.
@@ -170,6 +170,10 @@ fn run() -> Result<(), &'static str> {
     }
     #[cfg(windows)]
     owner_windows::exclude_heap_from_error_reports()?;
+    Ok(())
+}
+
+fn run() -> Result<(), &'static str> {
     let mut args = std::env::args_os().skip(1);
     let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, seal-owner-payload, open-owner-payload, prepare-key-rotation, verify-prepared-rotation, stage-rotation-data, sign-rotation-inventory, verify-rotation-inventory, select-key-rotation, verify-rotation-decision, request-replica-readiness, verify-replica-readiness, replica-readiness-status, collect-replica-readiness and verify-readiness-aggregate; Windows/Linux device custody: enroll-device <descriptor> <new-private-file> --expect-fingerprint <32 hex>, verify-device <descriptor> <private-file> --expect-fingerprint <32 hex> --expect-device-key <64 hex>";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
@@ -320,8 +324,31 @@ fn run() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn write_readiness_json(
+    out: &mut impl Write,
+    result: Result<owner_readiness_quorum::Summary, &'static str>,
+) -> ExitCode {
+    // Never serialize diagnostics, paths, pins or partially verified counts.
+    let (value, code) = match result {
+        Ok(summary) => summary.json(),
+        Err(_) => (serde_json::json!({"version": 1, "status": "error"}), 2),
+    };
+    if writeln!(out, "{value}").and_then(|_| out.flush()).is_err() {
+        return ExitCode::from(2);
+    }
+    ExitCode::from(code)
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let protected = protect_process();
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("replica-readiness-status"))
+        && args.next().as_deref() == Some(std::ffi::OsStr::new("--json"))
+    {
+        let result = protected.and_then(|_| owner_vault::readiness_json(args));
+        return write_readiness_json(&mut std::io::stdout().lock(), result);
+    }
+    match protected.and_then(|_| run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

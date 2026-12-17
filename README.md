@@ -932,9 +932,19 @@ To check the current receipt set without creating or reading a DHRG file, use `d
 --receipt-dir <private-directory>
 ```
 
+For machine-readable output, put `--json` immediately after `replica-readiness-status` and before the descriptor path. All remaining arguments and owner authentication requirements stay the same. Capture stdout separately from the interactive terminal. This option does not enable unattended access.
+
+| Exit code | Example of the single JSON line on stdout |
+| --- | --- |
+| 0 | `{"version":1,"status":"ready","verified":4,"total":5,"required":4,"missing":0}` |
+| 1 | `{"version":1,"status":"insufficient","verified":3,"total":5,"required":4,"missing":1}` |
+| 2 | `{"version":1,"status":"error"}` |
+
+`missing` is the number of additional verified receipts needed to reach the threshold. Only a fully checked input set produces counts. Invalid arguments, authorization failures and verification errors omit counts and diagnostics. Treat missing or malformed output, an unsupported version or a status inconsistent with the exit code as an error. Field order is insignificant. A ready result describes this rotation only and grants no activation rights.
+
 Omit `--aggregate`. The command rejects an output path. It requires the same local owner authentication, independent pins, freshness journal, existing decision and staged data as verification. Keep the inputs stable while it runs. The command checks every issued request and every available receipt. It leaves the private files unchanged. An older aggregate may differ from the current receipt set and must be checked separately with `verify-readiness-aggregate`.
 
-Exit code 0 means the current set meets the threshold. For example, stdout includes
+In text mode exit code 0 means the current set meets the threshold. For example, stdout includes
 
 ```text
 Replica readiness: 4/5 verified, 4 required, 0 more needed. No aggregate checked or written. No consensus or activation.
