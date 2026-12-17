@@ -101,12 +101,18 @@ def physical_runner_checks(exe, homes, public, digest, runner):
                     or (mode and f"INCOMPLETE {mode[1:]} snapshot" not in result.stderr)):
                 raise RuntimeError(f"unexpected {mode} result: {result.stdout} {result.stderr}")
 
+    # Same mismatch in independent rounds. Rust can confirm four direct votes,
+    # but the physical experiment must also prove participation of slot 0.
+    routed_round(exe, homes, public, digest, (), "CONFIRMED", 4, wrong_slot=True)
+    routed_round(exe, homes, public, digest, (), "CONFIRMED", 4, runner=runner, wrong_slot=True)
+    print("PASS wrong snapshot target: admission denied, quorum 4/5, physical check incomplete")
+
     routed_round(exe, homes, public, digest, (), "CONFIRMED", 5, runner=runner)
     routed_round(exe, homes, public, digest, (1,), "CONFIRMED", 4, runner=runner)
     print("PASS physical runners: missing slot0 despite quorum, legacy 4/5, invalid flags")
 
 
-def routed_round(exe, homes, public, digest, missing, label, matches, runner=None):
+def routed_round(exe, homes, public, digest, missing, label, matches, runner=None, *, wrong_slot=False):
     children = []
     before = [(home / "replica.lab").read_bytes() for home in homes]
 
@@ -127,15 +133,23 @@ def routed_round(exe, homes, public, digest, missing, label, matches, runner=Non
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             routes = []
+            denied_relay = denied_observer = None
             for i in range(1 if runner else 5):
                 if i in missing:
                     routes.append("-")
-                elif i in (0, 4):
-                    left, right = ready(start(
+                elif i == 0 or (i == 4 and not wrong_slot):
+                    # Only the relay and its observer change target. The client
+                    # still signs for slot 0 and must not count slot 1 twice.
+                    target = 1 if wrong_slot else i
+                    relay = start(
                         "FORWARDED one snapshot", "relay-snapshot-gated",
-                        "127.0.0.1:0", "127.0.0.1:0", "1", public, digest, str(i),
-                    ))
-                    start(f"SIGNED slot{i}", "snapshot-join-gated", homes[i], left)
+                        "127.0.0.1:0", "127.0.0.1:0", "1", public, digest, str(target),
+                    )
+                    left, right = ready(relay)
+                    observer = start(f"SIGNED slot{target}", "snapshot-join-gated",
+                                     homes[target], left)
+                    if wrong_slot:
+                        denied_relay, denied_observer = relay, observer
                     routes.append("gated@" + right)
                 else:
                     addr, = ready(start(f"SIGNED slot{i}", "observe-once", homes[i], "127.0.0.1:0"))
@@ -151,12 +165,34 @@ def routed_round(exe, homes, public, digest, missing, label, matches, runner=Non
             expected = [f"slot{i} " + ("Offline" if i in missing else
                         "Conflict" if i == 4 and label == "CONFLICT" else "Match")
                         for i in range(5)]
+            if wrong_slot:
+                expected[0] = "slot0 Unconfirmed"
             expected.append(f"{label} snapshot {matches}/5 version=1 SHA256 {hashlib.sha256(before[5]).hexdigest()}")
-            if result.returncode != int(label != "CONFIRMED") or result.stdout.splitlines() != expected:
+            incomplete = wrong_slot and runner is not None
+            if incomplete and result.stderr.strip() != "INCOMPLETE gated snapshot: slot0 did not match":
+                raise RuntimeError(f"missing physical rejection: {result.stderr}")
+            expected_code = int(incomplete or label != "CONFIRMED")
+            if result.returncode != expected_code or result.stdout.splitlines() != expected:
                 raise RuntimeError(f"routed result: {result.stdout} {result.stderr}")
             for child, marker in children:
-                output, err = child.communicate(timeout=10)
-                if child.returncode or marker not in output:
+                # Use the same buffered reader as ready() for the short,
+                # bounded participant logs, including lines prefetched with READY.
+                child.wait(timeout=10)
+                output, err = child.stdout.read(), child.stderr.read()
+                if child is denied_relay:
+                    # READY was already consumed. A closed port or observer
+                    # rejection must never pass as a client proof failure.
+                    if child.returncode != 1 or output.splitlines() != [
+                        "ROUND 1/1 WAITING OBSERVER",
+                        "WAITING CLIENT",
+                        "ROUND 1/1 FAILED ADMISSION_DENIED stage=admit-client (invalid role proof)",
+                        "SUMMARY forwarded=0 failed=1",
+                    ]:
+                        raise RuntimeError(f"wrong relay rejection: {output} {err}")
+                elif child is denied_observer:
+                    if child.returncode != 1 or "SIGNED" in output + err:
+                        raise RuntimeError(f"unexpected gated observer result: {output} {err}")
+                elif child.returncode or marker not in output:
                     raise RuntimeError(f"routed participant: {output} {err}")
             if before != [(home / "replica.lab").read_bytes() for home in homes]:
                 raise RuntimeError("routed confirmation changed a sample")
