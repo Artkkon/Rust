@@ -51,6 +51,12 @@ The initial language follows the browser locale (Russian fallback). The
 manual Russian or English selection is saved in local storage when available.
 These selectors currently apply only to preview and browser mode.
 
+### Draft a WASM web application manifest
+
+In Tenant preview, enter an application ID and explicitly choose Standard, Preferred or Confidential. Adjust the inbound TCP port, CPU in millicores, memory and disk. **Create manifest** renders a local v1 declaration with one TCP port, outbound traffic disabled and no persistent storage. The form starts with resource values from [web.json](../examples/manifests/web.json). Use **Download JSON** where supported or copy the generated text into a UTF-8 file. Editing the form removes the previous export. Clear, switching workspaces or leaving the page resets the draft. Previously downloaded files remain on disk.
+
+Use the [local Rust manifest check](../README.md#checking-a-workload-manifest-before-placement) with the intended host limits. A valid draft does not contain application code, authorize placement, start a listener, reserve resources, enforce network policy or attest a host. Confidential workloads still require verified hardware evidence. The replica readiness panel below is independent of the draft.
+
 ### Replica readiness in the tenant preview
 
 Select Tenant. Use only the single JSON object from [dh-owner replica-readiness-status --json](../README.md#local-readiness-threshold-aggregation-dhrg-v1). Use the full owner command with its usual arguments in a separate trusted terminal. Keep recovery words, keys and paths out of Desktop. The panel displays the verified count, roster size, required threshold and shortfall for that rotation.

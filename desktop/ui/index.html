@@ -144,6 +144,35 @@
       </section>
 
       <section id="planner" hidden>
+        <form class="panel" id="manifest-form" autocomplete="off" novalidate>
+          <div class="readiness-heading">
+            <h2 data-msg="draftTitle"></h2>
+            <span class="replica-source">WASM · v1</span>
+          </div>
+          <div class="draft-fields">
+            <label><span data-msg="draftId"></span><input id="draft-id" placeholder="web-demo" spellcheck="false" required></label>
+            <label><span data-msg="draftProfile"></span>
+              <select id="draft-privacy" required>
+                <option value="" data-msg="draftSelect"></option>
+                <option value="standard">Standard</option>
+                <option value="preferred">Preferred</option>
+                <option value="confidential">Confidential</option>
+              </select>
+            </label>
+            <label><span data-msg="draftPort"></span><input id="draft-port" inputmode="numeric" value="8080" required></label>
+            <label><span data-msg="draftCpu"></span><input id="draft-cpu" inputmode="numeric" value="500" required></label>
+            <label><span data-msg="draftRam"></span><input id="draft-ram" inputmode="numeric" value="256" required></label>
+            <label><span data-msg="draftDisk"></span><input id="draft-disk" inputmode="numeric" value="128" required></label>
+          </div>
+          <p data-msg="draftScope"></p>
+          <div class="replica-actions">
+            <button type="submit" class="primary-button" data-msg="draftBuild"></button>
+            <a id="draft-save" hidden download="manifest.json" data-msg="draftSave"></a>
+            <button type="button" id="draft-clear" data-msg="replicaClear"></button>
+          </div>
+          <div id="draft-message" role="status"></div>
+          <textarea id="draft-output" hidden readonly rows="9" spellcheck="false" aria-label="JSON v1"></textarea>
+        </form>
         <article class="panel readiness" aria-labelledby="readiness-title">
           <div class="readiness-heading">
             <h2 id="readiness-title" data-msg="replicaTitle"></h2>
@@ -188,6 +217,7 @@
   </div>
   <div id="toast" class="toast" role="status"></div>
   <script src="messages.js"></script>
+  <script src="manifest.js"></script>
   <script src="preview.js"></script>
   <script src="monitor.js"></script>
   <script src="app.js"></script>

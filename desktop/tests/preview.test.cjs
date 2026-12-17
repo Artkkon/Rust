@@ -11,6 +11,7 @@ function openConsole(preview, browser = false, storage, language = 'en-US', hard
     elements.set(id, {
       disabled: tag.includes("disabled"), dataset: {}, value: id === "share" ? "0" : "9001",
       setAttribute(name, value) { this[name] = value; },
+      removeAttribute(name) { delete this[name]; },
       classList: { add() {}, remove() {} },
       addEventListener(event, callback) { this[event] = callback; },
     });
@@ -26,12 +27,12 @@ function openConsole(preview, browser = false, storage, language = 'en-US', hard
       available_ram_mb: 4096, available_disk_mb: 20480, node_running: false, ...hardware,
     };
   };
-  const source = ["messages.js", "preview.js", "monitor.js", "app.js"].map(read).join("\n");
+  const source = ["messages.js", "manifest.js", "preview.js", "monitor.js", "app.js"].map(read).join("\n");
   const events = {};
   const documentElement = { classList: { toggle() {} } };
   vm.runInNewContext(source, {
     Date: clock, TextDecoder,
-    window: { addEventListener(name, callback) { events[name] = callback; }, navigator: { language }, localStorage: storage, __TAURI__: browser ? undefined : { core: { invoke } } },
+    window: { addEventListener(name, callback) { const prev = events[name]; events[name] = () => { prev?.(); callback(); }; }, navigator: { language }, localStorage: storage, __TAURI__: browser ? undefined : { core: { invoke } } },
     document: {
       documentElement,
       getElementById: get,
@@ -315,6 +316,81 @@ test("cancel pending reads on clear, new picker, role switch, pagehide and manua
   get("locale").value = "en";
   get("locale").change();
   assert.equal(get("replica-state").textContent, "Threshold met");
+});
+
+test("tenant exports only the current WASM declaration without invoking a host", async () => {
+  const { get, calls, events } = openConsole(true);
+  await new Promise(setImmediate);
+  const submit = () => get("manifest-form").submit({ preventDefault() {} });
+  get("draft-id").value = "web-demo";
+  get("draft-privacy").value = "standard";
+  submit();
+  assert.equal(get("draft-output").hidden, true);
+  get("workspace").value = "tenant";
+  get("workspace").change();
+  get("draft-id").value = "web-demo";
+  submit();
+  assert.equal(get("draft-save").href, undefined);
+  for (const profile of ["standard", "preferred", "confidential"]) {
+    get("draft-privacy").value = profile;
+    submit();
+    const text = get("draft-output").value;
+    const example = JSON.parse(fs.readFileSync(path.join(__dirname, "../../examples/manifests/web.json"), "utf8"));
+    example.privacy = profile;
+    example.network.outbound = "disabled";
+    assert.deepEqual(JSON.parse(text), example);
+    assert.equal(decodeURIComponent(get("draft-save").href.split(",")[1]), text);
+    assert.equal(get("draft-save").hidden, false);
+  }
+  get("locale").value = "ru";
+  get("locale").change();
+  assert.match(get("draft-message").textContent, /Черновик готов/);
+  assert.equal(JSON.parse(get("draft-output").value).privacy, "confidential");
+  get("draft-cpu").value = "750";
+  get("manifest-form").input();
+  assert.equal(get("draft-save").href, undefined);
+  assert.equal(get("draft-output").value, "");
+  submit();
+  assert.equal(JSON.parse(get("draft-output").value).resources.cpu_millis, 750);
+  events.pagehide();
+  assert.equal(get("draft-id").value, "");
+  assert.equal(get("draft-save").href, undefined);
+  assert.deepEqual(calls, ["get_host_snapshot"]);
+});
+
+test("manifest fields enforce v1 boundaries and discard stale output", async () => {
+  const { get } = openConsole(true, true);
+  await new Promise(setImmediate);
+  get("workspace").value = "tenant";
+  get("workspace").change();
+  const submit = () => get("manifest-form").submit({ preventDefault() {} });
+  get("draft-id").value = "a".repeat(64);
+  get("draft-privacy").value = "preferred";
+  get("draft-port").value = "65535";
+  get("draft-disk").value = "4294967295";
+  for (const [field, values] of Object.entries({
+    id: ["", "a".repeat(65), "A/B", "a.b", "a b"], privacy: ["", "other"],
+    cpu: ["0", "1.5", "-1", "1e2"], ram: ["", " 12", "4294967296"],
+    disk: ["0", "4294967296"], port: ["0", "65536", "80.1"],
+  })) {
+    const input = get("draft-" + field);
+    const valid = input.value;
+    for (const invalid of values) {
+      submit();
+      assert.equal(get("draft-output").hidden, false);
+      input.value = invalid;
+      submit();
+      assert.equal(get("draft-output").value, "");
+      assert.equal(get("draft-save").href, undefined);
+      assert.ok(get("draft-message").textContent);
+      input.value = valid;
+    }
+  }
+  submit();
+  get("workspace").value = "host";
+  get("workspace").change();
+  assert.equal(get("draft-output").value, "");
+  assert.equal(get("draft-privacy").value, "");
 });
 
 test("preview catalogue covers markup with matching parameters", () => {

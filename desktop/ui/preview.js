@@ -110,6 +110,7 @@ const preview = (() => {
     $("planner").hidden = !tenant;
     $("replica-input").placeholder = t("replicaPlaceholder");
     showSummary();
+    manifestDraft.paint(t);
     $("refresh").disabled = !invoke;
     $("refresh").title = t("refresh");
     $("reload-logs").title = t("journalOff");
@@ -155,7 +156,9 @@ const preview = (() => {
         try { window.localStorage.setItem(storageKey, locale); } catch {}
         paint();
       });
+      manifestDraft.bind(() => tenant, t);
       $("workspace").addEventListener("change", () => {
+        manifestDraft.clear();
         tenant = $("workspace").value === "tenant";
         clearSummary();
         paint();

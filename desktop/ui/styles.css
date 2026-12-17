@@ -28,7 +28,17 @@
 .picker select {cursor:pointer}
 .tenant #planner {display:grid;gap:18px;max-width:1120px}
 .tenant #planner[hidden] {display:none}
-.readiness {padding:24px}
+.readiness,#manifest-form {padding:24px}
+.draft-fields {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.draft-fields label {font-size:13px;color:#b9c9d8;display:flex;flex-direction:column;justify-content:flex-end;gap:7px}
+.draft-fields input,.draft-fields select,#draft-output {width:100%;padding:10px;border:1px solid #405265;border-radius:8px;background:var(--bg);color:var(--text);font:14px system-ui}
+#manifest-form p,#draft-message {font-size:13px;line-height:1.55;color:#abbdd0}
+#draft-message:not(:empty),#draft-output {margin-top:14px}
+#draft-output {font:13px/1.5 monospace;resize:vertical}
+#draft-save {color:var(--blue)}
+#draft-clear {background:none;border:0;padding:9px;color:#bfd0e3;cursor:pointer}
+@media(max-width:980px){.draft-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.draft-fields{grid-template-columns:1fr}}
 .readiness-heading,.replica-actions {display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .readiness-heading {justify-content:space-between;margin-bottom:20px}
 .readiness-heading h2,#estimate-form h2 {font-size:19px;margin:0}
