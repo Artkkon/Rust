@@ -192,11 +192,31 @@ def main(binary, rounds=False):
             f"ROSTER {digest}"
         ):
             raise ValueError("invalid exported roster")
+        if run("pinned-roster", homes[0], expected=1) or (homes[0] / "lan-roster").exists():
+            raise RuntimeError("uninitialized roster accepted or created")
         for home in homes:
             run("pin", home, public, digest)
         for file in public.iterdir():
             file.unlink()
         public.rmdir()
+        for i, home in enumerate(homes):
+            roster = home / "lan-roster"
+            original = roster.read_bytes()
+            modified = roster.stat().st_mtime_ns
+            for _ in range(2):
+                if run("pinned-roster", home) != f"PINNED slot{i} ROSTER {digest}":
+                    raise RuntimeError(f"wrong local pin for slot{i}")
+            if roster.read_bytes() != original or roster.stat().st_mtime_ns != modified:
+                raise RuntimeError("local inspection rewrote the pin")
+        # Only corrupt a disposable test fixture, then restore it for the network tests.
+        try:
+            damaged = original[:-1] + bytes([original[-1] ^ 1])
+            roster.write_bytes(damaged)
+            if run("pinned-roster", homes[5], expected=1) or roster.read_bytes() != damaged:
+                raise RuntimeError("corrupt roster accepted or replaced")
+        finally:
+            roster.write_bytes(original)
+        print("PASS pinned roster: all slots, repeat, missing and corrupt pins")
         run("serve-once", homes[5], "127.0.0.1:0", expected=1)
         run("probe", homes[0], "1", "127.0.0.1:1", expected=1)
 
