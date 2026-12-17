@@ -402,15 +402,35 @@ mod tests {
 
     #[test]
     fn snapshot_queued_client_survives_observer_rejection() {
-        queued_client(false);
+        queued_client(QueueCase::KeepFirst);
     }
 
     #[test]
     fn snapshot_closed_queued_client_costs_one_round() {
-        queued_client(true);
+        queued_client(QueueCase::CloseFirst);
     }
 
-    fn queued_client(close: bool) {
+    #[test]
+    fn snapshot_second_queued_client_survives_first_disconnect() {
+        queued_client(QueueCase::CloseFirstWithSecondWaiting);
+    }
+
+    enum QueueCase {
+        KeepFirst,
+        CloseFirst,
+        CloseFirstWithSecondWaiting,
+    }
+
+    fn assert_pending(queued: &TcpStream) {
+        queued.set_nonblocking(true).unwrap();
+        assert_eq!(
+            queued.peek(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        queued.set_nonblocking(false).unwrap();
+    }
+
+    fn queued_client(case: QueueCase) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
         let homes: Vec<_> = (0..=CLIENT).map(|i| data.join(i.to_string())).collect();
@@ -436,7 +456,9 @@ mod tests {
         let round = || exchange(&left, &right, Instant::now() + TIME, Some(&gate));
 
         // Complete TCP connect before even starting the first exchange.
-        let mut queued = TcpStream::connect_timeout(&b.into(), TIME).unwrap();
+        let connect = || TcpStream::connect_timeout(&b.into(), TIME).unwrap();
+        let first = connect();
+        let second = matches!(case, QueueCase::CloseFirstWithSecondWaiting).then(connect);
         std::thread::scope(|scope| {
             let relay = scope.spawn(round);
             assert!(snapshot::join_gated(&homes[1], a).is_err());
@@ -445,15 +467,15 @@ mod tests {
                 .to_string()
                 .starts_with("ADMISSION_DENIED stage=admit-observer"));
         });
-        queued.set_nonblocking(true).unwrap();
-        assert_eq!(
-            queued.peek(&mut [0]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        queued.set_nonblocking(false).unwrap();
+        assert_pending(&first);
+        if let Some(socket) = &second {
+            assert_pending(socket);
+        }
 
-        if close {
-            drop(queued);
+        let survivor = if matches!(case, QueueCase::KeepFirst) {
+            Some(first)
+        } else {
+            drop(first);
             std::thread::scope(|scope| {
                 let relay = scope.spawn(round);
                 assert!(snapshot::join_gated(&homes[0], a).is_err());
@@ -464,17 +486,16 @@ mod tests {
                     "{err}"
                 );
             });
-            std::thread::scope(|scope| {
-                let relay = scope.spawn(round);
-                let observer = scope.spawn(|| snapshot::join_gated(&homes[0], a));
-                snapshot::inspect_gated(&homes[CLIENT], 0, b).unwrap();
-                observer.join().unwrap().unwrap();
-                relay.join().unwrap().unwrap();
-            });
-        } else {
-            std::thread::scope(|scope| {
-                let relay = scope.spawn(round);
-                let observer = scope.spawn(|| snapshot::join_gated(&homes[0], a));
+            if let Some(socket) = &second {
+                assert_pending(socket);
+            }
+            second
+        };
+
+        std::thread::scope(|scope| {
+            let relay = scope.spawn(round);
+            let observer = scope.spawn(|| snapshot::join_gated(&homes[0], a));
+            if let Some(mut queued) = survivor {
                 // No redial: answer the next challenge on the original connection.
                 let end = Instant::now() + TIME;
                 let mode = Mode::Snapshot;
@@ -487,10 +508,13 @@ mod tests {
                 let ctx = context(&client, &nonce, mode);
                 let (stream, session) = initiate(&client, 0, queued, &ctx, end).unwrap();
                 snapshot::check_queued_snapshot(&client, &homes[0], stream, session, end);
-                observer.join().unwrap().unwrap();
-                relay.join().unwrap().unwrap();
-            });
-        }
+            } else {
+                assert!(matches!(case, QueueCase::CloseFirst), "unexpected redial");
+                snapshot::inspect_gated(&homes[CLIENT], 0, b).unwrap();
+            }
+            observer.join().unwrap().unwrap();
+            relay.join().unwrap().unwrap();
+        });
     }
 
     #[test]
