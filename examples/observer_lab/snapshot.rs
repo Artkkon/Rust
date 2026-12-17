@@ -413,10 +413,7 @@ mod tests {
         assert!(read(&homes[0]).unwrap() == expected);
     }
 
-    #[test]
-    fn auto_direct_never_contacts_relay_after_tcp_connection() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path();
+    fn pinned_homes(data: &Path) -> Vec<std::path::PathBuf> {
         let homes: Vec<_> = (0..=CLIENT).map(|i| data.join(i.to_string())).collect();
         for (i, home) in homes.iter().enumerate() {
             init(home, i).unwrap();
@@ -426,6 +423,93 @@ mod tests {
         for home in &homes {
             Station::load(home, Some((data, &digest))).unwrap();
         }
+        homes
+    }
+
+    fn accept_direct(listener: &TcpListener) -> io::Result<TcpStream> {
+        listener.set_nonblocking(true)?;
+        let until = Instant::now() + TIME;
+        loop {
+            remaining(until)?;
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn check_direct_timeout(after_query: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = pinned_homes(dir.path());
+        let observer = Station::load(&homes[0], None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sentinel = TcpListener::bind("127.0.0.1:0").unwrap();
+        sentinel.set_nonblocking(true).unwrap();
+        let std::net::SocketAddr::V4(direct) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let std::net::SocketAddr::V4(via) = sentinel.local_addr().unwrap() else {
+            unreachable!()
+        };
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let client = &homes[CLIENT];
+            scope.spawn(move || {
+                let start = Instant::now();
+                let result = inspect_auto(client, 0, direct, via);
+                let _ = tx.send((result, start.elapsed()));
+            });
+            let mut stream = accept_direct(&listener).unwrap();
+            if after_query {
+                let ctx = context(&observer);
+                let (s, mut session, end) = respond(&observer, stream, &ctx).unwrap();
+                stream = s;
+                let query = record::<112>(&mut stream, &mut session, end).unwrap();
+                observer.verify(QUERY, 0, CLIENT, &query).unwrap();
+            } else {
+                receive::<{ noise::HELLO }>(&mut stream, Instant::now() + TIME).unwrap();
+            }
+            // Keep the socket open without replying. A query half-closes the
+            // client's write side, so EOF cannot signal that inspect_auto ended.
+            let (result, elapsed) = rx.recv_timeout(TIME * 2).unwrap();
+            drop(stream);
+            let err = result.unwrap_err();
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "{err:?}"
+            );
+            // Allow timer rounding, but reject an immediate WouldBlock.
+            assert!(elapsed >= TIME - Duration::from_millis(250), "{elapsed:?}");
+        });
+        for socket in [&listener, &sentinel] {
+            assert!(matches!(socket.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        }
+    }
+
+    #[test]
+    fn auto_direct_timeout_during_noise_never_dials_relay() {
+        check_direct_timeout(false);
+    }
+
+    #[test]
+    fn auto_direct_timeout_after_signed_query_never_dials_relay() {
+        check_direct_timeout(true);
+    }
+
+    #[test]
+    fn auto_direct_never_contacts_relay_after_tcp_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = pinned_homes(dir.path());
         sample(&homes[0]).unwrap();
         let original = fs::read(homes[0].join(FILE)).unwrap();
         let sentinel = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -436,7 +520,6 @@ mod tests {
         let observer = Station::load(&homes[0], None).unwrap();
         for case in 0..5 {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
             let std::net::SocketAddr::V4(direct) = listener.local_addr().unwrap() else {
                 unreachable!()
             };
@@ -444,18 +527,7 @@ mod tests {
                 let home = &homes[0];
                 let observer = &observer;
                 let server = scope.spawn(move || -> io::Result<()> {
-                    let until = Instant::now() + TIME;
-                    let stream = loop {
-                        remaining(until)?;
-                        match listener.accept() {
-                            Ok((s, _)) => break s,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    };
-                    stream.set_nonblocking(false)?;
+                    let stream = accept_direct(&listener)?;
                     // EOF, wrong pinned slot, wrong Noise context, and invalid
                     // signed response must never be treated as dial failures.
                     if case == 1 {
