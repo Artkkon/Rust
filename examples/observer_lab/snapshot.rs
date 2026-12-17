@@ -450,6 +450,7 @@ mod tests {
         SilentReply,
         SlowPrefix,
         SlowComplete,
+        FullWithoutEof,
     }
 
     fn check_direct_deadline(mode: DirectReply) {
@@ -482,7 +483,10 @@ mod tests {
                 stream = s;
                 let query = record::<112>(&mut stream, &mut session, end).unwrap();
                 let nonce = observer.verify(QUERY, 0, CLIENT, &query).unwrap();
-                if matches!(mode, DirectReply::SlowPrefix | DirectReply::SlowComplete) {
+                if matches!(
+                    mode,
+                    DirectReply::SlowPrefix | DirectReply::SlowComplete | DirectReply::FullWithoutEof
+                ) {
                     let snap = Snapshot {
                         version: 1,
                         hash: [7; 32],
@@ -501,12 +505,15 @@ mod tests {
                             .unwrap();
                         stream.write_all(&[*byte]).unwrap();
                     }
-                    if mode == DirectReply::SlowComplete {
+                    if mode != DirectReply::SlowPrefix {
                         stream
                             .set_write_timeout(Some(remaining(end).unwrap()))
                             .unwrap();
                         stream.write_all(tail).unwrap();
-                        stream.shutdown(Shutdown::Write).unwrap();
+                        // The complete frame alone must not end the record.
+                        if mode == DirectReply::SlowComplete {
+                            stream.shutdown(Shutdown::Write).unwrap();
+                        }
                     }
                 }
             } else {
@@ -552,6 +559,11 @@ mod tests {
     #[test]
     fn auto_direct_timeout_slow_prefix_does_not_extend_deadline() {
         check_direct_deadline(DirectReply::SlowPrefix);
+    }
+
+    #[test]
+    fn auto_direct_timeout_full_frame_without_eof() {
+        check_direct_deadline(DirectReply::FullWithoutEof);
     }
 
     #[test]
