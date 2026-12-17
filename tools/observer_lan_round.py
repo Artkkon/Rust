@@ -51,7 +51,9 @@ def ready(child):
     return endpoint(line[6:], local=True)
 
 
-def run_round(exe, base, remote, offline=(), snapshot=False, repair=None):
+def run_round(exe, base, remote, offline=(), snapshot=False, repair=None, gated=False):
+    if gated and (repair is not None or not snapshot or 0 in offline):
+        raise ValueError("gated snapshot requires observer 0 and excludes repair")
     children = {}
     addresses = {}
     client = base / "node5"
@@ -81,6 +83,22 @@ def run_round(exe, base, remote, offline=(), snapshot=False, repair=None):
         if snapshot or repair is not None:
             # One Rust client owns the challenge, verification and decision.
             args = [addresses.get(slot, "-") for slot in range(5)]
+            if gated:
+                args[0] = "gated@" + args[0]
+                result = subprocess.run(
+                    [exe, "confirm-routed", client, *args], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, timeout=30,
+                )
+                sys.stdout.buffer.write(result.stdout)
+                sys.stdout.buffer.flush()
+                # Four local matches can satisfy Rust even if slot 0 was unreachable.
+                # This experiment also requires the designated remote observation.
+                if result.returncode:
+                    return result.returncode
+                if result.stdout.splitlines().count(b"slot0 Match") != 1:
+                    print("INCOMPLETE gated snapshot: slot0 did not match", file=sys.stderr)
+                    return 1
+                return 0
             cmd = [exe, "confirm", client] if snapshot else [exe, "repair", client, str(repair)]
             result = subprocess.run([*cmd, *args], stdin=subprocess.DEVNULL,
                                     timeout=30)
@@ -118,20 +136,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("base", type=Path)
-    parser.add_argument("observer0", help="Ubuntu private IPv4:port")
+    parser.add_argument("observer0", help="observer 0 or gated relay client IPv4:port")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--repair", type=int, choices=range(5), help="repair one synthetic v1 sample")
     mode.add_argument("--snapshot", action="store_true", help="compare signed replica.lab snapshots")
+    mode.add_argument("--snapshot-gated", action="store_true",
+                      help="require slot 0 via a snapshot relay and a confirmed round")
     parser.add_argument("--offline", nargs="+", type=int, choices=range(5), default=[])
     args = parser.parse_args()
+    if args.snapshot_gated and 0 in args.offline:
+        parser.error("--snapshot-gated requires observer 0")
     if args.repair is not None and args.offline:
         parser.error("repair requires all five observers")
     if len(set(args.offline)) != len(args.offline):
         parser.error("duplicate offline slot")
     try:
         statuses = run_round(args.binary.resolve(strict=True), args.base.resolve(strict=True),
-                             endpoint(args.observer0), args.offline, args.snapshot, args.repair)
-        if args.snapshot or args.repair is not None:
+                             endpoint(args.observer0), args.offline,
+                             snapshot=args.snapshot or args.snapshot_gated,
+                             repair=args.repair, gated=args.snapshot_gated)
+        if args.snapshot or args.snapshot_gated or args.repair is not None:
             return statuses
     except (OSError, ValueError, RuntimeError, FutureTimeout, subprocess.TimeoutExpired) as error:
         print(f"Setup failed: {error}", file=sys.stderr)

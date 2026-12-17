@@ -80,7 +80,27 @@ def reject_duplicate_before_dial(run, homes):
     print("PASS duplicate final route rejected before any direct or gated dial")
 
 
-def routed_round(exe, homes, public, digest, missing, label, matches):
+def gated_runner_checks(exe, homes, public, digest, runner):
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        remote = f"127.0.0.1:{closed.getsockname()[1]}"
+        cmd = [sys.executable, runner, exe, homes[5].parent, remote, "--snapshot-gated"]
+        for invalid in (["--offline", "0"], ["--repair", "1"], ["--snapshot"]):
+            result = subprocess.run([*cmd, *invalid], capture_output=True, timeout=10)
+            if result.returncode != 2:
+                raise RuntimeError("incompatible gated mode accepted")
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
+        if (result.returncode != 1 or "slot0 Unconfirmed" not in result.stdout.splitlines()
+                or "CONFIRMED snapshot 4/5" not in result.stdout
+                or "INCOMPLETE gated snapshot" not in result.stderr):
+            raise RuntimeError(f"missing remote not detected: {result.stdout} {result.stderr}")
+
+    routed_round(exe, homes, public, digest, (), "CONFIRMED", 5, runner=runner)
+    routed_round(exe, homes, public, digest, (1,), "CONFIRMED", 4, runner=runner)
+    print("PASS gated runner: 5/5, 4/5, missing remote despite local quorum, invalid flags")
+
+
+def routed_round(exe, homes, public, digest, missing, label, matches, runner=None):
     children = []
     before = [(home / "replica.lab").read_bytes() for home in homes]
 
@@ -101,7 +121,7 @@ def routed_round(exe, homes, public, digest, missing, label, matches):
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             routes = []
-            for i in range(5):
+            for i in range(1 if runner else 5):
                 if i in missing:
                     routes.append("-")
                 elif i in (0, 4):
@@ -114,10 +134,14 @@ def routed_round(exe, homes, public, digest, missing, label, matches):
                 else:
                     addr, = ready(start(f"SIGNED slot{i}", "observe-once", homes[i], "127.0.0.1:0"))
                     routes.append(addr)
-            result = subprocess.run(
-                [exe, "confirm-routed", homes[5], *routes],
-                capture_output=True, text=True, timeout=15,
-            )
+            if runner:
+                cmd = [sys.executable, runner, exe, homes[5].parent,
+                       routes[0].removeprefix("gated@"), "--snapshot-gated"]
+                if missing:
+                    cmd.extend(["--offline", *map(str, missing)])
+            else:
+                cmd = [exe, "confirm-routed", homes[5], *routes]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
             expected = [f"slot{i} " + ("Offline" if i in missing else
                         "Conflict" if i == 4 and label == "CONFLICT" else "Match")
                         for i in range(5)]
@@ -399,6 +423,7 @@ def main(binary, rounds=False):
             damaged = saved[:-1] + bytes([saved[-1] ^ 1])
             newer = saved[:4] + (2).to_bytes(8, "big") + saved[12:]
             reject_duplicate_before_dial(run, homes)
+            gated_runner_checks(exe, homes, relay_public, digest, runner)
             last = homes[4] / "replica.lab"
             for data, missing, label, matches in [
                 (saved, (), "CONFIRMED", 5),
