@@ -415,7 +415,13 @@ mod tests {
         queued_client(QueueCase::CloseFirstWithSecondWaiting);
     }
 
+    #[test]
+    fn snapshot_queued_client_deadline_then_fresh_round() {
+        queued_client(QueueCase::Deadline);
+    }
+
     enum QueueCase {
+        Deadline,
         KeepFirst,
         CloseFirst,
         CloseFirstWithSecondWaiting,
@@ -428,6 +434,30 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         queued.set_nonblocking(false).unwrap();
+    }
+
+    fn assert_queued_timeout(client: &Station, addr: SocketAddrV4) {
+        // Withhold the observer. Only the real client can close this connection.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let result = snapshot_client_until(client, 0, addr, Some(deadline));
+        let finished = Instant::now();
+        let err = result.err().expect("client admitted without observer");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "{err}"
+        );
+        // Allow for OS timer granularity and scheduling, but not a fresh 8s timeout.
+        assert!(
+            finished + Duration::from_millis(20) >= deadline,
+            "premature timeout"
+        );
+        assert!(
+            finished < deadline + Duration::from_secs(2),
+            "client ignored shared deadline"
+        );
     }
 
     fn queued_client(case: QueueCase) {
@@ -455,29 +485,12 @@ mod tests {
         };
         let round = || exchange(&left, &right, Instant::now() + TIME, Some(&gate));
 
-        // Complete TCP connect before even starting the first exchange.
-        let connect = || TcpStream::connect_timeout(&b.into(), TIME).unwrap();
-        let first = connect();
-        let second = matches!(case, QueueCase::CloseFirstWithSecondWaiting).then(connect);
-        std::thread::scope(|scope| {
-            let relay = scope.spawn(round);
-            assert!(snapshot::join_gated(&homes[1], a).is_err());
-            let err = relay.join().unwrap().unwrap_err();
-            assert!(err
-                .to_string()
-                .starts_with("ADMISSION_DENIED stage=admit-observer"));
-        });
-        assert_pending(&first);
-        if let Some(socket) = &second {
-            assert_pending(socket);
-        }
-
-        let survivor = if matches!(case, QueueCase::KeepFirst) {
-            Some(first)
-        } else {
-            drop(first);
+        let closed_round = || {
             std::thread::scope(|scope| {
                 let relay = scope.spawn(round);
+                if matches!(case, QueueCase::Deadline) {
+                    assert_queued_timeout(&client, b);
+                }
                 assert!(snapshot::join_gated(&homes[0], a).is_err());
                 let err = relay.join().unwrap().unwrap_err();
                 assert!(
@@ -486,10 +499,39 @@ mod tests {
                     "{err}"
                 );
             });
+        };
+
+        let survivor = if matches!(case, QueueCase::Deadline) {
+            closed_round();
+            None
+        } else {
+            // Complete TCP connect before even starting the first exchange.
+            let connect = || TcpStream::connect_timeout(&b.into(), TIME).unwrap();
+            let first = connect();
+            let second = matches!(case, QueueCase::CloseFirstWithSecondWaiting).then(connect);
+            std::thread::scope(|scope| {
+                let relay = scope.spawn(round);
+                assert!(snapshot::join_gated(&homes[1], a).is_err());
+                let err = relay.join().unwrap().unwrap_err();
+                assert!(err
+                    .to_string()
+                    .starts_with("ADMISSION_DENIED stage=admit-observer"));
+            });
+            assert_pending(&first);
             if let Some(socket) = &second {
                 assert_pending(socket);
             }
-            second
+
+            if matches!(case, QueueCase::KeepFirst) {
+                Some(first)
+            } else {
+                drop(first);
+                closed_round();
+                if let Some(socket) = &second {
+                    assert_pending(socket);
+                }
+                second
+            }
         };
 
         std::thread::scope(|scope| {
@@ -509,7 +551,10 @@ mod tests {
                 let (stream, session) = initiate(&client, 0, queued, &ctx, end).unwrap();
                 snapshot::check_queued_snapshot(&client, &homes[0], stream, session, end);
             } else {
-                assert!(matches!(case, QueueCase::CloseFirst), "unexpected redial");
+                assert!(
+                    matches!(case, QueueCase::CloseFirst | QueueCase::Deadline),
+                    "unexpected redial"
+                );
                 snapshot::inspect_gated(&homes[CLIENT], 0, b).unwrap();
             }
             observer.join().unwrap().unwrap();
