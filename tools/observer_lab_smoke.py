@@ -80,6 +80,66 @@ def reject_duplicate_before_dial(run, homes):
     print("PASS duplicate final route rejected before any direct or gated dial")
 
 
+def snapshot_observer_retry(exe, homes, public, digest, run):
+    """One relay process, two independent admissions on the same listeners."""
+    before = [(home / "replica.lab").read_bytes() for home in homes]
+    expected = f"slot0 version=1 SHA256 {hashlib.sha256(before[0]).hexdigest()}"
+    children = []
+
+    def start(*args):
+        child = subprocess.Popen(
+            [exe, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        children.append(child)
+        return child
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            relay = start("relay-snapshot-gated", "127.0.0.1:0", "127.0.0.1:0",
+                          "2", public, digest, "0")
+
+            def line():
+                return pool.submit(relay.stdout.readline).result(timeout=10).strip()
+
+            ready, left, right = line().split()
+            if ready != "READY" or line() != "ROUND 1/2 WAITING OBSERVER":
+                raise RuntimeError("snapshot relay did not start")
+            if run("snapshot-join-gated", homes[1], left, expected=1):
+                raise RuntimeError("rejected observer produced output")
+            denial = "ROUND 1/2 FAILED ADMISSION_DENIED stage=admit-observer (invalid role proof)"
+            if line() != denial or line() != "ROUND 2/2 WAITING OBSERVER":
+                raise RuntimeError("wrong observer was not rejected before client admission")
+
+            observer = start("snapshot-join-gated", homes[0], left)
+            if line() != "WAITING CLIENT":
+                raise RuntimeError("correct observer was not admitted")
+            verified = run("snapshot-inspect-gated", homes[5], "0", right)
+            output, err = observer.communicate(timeout=10)
+            if (observer.returncode or output.strip() != f"SIGNED {expected}"
+                    or verified != f"VERIFIED snapshot {expected}"):
+                raise RuntimeError(f"second snapshot failed: {output} {err} {verified}")
+            # A successful second round must not hide the first denial.
+            relay.wait(timeout=10)
+            remaining = relay.stdout.read().splitlines()
+            if relay.returncode != 1 or remaining != [
+                "ADMITTED both roles",
+                "ROUND 2/2 FORWARDED one snapshot",
+                "SUMMARY forwarded=1 failed=1",
+            ]:
+                raise RuntimeError(f"unexpected relay result: {remaining} {relay.stderr.read()}")
+            if before != [(home / "replica.lab").read_bytes() for home in homes]:
+                raise RuntimeError("observer retry changed a sample")
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+                child.stdout.close()
+                child.stderr.close()
+    print("PASS snapshot relay: observer denied, next round verified on the same process")
+
+
 def physical_runner_checks(exe, homes, public, digest, runner):
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))
@@ -486,6 +546,7 @@ def main(binary, rounds=False):
             damaged = saved[:-1] + bytes([saved[-1] ^ 1])
             newer = saved[:4] + (2).to_bytes(8, "big") + saved[12:]
             reject_duplicate_before_dial(run, homes)
+            snapshot_observer_retry(exe, homes, relay_public, digest, run)
             physical_runner_checks(exe, homes, relay_public, digest, runner)
             last = homes[4] / "replica.lab"
             for data, missing, label, matches in [

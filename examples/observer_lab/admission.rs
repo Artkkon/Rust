@@ -66,7 +66,11 @@ impl Gate {
                 "invalid relay roster pin or observer slot",
             ));
         }
-        Ok(Self { roster, target, mode })
+        Ok(Self {
+            roster,
+            target,
+            mode,
+        })
     }
 
     pub(super) fn is_snapshot(&self) -> bool {
@@ -351,6 +355,52 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_relay_renews_challenge_after_observer_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        for i in 0..=CLIENT {
+            let home = data.join(i.to_string());
+            init(&home, i).unwrap();
+            export(&home, data).unwrap();
+        }
+        let digest = hex(&Roster::parse(&read_cards(data).unwrap()).unwrap().digest);
+        let gate = Gate::load_snapshot(data, &digest, 0).unwrap();
+        let load =
+            |i: usize| Station::load(&data.join(i.to_string()), Some((data, &digest))).unwrap();
+        let observer = load(0);
+        let wrong = load(1);
+        let left = TcpListener::bind("127.0.0.1:0").unwrap();
+        let right = TcpListener::bind("127.0.0.1:0").unwrap();
+        let domain = Mode::Snapshot.domain(false);
+        let mut previous: Option<(Key, Vec<u8>)> = None;
+        for _ in 0..2 {
+            let mut socket = TcpStream::connect_timeout(&left.local_addr().unwrap(), TIME).unwrap();
+            let end = Instant::now() + TIME;
+            std::thread::scope(|scope| {
+                let relay = scope.spawn(|| exchange(&left, &right, end, Some(&gate)));
+                let challenge = receive::<36>(&mut socket, end).unwrap();
+                assert_eq!(&challenge[..4], Mode::Snapshot.magic());
+                let nonce: Key = challenge[4..].try_into().unwrap();
+                let proof = if let Some((old, stale)) = previous.take() {
+                    assert!(nonce != old, "relay reused an admission challenge");
+                    stale
+                } else {
+                    // Save a valid slot0 proof but submit slot1 in round one.
+                    let valid = observer.sign(domain, 0, &nonce);
+                    gate.verify(false, &nonce, valid[32..].try_into().unwrap())
+                        .unwrap();
+                    previous = Some((nonce, valid));
+                    wrong.sign(domain, 1, &nonce)
+                };
+                send(&mut socket, &proof[32..], end).unwrap();
+                let error = relay.join().unwrap().unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert!(error.to_string().contains("stage=admit-observer"));
+            });
+        }
+    }
+
+    #[test]
     fn proofs_bind_role_slot_round_and_roster() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
@@ -369,9 +419,16 @@ mod tests {
         let snapshot = Gate::load_snapshot(data, &digest, 0).unwrap();
         assert!(snapshot.verify(true, &nonce, sig).is_err());
         let proof = client.sign(Mode::Snapshot.domain(true), 0, &nonce);
-        snapshot.verify(true, &nonce, proof[32..].try_into().unwrap()).unwrap();
-        assert!(gate.verify(true, &nonce, proof[32..].try_into().unwrap()).is_err());
-        assert_ne!(context(&client, &nonce, Mode::Probe), context(&client, &nonce, Mode::Snapshot));
+        snapshot
+            .verify(true, &nonce, proof[32..].try_into().unwrap())
+            .unwrap();
+        assert!(gate
+            .verify(true, &nonce, proof[32..].try_into().unwrap())
+            .is_err());
+        assert_ne!(
+            context(&client, &nonce, Mode::Probe),
+            context(&client, &nonce, Mode::Snapshot)
+        );
         assert!(gate.verify(false, &nonce, sig).is_err());
         assert!(gate.verify(true, &[8; 32], sig).is_err());
         gate.target = 1;
