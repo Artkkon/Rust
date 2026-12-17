@@ -284,9 +284,8 @@ pub(super) fn confirm(home: &Path, addrs: &[String], routed: bool) -> io::Result
                 let job = scope.spawn(move || match route {
                     Route::Direct(addr) => fetch(station, i, addr, challenge, end),
                     Route::Gated(addr) => {
-                        let (stream, session, _) = relay::admission::snapshot_client_until(
-                            station, i, addr, Some(end),
-                        )?;
+                        let (stream, session, _) =
+                            relay::admission::snapshot_client_until(station, i, addr, Some(end))?;
                         fetch_connected(station, i, challenge, stream, session, end)
                     }
                 });
@@ -340,7 +339,10 @@ mod tests {
         args[0] = "-".into();
         args[4] = format!("gated@{addr}");
         assert!(routes(&args, false).is_err());
-        assert!(matches!(routes(&args, true).unwrap()[4], Some(Route::Gated(_))));
+        assert!(matches!(
+            routes(&args, true).unwrap()[4],
+            Some(Route::Gated(_))
+        ));
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
 
@@ -397,13 +399,15 @@ mod tests {
             let home = &homes[0];
             let observer = &observer;
             let job = scope.spawn(move || {
-                let (stream, session, end) = respond(observer, observer_stream, &context(observer))?;
+                let (stream, session, end) =
+                    respond(observer, observer_stream, &context(observer))?;
                 answer_connected(home, observer, stream, session, end)
             });
             let end = Instant::now() + TIME;
             let (stream, session) =
                 initiate(&client, 0, client_stream, &context(&client), end).unwrap();
-            let (observed, frame) = fetch_connected(&client, 0, &nonce, stream, session, end).unwrap();
+            let (observed, frame) =
+                fetch_connected(&client, 0, &nonce, stream, session, end).unwrap();
             assert!(observed == expected);
             assert!(verify(&client, 0, &nonce, &frame).unwrap() == expected);
             assert!(verify(&client, 0, &[12; 32], &frame).is_err());
@@ -451,9 +455,57 @@ mod tests {
         SlowPrefix,
         SlowComplete,
         FullWithoutEof,
+        Truncated,
+        TrailingByte,
     }
 
-    fn check_direct_deadline(mode: DirectReply) {
+    fn send_test_frame(
+        mode: DirectReply,
+        stream: &mut TcpStream,
+        mut frame: Vec<u8>,
+        end: Instant,
+    ) {
+        assert_eq!(frame.len(), 152);
+        if matches!(mode, DirectReply::Truncated | DirectReply::TrailingByte) {
+            // Change the wire length only after signing and sealing.
+            if mode == DirectReply::Truncated {
+                frame.truncate(151);
+            } else {
+                frame.push(0);
+            }
+            stream
+                .set_write_timeout(Some(remaining(end).unwrap()))
+                .unwrap();
+            stream.write_all(&frame).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            return;
+        }
+
+        stream.set_nodelay(true).unwrap();
+        // Send the first 13 bytes at the same pace in all slow cases.
+        let (prefix, tail) = frame.split_at(13);
+        for (i, byte) in prefix.iter().enumerate() {
+            if i != 0 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            stream
+                .set_write_timeout(Some(remaining(end).unwrap()))
+                .unwrap();
+            stream.write_all(&[*byte]).unwrap();
+        }
+        if mode != DirectReply::SlowPrefix {
+            stream
+                .set_write_timeout(Some(remaining(end).unwrap()))
+                .unwrap();
+            stream.write_all(tail).unwrap();
+            // The complete frame alone must not end the record.
+            if mode == DirectReply::SlowComplete {
+                stream.shutdown(Shutdown::Write).unwrap();
+            }
+        }
+    }
+
+    fn check_direct_reply(mode: DirectReply) {
         let dir = tempfile::tempdir().unwrap();
         let homes = pinned_homes(dir.path());
         let observer = Station::load(&homes[0], None).unwrap();
@@ -483,38 +535,13 @@ mod tests {
                 stream = s;
                 let query = record::<112>(&mut stream, &mut session, end).unwrap();
                 let nonce = observer.verify(QUERY, 0, CLIENT, &query).unwrap();
-                if matches!(
-                    mode,
-                    DirectReply::SlowPrefix | DirectReply::SlowComplete | DirectReply::FullWithoutEof
-                ) {
+                if mode != DirectReply::SilentReply {
                     let snap = Snapshot {
                         version: 1,
                         hash: [7; 32],
                     };
                     let frame = noise::seal(&mut session, &reply(&observer, &nonce, snap));
-                    assert_eq!(frame.len(), 152);
-                    stream.set_nodelay(true).unwrap();
-                    // Send the first 13 bytes at the same pace in both cases.
-                    let (prefix, tail) = frame.split_at(13);
-                    for (i, byte) in prefix.iter().enumerate() {
-                        if i != 0 {
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
-                        stream
-                            .set_write_timeout(Some(remaining(end).unwrap()))
-                            .unwrap();
-                        stream.write_all(&[*byte]).unwrap();
-                    }
-                    if mode != DirectReply::SlowPrefix {
-                        stream
-                            .set_write_timeout(Some(remaining(end).unwrap()))
-                            .unwrap();
-                        stream.write_all(tail).unwrap();
-                        // The complete frame alone must not end the record.
-                        if mode == DirectReply::SlowComplete {
-                            stream.shutdown(Shutdown::Write).unwrap();
-                        }
-                    }
+                    send_test_frame(mode, &mut stream, frame, end);
                 }
             } else {
                 receive::<{ noise::HELLO }>(&mut stream, Instant::now() + TIME).unwrap();
@@ -526,9 +553,17 @@ mod tests {
                 .recv_timeout(remaining(limit).unwrap())
                 .expect("client exceeded the original exchange window plus test tolerance");
             drop(stream);
-            if mode == DirectReply::SlowComplete {
-                result.unwrap();
-                return;
+            match mode {
+                DirectReply::SlowComplete => return result.unwrap(),
+                DirectReply::Truncated => {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                    return;
+                }
+                DirectReply::TrailingByte => {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+                    return;
+                }
+                _ => {}
             }
             let err = result.unwrap_err();
             assert!(
@@ -547,28 +582,38 @@ mod tests {
     }
 
     #[test]
+    fn auto_direct_rejects_truncated_frame() {
+        check_direct_reply(DirectReply::Truncated);
+    }
+
+    #[test]
+    fn auto_direct_rejects_trailing_byte() {
+        check_direct_reply(DirectReply::TrailingByte);
+    }
+
+    #[test]
     fn auto_direct_timeout_during_noise_never_dials_relay() {
-        check_direct_deadline(DirectReply::SilentHandshake);
+        check_direct_reply(DirectReply::SilentHandshake);
     }
 
     #[test]
     fn auto_direct_timeout_after_signed_query_never_dials_relay() {
-        check_direct_deadline(DirectReply::SilentReply);
+        check_direct_reply(DirectReply::SilentReply);
     }
 
     #[test]
     fn auto_direct_timeout_slow_prefix_does_not_extend_deadline() {
-        check_direct_deadline(DirectReply::SlowPrefix);
+        check_direct_reply(DirectReply::SlowPrefix);
     }
 
     #[test]
     fn auto_direct_timeout_full_frame_without_eof() {
-        check_direct_deadline(DirectReply::FullWithoutEof);
+        check_direct_reply(DirectReply::FullWithoutEof);
     }
 
     #[test]
     fn auto_direct_slow_complete_reply_is_verified() {
-        check_direct_deadline(DirectReply::SlowComplete);
+        check_direct_reply(DirectReply::SlowComplete);
     }
 
     #[test]
@@ -620,7 +665,9 @@ mod tests {
                 assert_eq!(result.is_ok(), case == 0, "{result:?}");
                 let served = server.join().unwrap();
                 assert_eq!(served.is_ok(), matches!(case, 0 | 1 | 3), "{served:?}");
-                assert!(matches!(sentinel.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+                assert!(
+                    matches!(sentinel.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+                );
             });
         }
         // Reject invalid role, slot and addresses before either socket is used.
