@@ -56,6 +56,30 @@ def delayed_relay(exe, homes, public, digest, slot):
                 child.stderr.close()
 
 
+def reject_duplicate_before_dial(run, homes):
+    # The final gated endpoint duplicates the first direct endpoint.
+    # No earlier slot may start dialing while the list is still being parsed.
+    listeners = []
+    before = [(home / "replica.lab").read_bytes() for home in homes]
+    try:
+        for _ in range(4):
+            listener = socket.socket()
+            listeners.append(listener)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+        addrs = [f"127.0.0.1:{s.getsockname()[1]}" for s in listeners]
+        addrs[1] = "gated@" + addrs[1]
+        output = run("confirm-routed", homes[5], *addrs, "gated@" + addrs[0], expected=1)
+        if output or select.select(listeners, [], [], 0.2)[0]:
+            raise RuntimeError("invalid final route produced output or contacted a peer")
+        if before != [(home / "replica.lab").read_bytes() for home in homes]:
+            raise RuntimeError("rejected routes changed a sample")
+    finally:
+        for listener in listeners:
+            listener.close()
+    print("PASS duplicate final route rejected before any direct or gated dial")
+
+
 def routed_round(exe, homes, public, digest, missing, label, matches):
     children = []
     before = [(home / "replica.lab").read_bytes() for home in homes]
@@ -374,6 +398,7 @@ def main(binary, rounds=False):
             print("PASS snapshots 5/5, 4/5, 3/5, fork veto, newer veto, 5/5")
             damaged = saved[:-1] + bytes([saved[-1] ^ 1])
             newer = saved[:4] + (2).to_bytes(8, "big") + saved[12:]
+            reject_duplicate_before_dial(run, homes)
             last = homes[4] / "replica.lab"
             for data, missing, label, matches in [
                 (saved, (), "CONFIRMED", 5),
