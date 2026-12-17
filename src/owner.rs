@@ -171,7 +171,7 @@ fn run() -> Result<(), &'static str> {
     #[cfg(windows)]
     owner_windows::exclude_heap_from_error_reports()?;
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, seal-owner-payload, open-owner-payload, prepare-key-rotation, verify-prepared-rotation, stage-rotation-data, sign-rotation-inventory, verify-rotation-inventory, select-key-rotation, verify-rotation-decision, request-replica-readiness, verify-replica-readiness, collect-replica-readiness and verify-readiness-aggregate; Windows/Linux device custody: enroll-device <descriptor> <new-private-file> --expect-fingerprint <32 hex>, verify-device <descriptor> <private-file> --expect-fingerprint <32 hex> --expect-device-key <64 hex>";
+    let usage = "usage: dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, seal-owner-payload, open-owner-payload, prepare-key-rotation, verify-prepared-rotation, stage-rotation-data, sign-rotation-inventory, verify-rotation-inventory, select-key-rotation, verify-rotation-decision, request-replica-readiness, verify-replica-readiness, replica-readiness-status, collect-replica-readiness and verify-readiness-aggregate; Windows/Linux device custody: enroll-device <descriptor> <new-private-file> --expect-fingerprint <32 hex>, verify-device <descriptor> <private-file> --expect-fingerprint <32 hex> --expect-device-key <64 hex>";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("create-identity") => {
             let path = args.next().ok_or(usage)?;
@@ -223,6 +223,7 @@ fn run() -> Result<(), &'static str> {
         Some("select-key-rotation") => return owner_vault::run_decision(args, true),
         Some("verify-rotation-decision") => return owner_vault::run_decision(args, false),
         Some("request-replica-readiness") => return owner_vault::run_readiness_request(args),
+        Some("replica-readiness-status") => return owner_vault::run_readiness_status(args),
         Some("collect-replica-readiness") => return owner_vault::run_readiness_aggregate(args, true),
         Some("verify-readiness-aggregate") => return owner_vault::run_readiness_aggregate(args, false),
         Some("verify-replica-readiness") => {

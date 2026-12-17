@@ -924,13 +924,29 @@ Run dh-owner verify-replica-readiness <request.dhrq> <receipt.dhra> --expect-req
 
 ### Local readiness threshold aggregation (DHRG v1)
 
-Both `dh-owner collect-replica-readiness` and `dh-owner verify-readiness-aggregate` report progress after checking all pinned requests and all available receipts. For example, with three verified receipts from a five-member roster and a threshold of four, stderr includes
+To check the current receipt set without creating or reading a DHRG file, use `dh-owner replica-readiness-status`. Supply the same positional arguments and options as `verify-rotation-decision`, then append these options in order
+
+```text
+--membership <private-roster.json> --expect-membership-hash <64 hex>
+--outstanding <private-request-list.json> --expect-outstanding-hash <64 hex>
+--receipt-dir <private-directory>
+```
+
+Omit `--aggregate`. The command rejects an output path. It requires the same local owner authentication, independent pins, freshness journal, existing decision and staged data as verification. Keep the inputs stable while it runs. The command checks every issued request and every available receipt. It leaves the private files unchanged. An older aggregate may differ from the current receipt set and must be checked separately with `verify-readiness-aggregate`.
+
+Exit code 0 means the current set meets the threshold. For example, stdout includes
+
+```text
+Replica readiness: 4/5 verified, 4 required, 0 more needed. No aggregate checked or written. No consensus or activation.
+```
+
+A shortfall or a verification error returns a nonzero exit code. All three commands report the same shortfall after checking all pinned requests and all available receipts. For example, with three verified receipts from a five-member roster and a threshold of four, stderr includes
 
 ```text
 Replica readiness: 3/5 verified, 4 required, 1 more needed.
 ```
 
-The command exits with failure and leaves the aggregate untouched. Only one additional valid receipt is needed to reach this threshold. Invalid signatures or mismatched requests stop the check without a progress summary. On success stdout reports zero more needed after checking the aggregate against the verified receipts. These counts describe the selected rotation only. They do not measure live availability or authorize activation.
+The command exits with failure and leaves the aggregate untouched. Only one additional valid receipt is needed to reach this threshold. Invalid signatures or mismatched requests stop the check without a progress summary. On success the collection and aggregate verification commands report zero more needed after checking the aggregate against the verified receipts. These counts describe the selected rotation only. They do not measure live availability or authorize activation.
 
 Use a private roster JSON with exactly the fields version (1), workload_id (64 hex), membership_epoch (positive u64), writer_epoch (positive u64), required (integer threshold), and members (array of distinct node Ed25519 public keys as 64 hex strings). The roster must come from an independently trusted membership source; this CLI does not establish admission, live membership, operator independence or consensus. The exact JSON bytes are pinned with BLAKE3. The provisional readiness threshold is explicit in the trusted roster, strictly greater than half and no greater than the member count (1..1024). For example five nodes can require four receipts; this is not a BFT voting or activation threshold. The membership epoch is bound by the exact roster hash. Requests now require --membership and reject keys outside the roster, wrong workload or writer epoch. No tenant root data is included.
 

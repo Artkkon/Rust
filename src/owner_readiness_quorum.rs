@@ -4,7 +4,13 @@ use crate::replica_readiness::{self as readiness, Request};
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(super) enum Action {
+    Status,
+    Collect(PathBuf),
+    Verify(PathBuf),
+}
 
 const MAX_MEMBERS: usize = 1024;
 const MAX_INPUT: usize = 256*1024;
@@ -131,7 +137,7 @@ fn readiness_summary(roster: &Roster, verified: usize) -> String {
 /// receipts may reduce readiness; malformed receipts always reject.
 fn collect(roster: &Roster, outstanding: &Outstanding, report: &[u8],
     decision: &[u8;32], directory: &Path, diagnostics: &mut dyn std::io::Write)
-    -> Result<(Vec<u8>,usize), &'static str> {
+    -> Result<Vec<Vec<u8>>, &'static str> {
     if report.get(6..38) != Some(roster.workload.as_slice()) {
         return Err("readiness roster belongs to another workload");
     }
@@ -157,6 +163,11 @@ fn collect(roster: &Roster, outstanding: &Outstanding, report: &[u8],
         let _ = writeln!(diagnostics, "{}", readiness_summary(roster, count));
         return Err("insufficient distinct replica readiness receipts");
     }
+    Ok(receipts)
+}
+
+fn encode(roster: &Roster, outstanding: &Outstanding, decision: &[u8;32], receipts: Vec<Vec<u8>>) -> Vec<u8> {
+    let count = receipts.len();
     let mut result = MAGIC.to_vec();
     result.extend_from_slice(&roster.hash);
     result.extend_from_slice(&outstanding.hash);
@@ -164,16 +175,27 @@ fn collect(roster: &Roster, outstanding: &Outstanding, report: &[u8],
     result.extend_from_slice(&(roster.required as u32).to_be_bytes());
     result.extend_from_slice(&(count as u32).to_be_bytes());
     for receipt in receipts { result.extend_from_slice(&receipt); }
-    Ok((result,count))
+    result
 }
 
 pub(super) fn run(roster_path: &Path, roster_pin: &[u8;32], requests_path: &Path,
-    requests_pin: &[u8;32], directory: &Path, output: &Path, report: &[u8],
-    decision: &[u8;32], create: bool) -> Result<(), &'static str> {
+    requests_pin: &[u8;32], directory: &Path, report: &[u8],
+    decision: &[u8;32], action: Action) -> Result<(), &'static str> {
     let roster = Roster::load(roster_path,roster_pin)?;
     let outstanding = Outstanding::parse(&readiness::read(requests_path,MAX_INPUT)?,
         requests_pin,&roster,decision)?;
-    let (result,count) = collect(&roster,&outstanding,report,decision,directory,&mut std::io::stderr())?;
+    let receipts = collect(&roster,&outstanding,report,decision,directory,&mut std::io::stderr())?;
+    let count = receipts.len();
+    let (output, create) = match &action {
+        Action::Status => {
+            println!("{} No aggregate checked or written. No consensus or activation.",
+                readiness_summary(&roster, count));
+            return Ok(());
+        }
+        Action::Collect(path) => (path.as_path(), true),
+        Action::Verify(path) => (path.as_path(), false),
+    };
+    let result = encode(&roster,&outstanding,decision,receipts);
     if create {
         match std::fs::symlink_metadata(output) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
@@ -254,8 +276,20 @@ mod tests {
         let output = dir.path().join("aggregate.dhrg");
         crate::owner_file_access::publish_new_private(&roster_path,&roster_bytes).unwrap();
         crate::owner_file_access::publish_new_private(&list_path,&bytes).unwrap();
-        let aggregate = |create| run(&roster_path,&roster.hash,&list_path,&outstanding.hash,
-            dir.path(),&output,&report,&decision,create);
+        let check = |action| run(&roster_path,&roster.hash,&list_path,&outstanding.hash,
+            dir.path(),&report,&decision,action);
+        let aggregate = |create| check(if create { Action::Collect(output.clone()) } else { Action::Verify(output.clone()) });
+        let files = || std::fs::read_dir(dir.path()).unwrap().map(|entry| {
+            let path = entry.unwrap().path();
+            (path.file_name().unwrap().to_owned(), std::fs::read(path).unwrap())
+        }).collect::<BTreeMap<_,_>>();
+        let status = || {
+            let before = files();
+            let result = check(Action::Status);
+            assert_eq!(files(), before, "status changed private files");
+            result
+        };
+        assert_eq!(status().unwrap_err(), "insufficient distinct replica readiness receipts");
         assert_eq!(aggregate(true).unwrap_err(), "insufficient distinct replica readiness receipts");
         assert_eq!(aggregate(false).unwrap_err(), "insufficient distinct replica readiness receipts");
         assert!(!output.try_exists().unwrap());
@@ -267,7 +301,11 @@ mod tests {
         assert!(log.is_empty());
         std::fs::write(&receipt_paths[2],&receipts[2]).unwrap();
         crate::owner_file_access::publish_new_private(&receipt_paths[3],&receipts[3]).unwrap();
-        let (expected,count) = scan(&mut log).unwrap();
+        status().unwrap();
+        assert!(!output.try_exists().unwrap());
+        let verified = scan(&mut log).unwrap();
+        let count = verified.len();
+        let expected = encode(&roster,&outstanding,&decision,verified);
         assert_eq!(count,4);
         assert_eq!(readiness_summary(&roster,count), "Replica readiness: 4/5 verified, 4 required, 0 more needed.");
         aggregate(true).unwrap();
@@ -279,10 +317,14 @@ mod tests {
         crate::owner_file_access::publish_new_private(&receipt_paths[4],&corrupt).unwrap();
         assert_eq!(scan(&mut log).unwrap_err(), "invalid readiness signature");
         assert!(log.is_empty());
+        assert_eq!(status().unwrap_err(), "invalid readiness signature");
         assert_eq!(aggregate(true).unwrap_err(), "invalid readiness signature");
         assert_eq!(std::fs::read(&output).unwrap(),expected);
         std::fs::write(&receipt_paths[4],&receipts[4]).unwrap();
-        let (_,count) = scan(&mut log).unwrap();
+        // A fifth receipt changes the aggregate. Status must ignore the old file.
+        status().unwrap();
+        assert_eq!(aggregate(false).unwrap_err(), "readiness aggregate differs from verified receipts");
+        let count = scan(&mut log).unwrap().len();
         assert_eq!(count,5);
         assert_eq!(readiness_summary(&roster,count), "Replica readiness: 5/5 verified, 4 required, 0 more needed.");
         std::fs::write(&receipt_paths[3],&receipts[0]).unwrap();
