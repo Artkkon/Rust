@@ -442,6 +442,10 @@ mod tests {
         let result = snapshot_client_until(client, 0, addr, Some(deadline));
         let finished = Instant::now();
         let err = result.err().expect("client admitted without observer");
+        assert_timeout(err, finished, deadline, Duration::from_secs(2));
+    }
+
+    fn assert_timeout(err: io::Error, finished: Instant, deadline: Instant, slack: Duration) {
         assert!(
             matches!(
                 err.kind(),
@@ -455,14 +459,12 @@ mod tests {
             "premature timeout"
         );
         assert!(
-            finished < deadline + Duration::from_secs(2),
+            finished < deadline + slack,
             "client ignored shared deadline"
         );
     }
 
-    fn queued_client(case: QueueCase) {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path();
+    fn snapshot_fixture(data: &Path) -> (Vec<std::path::PathBuf>, Station, Gate) {
         let homes: Vec<_> = (0..=CLIENT).map(|i| data.join(i.to_string())).collect();
         for (i, home) in homes.iter().enumerate() {
             init(home, i).unwrap();
@@ -475,6 +477,64 @@ mod tests {
         snapshot::sample(&homes[0]).unwrap();
         let client = Station::load(&homes[CLIENT], None).unwrap();
         let gate = Gate::load_snapshot(data, &digest, 0).unwrap();
+        (homes, client, gate)
+    }
+
+    #[test]
+    fn snapshot_pairing_wait_keeps_round_deadline_after_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, client, gate) = snapshot_fixture(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let deadline = Instant::now() + Duration::from_millis(2400);
+        std::thread::scope(|scope| {
+            let relay = scope.spawn(|| {
+                let mut stream = take(&listener, deadline).unwrap();
+                // Spend half the budget before issuing the real challenge.
+                std::thread::sleep(Duration::from_millis(1200));
+                gate.check(
+                    &mut stream,
+                    true,
+                    &random::<32>(),
+                    deadline - Duration::from_millis(300),
+                )
+                .unwrap();
+                // Withhold the pairing marker. No Noise hello may precede it.
+                stream
+                    .set_read_timeout(Some(TIME + Duration::from_secs(1)))
+                    .unwrap();
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0, "data before pairing");
+            });
+            let result = snapshot_client_until(&client, 0, addr, Some(deadline));
+            let finished = Instant::now();
+            let err = result.err().expect("client paired without a marker");
+            relay.join().unwrap();
+            assert_timeout(err, finished, deadline, Duration::from_millis(800));
+        });
+
+        // Positive control: normal pairing on the same client port with a fresh deadline.
+        let left = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(observer_addr) = left.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let end = Instant::now() + TIME;
+        std::thread::scope(|scope| {
+            let relay = scope.spawn(|| exchange(&left, &listener, end, Some(&gate)));
+            let observer = scope.spawn(|| snapshot::join_gated(&homes[0], observer_addr));
+            let (stream, session, limit) =
+                snapshot_client_until(&client, 0, addr, Some(end)).unwrap();
+            assert_eq!(limit, end);
+            snapshot::check_queued_snapshot(&client, &homes[0], stream, session, limit);
+            observer.join().unwrap().unwrap();
+            relay.join().unwrap().unwrap();
+        });
+    }
+
+    fn queued_client(case: QueueCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, client, gate) = snapshot_fixture(dir.path());
         let left = TcpListener::bind("127.0.0.1:0").unwrap();
         let right = TcpListener::bind("127.0.0.1:0").unwrap();
         let std::net::SocketAddr::V4(a) = left.local_addr().unwrap() else {
