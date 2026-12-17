@@ -8,6 +8,14 @@ DH-301.5 — версия для испытания 17a5cdbe79baa5bdbca82f034bd9
 
 Прочитать [AGENTS.md](AGENTS.md) и [PROJECT_VISION.md](PROJECT_VISION.md), проверить фактическую ветку, HEAD, статус, origin и новые коммиты. SHA ниже относятся к проверенному коду. Более поздний HEAD может содержать обновления документа. Не дублировать уже принятые опыты без изменения условий. Рутинные тестовые задачи поручать локальной Qwen4 при доступности. Сверять результаты по реальным запускам.
 
+## DH-301.5 · проверка разных внешних сетей
+
+Сценарии d7a946b691c3352bbc67619a2cb8696d5373d7d9. Исходники Rust, Cargo.toml и Cargo.lock идентичны 17a5cdb. Для опыта достаточно обновить tools/observer_lan_round.py у клиента. [Инструкция](docs/observer-lan-preflight.md#разные-внешние-сети-при-сохранении-частной-vpn).
+
+Новая локальная Qwen4 Abliterated UD Q8_K_XL (LM Studio) участвовала в планировании и предложила парную проверку недоступного порта. На временных станциях воспроизведено, что --snapshot при недоступном slot0 возвращает CONFIRMED 4/5 и код 0. Для проверки прямого канала добавлен отдельный --snapshot-direct. Как и --snapshot-gated, он требует ещё и slot0 Match. Без него результат INCOMPLETE и код 1. Проверка участия слота не устанавливает тип внешнего подключения.
+
+На Windows 11 Pro (Python 3.14.7) и Ubuntu 26.04.1 LTS (Python 3.14.4) прошёл `python tools/observer_lab_smoke.py PATH_TO_BINARY --rounds` (на Ubuntu python3, копия сценариев сверена по SHA-256). На каждой системе 13 строк PASS, exit 0. Это loopback с бинарниками 17a5cdb. Повторный запуск Rust libtest для изменения Python не выполнялся.
+
 ## DH-301.5 · локальная проверка
 
 Код d62d9a15c5d58fa33f99e0ce1b3b8cbe48e88b3b. Изменены Python-сценарии и документация. Rust и порог 4/5 прежние. На Windows 11 Pro, Ryzen, Python 3.14.7 и Cargo 1.100.1 прошли `cargo build --locked --offline --example dh_observer_lab`, `python tools/observer_lab_smoke.py target/debug/examples/dh_observer_lab.exe --rounds` и `git diff --check HEAD~ HEAD` (exit 0). Все 12 сообщений PASS межпроцессного сценария получены на loopback. Это отдельный прогон без нового libtest.
