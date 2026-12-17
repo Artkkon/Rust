@@ -4,7 +4,7 @@
 
 ## Откуда продолжить
 
-DH-301.5 — версия для испытания 17a5cdbe79baa5bdbca82f034bd90b9c5280afbe. Сборка и тесты подтверждены отдельно на Windows Relay и Ubuntu. Следующее действие — физическая проверка прямого пути и Relay с допуском по [инструкции DH-301.5](docs/observer-lan-preflight.md#шаг-3015-проверка-участия-slot0-через-третий-компьютер). Сверить доступность трёх машин, их роли, один SHA и ранее закреплённый состав. Адреса и расположение ключей хранить вне Git. Физический прогон ещё не подтверждён.
+DH-301.5 — версия для испытания 17a5cdbe79baa5bdbca82f034bd90b9c5280afbe. Сборка и тесты подтверждены отдельно на Windows Relay и Ubuntu. На трёх машинах через VPN подтверждены раунды с Relay 5/5, 4/5 и отказ 3/5. Прямой маршрут, отказ при неверном слоте и переход на Relay после тайм-аута TCP также проверены. Следующая непроверенная конфигурация — разные внешние сети участников. При доступности отдельных сетей повторить [физическую проверку](docs/observer-lan-preflight.md#шаг-3015-проверка-участия-slot0-через-третий-компьютер) с фиксацией изменённых условий. Не добавлять восстановление через Relay без отдельного анализа авторизации. Адреса и расположение ключей хранить вне Git.
 
 Прочитать [AGENTS.md](AGENTS.md) и [PROJECT_VISION.md](PROJECT_VISION.md), проверить фактическую ветку, HEAD, статус, origin и новые коммиты. SHA ниже относятся к проверенному коду. Более поздний HEAD может содержать обновления документа. Не дублировать уже принятые опыты без изменения условий. Рутинные тестовые задачи поручать локальной Qwen4 при доступности. Сверять результаты по реальным запускам.
 
@@ -12,9 +12,9 @@ DH-301.5 — версия для испытания 17a5cdbe79baa5bdbca82f034bd9
 
 Код d62d9a15c5d58fa33f99e0ce1b3b8cbe48e88b3b. Изменены Python-сценарии и документация. Rust и порог 4/5 прежние. На Windows 11 Pro, Ryzen, Python 3.14.7 и Cargo 1.100.1 прошли `cargo build --locked --offline --example dh_observer_lab`, `python tools/observer_lab_smoke.py target/debug/examples/dh_observer_lab.exe --rounds` и `git diff --check HEAD~ HEAD` (exit 0). Все 12 сообщений PASS межпроцессного сценария получены на loopback. Это отдельный прогон без нового libtest.
 
-Для трёх ролей предполагаются Ubuntu с node0, Windows с node1–5 и отдельный Windows Relay. У Relay найдены шесть публичных карточек, inspect успешен. Сверка с ранее доверенным ROSTER обязательна до запуска. На этапе подготовки обе машины ответили на ICMP через VPN с Relay. Ключ сервера Ubuntu сверен с консолью, временный вход с Relay выполнен. На ноутбуке служба sshd не найдена. Локальная сеть в этой проверке не ответила. Не публиковать сетевые параметры и отпечатки здесь.
+В испытании участвовали Ubuntu с node0, Windows с node1–5 и отдельный Windows Relay. У Relay найдены шесть публичных карточек, inspect успешен. Сверка с ранее доверенным ROSTER обязательна до запуска. На этапе подготовки обе машины ответили на ICMP через VPN с Relay. Ключ сервера Ubuntu сверен с консолью, временный вход с Relay выполнен. На ноутбуке служба sshd не найдена. Локальная сеть в этой проверке не ответила. Не публиковать сетевые параметры и отпечатки здесь.
 
-На Ubuntu подтверждено наличие node0 и образца. Команда pinned-roster для node0 дала тот же digest, что inspect на Relay. На ноутбуке подтверждены каталог node5 и репозиторий. Далее подтвердить сборку и сверить закрепления node1–5 на ноутбуке. Для самого раунда достаточно исходящих подключений обеих станций к Relay, SSH на ноутбуке необязателен. Доступность портов Relay и прохождение снимка между тремя машинами пока не проверены.
+На Ubuntu подтверждено наличие node0 и образца. Команда pinned-roster для node0 дала тот же digest, что inspect на Relay. На ноутбуке (Python 3.12.10) владелец выполнил сборку по инструкции для экспорта 17a5cdb и прислал вывод pinned-roster для node1–5. Все шесть закреплений и inspect Relay совпали. Для самого раунда достаточно исходящих подключений обеих станций к Relay, SSH на ноутбуке необязателен. Проверены оба порта Relay на VPN и прохождение подписанных снимков.
 
 В `tools/observer_lan_round.py` режим `--snapshot-gated` передаёт клиентский порт Relay как gated-маршрут слота 0. Для успеха нужны CONFIRMED и именно slot0 Match. Проверены 5/5, 4/5, отказ при недоступном Relay даже с четырьмя локальными Match, отказ при --offline 0 и несовместимых флагах. Проверены также прежние смешанные раунды и отрицательные сценарии. Qwen4 предложила тестовые случаи, выполнение проверено через локальные процессы.
 
@@ -25,6 +25,33 @@ DH-301.5 — версия для испытания 17a5cdbe79baa5bdbca82f034bd9
 - На Ryzen (Windows 11 Pro, Rust 1.100.1, Python 3.14.7) и мини-ПК (Ubuntu 26.04.1 LTS, Rust 1.93.1, Python 3.14.4) прошли `cargo build --locked --offline --example dh_observer_lab` и `cargo test --locked --offline --example dh_observer_lab`. На каждой машине одна группа, 23 passed, 0 failed, 0 ignored, exit 0.
 - На Windows прошёл `python tools/observer_lab_smoke.py PATH_TO_BINARY` (2 строки PASS, exit 0). На Ubuntu прошёл `python3 tools/observer_lab_smoke.py target/debug/examples/dh_observer_lab --rounds` (13 строк PASS, exit 0). Это два локальных прогона.
 - На Ubuntu Git отсутствовал. Передан экспорт исходников 17a5cdb через git archive, проверен SHA-256 архива после передачи. Для офлайн-сборки взяты ранее сохранённые зависимости vendor, прежние каталоги и ключи не менялись.
+
+### DH-301.5 · три физические машины, 17 декабря
+
+Ubuntu (slot0) → Ryzen (Relay с допуском) → ноутбук Windows (клиент slot5, локальные наблюдатели 1–4). Единая целевая ревизия 17a5cdbe79baa5bdbca82f034bd90b9c5280afbe. Результаты клиента передал владелец, результаты двух других процессов наблюдал Codex. Адреса и закрепления в Git не публикуются.
+
+На Relay один запуск `relay-snapshot-gated OBS_BIND CLIENT_BIND 3 PUBLIC_DIR DIGEST 0`, forwarded=3 failed=0, exit 0. На Ubuntu три запуска `snapshot-join-gated NODE0 OBS_ADDR`, три SIGNED slot0 с одинаковым SHA-256 образца v1, exit 0 у каждого. На клиенте `python tools/observer_lan_round.py BINARY BASE CLIENT_ADDR --snapshot-gated` с вариантами ниже. Во всех трёх случаях slot0 Match.
+
+| Пропуск | Итог | Код клиента |
+| --- | --- | --- |
+| Нет | CONFIRMED 5/5 | 0 |
+| --offline 1 | CONFIRMED 4/5 | 0 |
+| --offline 1 4 | INSUFFICIENT 3/5 | 1, ожидаемый отказ |
+
+### DH-301.5 · прямой путь и автоматический выбор
+
+Те же три машины, версия и состав. Ubuntu запускала `observe-once NODE0 DIRECT_ADDR` три раза, а также `snapshot-join-gated NODE0 OBS_ADDR` для отдельного раунда Relay. Для последнего запроса прямой слушатель уже завершился.
+
+| Клиент на ноутбуке | Результат клиента | Ubuntu |
+| --- | --- | --- |
+| observer_lan_round.py BINARY BASE DIRECT_ADDR --snapshot | slot0 Match, CONFIRMED 5/5, exit 0 | SIGNED slot0, exit 0 |
+| snapshot-inspect-auto NODE5 0 DIRECT_ADDR CLIENT_ADDR | ROUTE DIRECT, VERIFIED, exit 0 | SIGNED slot0, exit 0 |
+| snapshot-inspect-auto NODE5 1 DIRECT_ADDR CLIENT_ADDR | ROUTE DIRECT, EOF до полного кадра, exit 1, без перехода на Relay | AUTH_FAILED, exit 1 |
+| snapshot-inspect-auto NODE5 0 DIRECT_ADDR CLIENT_ADDR | DIRECT UNAVAILABLE TimedOut, ROUTE GATED_RELAY, VERIFIED, exit 0 | SIGNED slot0 через Relay, exit 0 |
+
+В этой серии Relay был готов заранее, принял обе роли и передал ровно один снимок (forwarded=1 failed=0, exit 0). Все успешные наблюдения соответствовали одному SHA-256 образца v1. После опыта на Ubuntu повторно проверены неизменность хеша replica.lab и закрепление. Лабораторные порты Ubuntu и Ryzen больше не слушали.
+
+Проверена одна частная VPN. Раздельные внешние сети и независимость операторов не подтверждены. Четыре наблюдателя и клиент размещались на одном ноутбуке. Проверки fork/newer выполнялись на loopback, без подмены файлов физических станций. Новый тест полномочий записи не проводился.
 
 ## Проверенные этапы
 
