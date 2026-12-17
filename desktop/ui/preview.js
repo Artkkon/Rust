@@ -13,6 +13,8 @@ const preview = (() => {
   let estimate = null;
   let failed = false;
   let summary = { state: "replicaEmpty" };
+  let fileGeneration = 0;
+  const maxFileBytes = 1024;
 
   // Only accept the flat ASCII form emitted by dh-owner. Count keys before
   // JSON.parse can silently discard a duplicate. Never echo imported text.
@@ -45,7 +47,29 @@ const preview = (() => {
     $("replica-progress").value = verified ?? 0;
   }
 
+  async function readSummaryFile(file) {
+    if (file.size > maxFileBytes) return { state: "replicaLarge" };
+    let bytes;
+    try {
+      // Bound the read itself even if the reported size is stale.
+      bytes = await file.slice(0, maxFileBytes + 1).arrayBuffer();
+    } catch {
+      return { state: "replicaReadError" };
+    }
+    if (bytes.byteLength > maxFileBytes) return { state: "replicaLarge" };
+    let raw;
+    try {
+      // TextDecoder consumes one leading UTF-8 BOM. A second fails JSON.parse.
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return { state: "replicaEncoding" };
+    }
+    return parseSummary(raw);
+  }
+
   function clearSummary() {
+    fileGeneration++;
+    $("replica-file").value = "";
     $("replica-input").value = "";
     summary = { state: "replicaEmpty" };
     showSummary();
@@ -139,7 +163,28 @@ const preview = (() => {
       const input = $("replica-input");
       clearSummary();
       $("replica-clear").addEventListener("click", clearSummary);
+      window.addEventListener("pagehide", clearSummary);
+      const picker = $("replica-file");
+      $("replica-open").addEventListener("click", () => {
+        if (!tenant) return;
+        // A cancelled picker keeps a settled report or a manual draft.
+        if (summary.state === "replicaReading") clearSummary();
+        picker.click();
+      });
+      picker.addEventListener("change", async () => {
+        const file = picker.files?.length === 1 ? picker.files[0] : null;
+        clearSummary(); // Release the selection immediately so the same file can be picked again.
+        if (!tenant || !file) return;
+        const generation = fileGeneration;
+        summary = { state: "replicaReading" };
+        showSummary();
+        const result = await readSummaryFile(file);
+        if (!tenant || generation !== fileGeneration) return;
+        summary = result;
+        showSummary();
+      });
       input.addEventListener("input", () => {
+        fileGeneration++;
         if (!tenant || input.value.length > 1024) {
           clearSummary();
           if (!tenant) return;
@@ -152,6 +197,7 @@ const preview = (() => {
       $("replica-form").addEventListener("submit", event => {
         event.preventDefault();
         if (!tenant) return clearSummary();
+        fileGeneration++;
         summary = parseSummary(input.value);
         input.value = "";
         showSummary();

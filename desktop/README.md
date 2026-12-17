@@ -53,9 +53,14 @@ These selectors currently apply only to preview and browser mode.
 
 ### Replica readiness in the tenant preview
 
-Select Tenant and paste just the JSON object from [dh-owner replica-readiness-status --json](../README.md#local-readiness-threshold-aggregation-dhrg-v1) into the panel. Use the full owner command with its usual arguments in a separate trusted terminal. Keep recovery words, keys and paths out of Desktop. Choose **Show summary** to display the verified count, roster size, required threshold and shortfall for that rotation. **Clear** or changing workspaces removes the input and result.
+Select Tenant. Use only the single JSON object from [dh-owner replica-readiness-status --json](../README.md#local-readiness-threshold-aggregation-dhrg-v1). Use the full owner command with its usual arguments in a separate trusted terminal. Keep recovery words, keys and paths out of Desktop. The panel displays the verified count, roster size, required threshold and shortfall for that rotation.
 
-The preview accepts a single CLI v1 object up to 1024 characters. It checks the schema, counts and strict majority threshold. An error report or invalid input clears previous counts. The panel never invokes dh-owner, sends the input to the host or saves it to local storage. Pasted data is untrusted. Desktop cannot authenticate its origin, check the process exit code, verify signatures or establish freshness. No operation is authorized by this display.
+- Paste up to 1024 characters and choose **Show summary**.
+- Or choose **Open JSON** and select one UTF-8 file. It is processed immediately. The 1024-byte file limit includes line endings and an optional single leading UTF-8 BOM. UTF-16, malformed UTF-8 and repeated BOMs are rejected. The picker filter is a hint. The same CLI v1 parser validates both sources.
+
+The panel requests at most 1025 bytes to detect overflow before decoding. It never watches a directory or reopens a path in the background. Selecting the same file again reads it again. A new selection, editing or submitting text, clearing, switching workspaces or leaving the page invalidates an unfinished read. An already started browser read may finish, but its result is ignored. Changing the language keeps the current report. **Clear** or changing workspaces removes the input and result.
+
+The preview checks the schema, counts and strict majority threshold. An error report or invalid input clears previous counts. The panel never invokes dh-owner, sends the input to the host or saves it to local storage. Both pasted and imported data are untrusted. Desktop cannot authenticate its origin, check the process exit code, verify signatures or establish freshness. No operation is authorized by this display.
 
 ### Resource units
 

@@ -27,10 +27,11 @@ function openConsole(preview, browser = false, storage, language = 'en-US', hard
     };
   };
   const source = ["messages.js", "preview.js", "monitor.js", "app.js"].map(read).join("\n");
+  const events = {};
   const documentElement = { classList: { toggle() {} } };
   vm.runInNewContext(source, {
-    Date: clock,
-    window: { navigator: { language }, localStorage: storage, __TAURI__: browser ? undefined : { core: { invoke } } },
+    Date: clock, TextDecoder,
+    window: { addEventListener(name, callback) { events[name] = callback; }, navigator: { language }, localStorage: storage, __TAURI__: browser ? undefined : { core: { invoke } } },
     document: {
       documentElement,
       getElementById: get,
@@ -41,7 +42,7 @@ function openConsole(preview, browser = false, storage, language = 'en-US', hard
     setInterval: callback => timers.push(callback),
     setTimeout() {}, clearTimeout() {},
   });
-  return { calls, timers, get, documentElement };
+  return { calls, timers, get, documentElement, events };
 }
 
 for (const [name, flag, browser] of [
@@ -180,6 +181,140 @@ test("readiness rejects inconsistent, oversized or ambiguous CLI reports", async
     assert.equal(showReplicaReport(get, invalid), "replicaInvalid");
     assert.equal(get("replica-verified").textContent, "—");
   }
+});
+
+async function importPanel() {
+  const writes = [];
+  const ui = openConsole(true, false, { getItem() {}, setItem(k) { writes.push(k); } });
+  await new Promise(setImmediate);
+  const { get } = ui;
+  const picker = get("replica-file");
+  const workspace = value => {
+    get("workspace").value = value;
+    get("workspace").change();
+  };
+  workspace("tenant");
+  const choose = (...files) => {
+    picker.files = files;
+    picker.value = "not-for-display";
+    const pending = picker.change();
+    assert.equal(picker.value, "");
+    return pending;
+  };
+  return { ...ui, writes, workspace, choose, state: () => get("replica-summary").dataset.state };
+}
+
+const report = JSON.stringify(ready);
+const fileOf = (...parts) => new File(parts, "private.json", { lastModified: Date.now() + 86400000 });
+
+test("one explicit file, bounded bytes and strict UTF-8 before parsing", async () => {
+  const { choose, get, state, calls, writes, workspace } = await importPanel();
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  for (const [file, expected] of [
+    [fileOf(bom, report.padEnd(1021)), "replicaReady"],
+    [fileOf(bom, report.padEnd(1022)), "replicaLarge"],
+    [fileOf(report + "\r\n"), "replicaReady"],
+    [fileOf(bom, bom, report), "replicaInvalid"],
+    [fileOf(report.padEnd(1022), Buffer.from([0xe2, 0x82])), "replicaEncoding"],
+    [fileOf(Buffer.from([0xc3, 0x28])), "replicaEncoding"],
+    [fileOf(""), "replicaInvalid"], [fileOf("   "), "replicaInvalid"],
+    [fileOf(report, "\0"), "replicaInvalid"],
+    [fileOf('{"version":1,"status":"error"}'), "replicaError"],
+    [fileOf('{"version":1,"version":1,"status":"error"}'), "replicaInvalid"],
+    [fileOf(JSON.stringify({ ...ready, missing: 1 })), "replicaInvalid"],
+    [fileOf(JSON.stringify({ ...ready, extra: true })), "replicaInvalid"],
+    [fileOf(JSON.stringify({ ...ready, verified: 4.5 })), "replicaInvalid"],
+  ]) {
+    await choose(file);
+    assert.equal(state(), expected);
+    if (expected !== "replicaReady") assert.equal(get("replica-verified").textContent, "—");
+  }
+  let reads = 0;
+  const large = { size: 10 * 1024 * 1024, slice() { reads++; } };
+  await choose(large);
+  assert.equal(state(), "replicaLarge");
+  const small = { size: 1, slice(start, end) {
+    reads++;
+    assert.deepEqual([start, end], [0, 1025]);
+    return fileOf(report.padEnd(1025));
+  }};
+  await choose(small, small);
+  await choose();
+  assert.equal(reads, 0);
+  await choose(small);
+  assert.equal(state(), "replicaLarge");
+  workspace("host");
+  await choose(small);
+  assert.equal(reads, 1);
+  assert.deepEqual(calls, ["get_host_snapshot"]);
+  assert.deepEqual(writes, []);
+});
+
+function deferredFile() {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  return { file: { size: 100, slice: () => ({ arrayBuffer: () => promise }) },
+    finish: () => resolve(new TextEncoder().encode(report).buffer), reject };
+}
+
+test("late file success and failure cannot replace a newer selection", async () => {
+  const { choose, state, get } = await importPanel();
+  let reads = 0;
+  const same = { size: 100, slice() {
+    reads++;
+    return fileOf(JSON.stringify({ ...ready, status: "insufficient", verified: 3, missing: 1 }));
+  }};
+  for (const fail of [false, true]) {
+    const a = deferredFile();
+    const pending = choose(a.file);
+    assert.equal(state(), "replicaReading");
+    await choose(same);
+    if (fail) a.reject(new Error("private path")); else a.finish();
+    await pending;
+    assert.equal(state(), "replicaShort");
+    assert.equal(get("replica-missing").textContent, 1);
+  }
+  assert.equal(reads, 2);
+  const bad = deferredFile();
+  const pending = choose(bad.file);
+  bad.reject(new Error("private path"));
+  await pending;
+  assert.equal(state(), "replicaReadError");
+  assert.doesNotMatch(get("replica-state").textContent, /private/);
+});
+
+test("cancel pending reads on clear, new picker, role switch, pagehide and manual edits", async () => {
+  const { choose, state, get, workspace, events } = await importPanel();
+  let opens = 0;
+  get("replica-file").click = () => { opens++; };
+  for (const invalidate of [
+    () => get("replica-clear").click(),
+    () => get("replica-open").click(),
+    () => { workspace("host"); workspace("tenant"); },
+    () => events.pagehide(),
+    () => { get("replica-input").value = "draft"; get("replica-input").input(); },
+    () => { get("replica-input").value = "{}"; get("replica-form").submit({ preventDefault() {} }); },
+  ]) {
+    const a = deferredFile();
+    const pending = choose(a.file);
+    invalidate();
+    const current = state();
+    assert.notEqual(current, "replicaReading");
+    a.finish();
+    await pending;
+    assert.equal(state(), current);
+    assert.equal(get("replica-verified").textContent, "—");
+  }
+  assert.equal(opens, 1);
+  const a = deferredFile();
+  const pending = choose(a.file);
+  get("locale").value = "ru";
+  get("locale").change();
+  a.finish();
+  await pending;
+  assert.equal(get("replica-state").textContent, "Порог достигнут");
+  get("locale").value = "en";
+  get("locale").change();
+  assert.equal(get("replica-state").textContent, "Threshold met");
 });
 
 test("preview catalogue covers markup with matching parameters", () => {
