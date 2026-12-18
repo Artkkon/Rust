@@ -304,3 +304,32 @@ This test models a withheld reply with EOF. The second exchange has its
 own 40-second bound. A failed first connection to the status listener
 uses up that opportunity. No reconnect loop, persistent service, recovery
 after process exit, new deployment authority or payment is introduced.
+
+## Staging the public Standard fixture
+
+Use the signed result exercise with `DH_RESULT_CASE=stage` on both computers.
+Set `DH_STAGE_PORT` to an agreed unused nonzero TCP port distinct from
+`DH_DIRECT_PORT`. Use the same result_owner and result_receiver commands,
+fresh private directories and the two public bootstrap files. Repeat with
+`stage-corrupt` and fresh keys to flip one bit of the last WASM byte.
+
+Only the test binary implements `/decentralhost/lab/stage-web-demo/1.0.0`.
+Both operators explicitly select this public test vector before any review.
+The owner sends 278 manifest bytes (web.json with LF) and 59 WASM bytes
+on a pinned Noise connection, then closes the write half. The receiver
+requires exactly 337 bytes and EOF. It starts with an empty private directory
+and checks both independent SHA-256 pins in memory before writing either
+file. The sender supplies no filenames, limits, lengths or expected digests.
+
+The receiver checks the received files with its own limits and the local
+`check-manifest` CLI including `--expect-sha256`. A successful response is
+byte 1 and both raw SHA-256 digests in manifest/module order followed by EOF.
+Only then does the owner connect to the separate review port with the same
+pins. The receiver uses those received files for the challenge and decision.
+Expect VERIFIED Accepted. A digest mismatch returns byte 0 and EOF before
+any challenge or ticket. Transport or static-check errors fail the exercise.
+
+This fixture is public to both endpoints. It never executes the module or
+retains a deployment. The check is not hardware attestation or evidence of
+execution. It grants no right to transfer private packages, access plaintext
+replicas or release keys. The existing encrypted storage path is unchanged.

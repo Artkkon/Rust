@@ -8,6 +8,21 @@ DH-301.5 — версия для испытания 17a5cdbe79baa5bdbca82f034bd9
 
 Прочитать [AGENTS.md](AGENTS.md) и [PROJECT_VISION.md](PROJECT_VISION.md), проверить фактическую ветку, HEAD, статус, origin и новые коммиты. SHA ниже относятся к проверенному коду. Более поздний HEAD может содержать обновления документа. Не дублировать уже принятые опыты без изменения условий. Рутинные тестовые задачи поручать локальной Qwen4 при доступности. Сверять результаты по реальным запускам.
 
+## M2-STAGE · 18 декабря 2026
+
+Проверенный код: [9e7457c](https://github.com/Artkkon/Rust/commit/9e7457c21e7206ce7bb08e2789e4bdfde581a7c3). [Инструкция](docs/local-review-consent.md#staging-the-public-standard-fixture). Все три машины синхронизированы fast-forward. cargo build --locked --offline --bin rust --bin dh-owner: exit 0 на всех трёх. Intel и Ubuntu: cargo test --locked --offline --bin dh-owner --no-run, exit 0.
+
+cargo test --locked --offline --bin dh-owner: Ryzen Windows 227/0/7, Intel Windows 227/0/7, Ubuntu 223/0/7 (успешно/ошибки/пропущено). Ryzen cargo test --locked --offline --bin rust: 267/0/0. Целевой прогон owner_consent::two_machines::direct на Ryzen 13/0/4 входит в полный набор. Есть предупреждения компилятора. Полный rust на Intel и Ubuntu, интеграционные тесты и CI не проверены.
+
+Физические испытания Intel (владелец) и Ubuntu (получатель) через частную VPN: cargo test --locked --offline --bin dh-owner owner_consent::two_machines::direct::result::ROLE -- --exact --ignored --nocapture. ROLE = result_owner / result_receiver. DH_RESULT_CASE = stage / stage-corrupt, отдельный DH_STAGE_PORT. Свежие временные ключи и каталоги на каждый опыт. Через Desktop Commander переданы только открытые bootstrap-файлы с атомарной установкой. Все четыре запуска 1/1, exit 0.
+
+| Сценарий | Intel | Ubuntu |
+| --- | --- | --- |
+| stage | PASS stage digests confirmed; VERIFIED Accepted; билет один раз | 278 байт манифеста и 59 байт WASM, оба SHA-256 и статический CLI проверены; LOCAL Accepted marker=1 |
+| stage-corrupt | PASS stage refused, no review | REFUSED package digest mismatch before writing; PASS no challenge issued |
+
+Суммарно 948 успешных запусков, включая одинаковые тесты на разных платформах; 21 пропущенный в автоматических наборах. Только публичный синтетический пакет Standard, тестовый протокол, без исполнения, постоянного размещения, оплаты, выдачи DEK или аттестации. Qwen в этих прогонах не использовалась. Следующий шаг: изучить существующий путь изолированного исполнения WASM и спроектировать отдельное разрешение запуска; локальное принятие заявки не разрешает исполнение. Изменения границ доверия согласовать с Артёмом.
+
 ## M2-STATUS · 18 декабря 2026 UTC
 
 База 2637ab9c2682a94d4e174a0949bb05df0de6d7b5. [Код 4c58980](https://github.com/Artkkon/Rust/commit/4c58980109c34f7c7e5f838f3c782d6c39c0e932) и [инструкция](docs/local-review-consent.md#recovering-a-withheld-decision). Только тестовая сборка. После решения получатель сохраняет в памяти подписанные 65 байт, два отпечатка и PeerId владельца. Первое соединение завершается без ответа. На отдельном порту однократно используется /decentralhost/lab/local-review/status/1.0.0 с теми же ключами Noise и проверкой адреса источника. Запрос содержит ровно 64 байта — SHA-256 исходного запроса и билета по порядку. Ответ возвращается без повторной подписи или проверки билета через CLI. Intel заново проверяет подпись решения и его привязку к исходным данным.
