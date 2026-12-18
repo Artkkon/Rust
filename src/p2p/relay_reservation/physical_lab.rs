@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn private_tcp(addr: &Multiaddr, pinned: bool) {
+pub(super) fn private_tcp(addr: &Multiaddr, pinned: bool) {
     let parts: Vec<_> = addr.iter().collect();
     match parts.as_slice() {
         [Protocol::Ip4(ip), Protocol::Tcp(port)] if !pinned && ip.is_private() && *port >= 1024 => {
@@ -27,7 +27,11 @@ fn private_tcp(addr: &Multiaddr, pinned: bool) {
     }
 }
 
-async fn lab_swarm(key: Keypair, listen: &Multiaddr, server: bool) -> Swarm<HostingBehaviour> {
+pub(super) async fn lab_swarm(
+    key: Keypair,
+    listen: &Multiaddr,
+    server: bool,
+) -> Swarm<HostingBehaviour> {
     let mut s = build_hosting_swarm(key).await.unwrap();
     if !server {
         s.behaviour_mut().relay_server = relay::Behaviour::new(

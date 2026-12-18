@@ -322,3 +322,6 @@ mod tests {
         drop(silent);
     }
 }
+
+#[cfg(test)]
+mod physical_lab;
