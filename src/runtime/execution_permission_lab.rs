@@ -509,7 +509,7 @@ fn run_fixed_demo(
     expected: &Scope,
     authority: &VerifyingKey,
     signature: &Signature,
-    now: u64,
+    clock: impl Fn() -> Result<u64, &'static str>,
     policy: &LabHostPolicy,
 ) -> Result<super::worker_lab::Outcome, &'static str> {
     use sha2::{Digest, Sha256};
@@ -517,7 +517,13 @@ fn run_fixed_demo(
     if scope.wasm != digest || scope.profile != 1 || scope.resources != [1000, 512, 0, 0] {
         return Err("unsupported fixed demo scope");
     }
+    let now = clock()?;
     consume_with_lab_policy(root, scope, expected, authority, signature, now, policy)?;
+    let after = clock()?;
+    if after < now {
+        return Err("lab clock moved backwards");
+    }
+    scope.verify_expected(expected, authority, signature, after)?;
     super::worker_lab::supervise(worker, "demo", std::time::Duration::from_secs(15), || false)
         .map_err(|_| "fixed worker failed")
 }
@@ -548,7 +554,7 @@ fn fixed_demo_requires_one_use_permission() {
             &scope,
             &authority,
             &sig,
-            100,
+            || Ok(100),
             &policy
         )
         .is_err()
@@ -567,7 +573,7 @@ fn fixed_demo_requires_one_use_permission() {
             &wrong,
             &authority,
             &wrong_sig,
-            100,
+            || Ok(100),
             &policy
         )
         .is_err()
@@ -581,7 +587,7 @@ fn fixed_demo_requires_one_use_permission() {
             &scope,
             &authority,
             &sig,
-            100,
+            || Ok(100),
             &policy
         )
         .unwrap(),
@@ -596,10 +602,66 @@ fn fixed_demo_requires_one_use_permission() {
             &scope,
             &authority,
             &sig,
-            100,
+            || Ok(100),
             &policy
         )
         .is_err()
     );
     assert_eq!(std::fs::read_dir(second.path()).unwrap().count(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn fixed_demo_burns_permission_when_clock_fails_after_consumption() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+    let (mut scope, authority, _) = restart_fixture();
+    scope.wasm = Sha256::digest(super::build_demo_wasm_app()).into();
+    scope.resources = [1000, 512, 0, 0];
+    let sig = SigningKey::from_bytes(&[12; 32]).sign(&scope.transcript().unwrap());
+    let policy = LabHostPolicy {
+        approved: true,
+        backend_supported: true,
+        privacy_satisfied: true,
+        maximum_resources: scope.resources,
+    };
+    for next in [Ok(scope.expiry), Ok(99), Err("clock unavailable")] {
+        let root = crate::owner_file_access::private_test_dir();
+        let worker = crate::owner_file_access::private_test_dir();
+        let calls = std::cell::Cell::new(0);
+        let clock = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 0 { Ok(100) } else { next }
+        };
+        assert!(
+            run_fixed_demo(
+                root.path(),
+                worker.path(),
+                &scope,
+                &scope,
+                &authority,
+                &sig,
+                clock,
+                &policy
+            )
+            .is_err()
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(worker.path()).unwrap().count(), 0);
+        assert!(
+            run_fixed_demo(
+                root.path(),
+                worker.path(),
+                &scope,
+                &scope,
+                &authority,
+                &sig,
+                || Ok(100),
+                &policy
+            )
+            .is_err()
+        );
+    }
 }
