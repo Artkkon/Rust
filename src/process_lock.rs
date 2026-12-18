@@ -15,6 +15,15 @@ pub(super) struct ProcessLock {
     _parent: crate::owner_file_windows::LockedPath,
 }
 
+// Explicitly unlock on Linux: a concurrent fork may temporarily retain
+// the open file description until exec, even with O_CLOEXEC.
+#[cfg(target_os = "linux")]
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 impl ProcessLock {
     pub(super) fn acquire(path: &Path) -> Result<Self, String> {
         // Keep the historical name. An old binary uses create_new and
@@ -129,6 +138,23 @@ mod tests {
         fs::hard_link(&real, &alias).unwrap();
         assert!(ProcessLock::acquire(&real).is_err());
         assert!(ProcessLock::acquire(&alias).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_unlock_releases_shared_file_description() {
+        let dir = crate::owner_file_access::private_test_dir();
+        let path = dir.path().join("shared.lock");
+        let first = ProcessLock::acquire(&path).unwrap();
+        // dup shares the same open file description, just as fork does.
+        let inherited = first._file.try_clone().unwrap();
+        assert!(ProcessLock::acquire(&path).is_err());
+        drop(first);
+        let second = ProcessLock::acquire(&path).unwrap();
+        drop(inherited);
+        assert!(ProcessLock::acquire(&path).is_err());
+        drop(second);
+        assert!(ProcessLock::acquire(&path).is_ok());
     }
 
     const CHILD_DIR: &str = "DH_STATE_LOCK_TEST_CHILD_DIR";

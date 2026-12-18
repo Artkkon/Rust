@@ -58,6 +58,27 @@ impl Limits {
 }
 
 pub(super) fn probe_memory() {
+    // Read back kernel limits in the admitted child, not the supervisor.
+    for (resource, cap) in [
+        (libc::RLIMIT_AS, MEMORY as libc::rlim_t),
+        (libc::RLIMIT_CPU, CPU_SECS as libc::rlim_t),
+        (libc::RLIMIT_CORE, 0),
+    ] {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::getrlimit(resource, &mut limit) }, 0);
+        assert_eq!(limit.rlim_cur, limit.rlim_max);
+        assert!(limit.rlim_max <= cap);
+        // An unprivileged worker must not be able to raise its hard limit.
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_cur,
+            rlim_max: limit.rlim_max + 1,
+        };
+        assert_eq!(unsafe { libc::setrlimit(resource, &raised) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+    }
     // PROT_NONE checks address space without touching physical pages.
     let map = |size| unsafe {
         libc::mmap(

@@ -221,9 +221,11 @@ fn fixed_guest_requires_complete_output_and_clean_exit() {
             supervise(dir.path(), mode, Duration::from_secs(15), || false).unwrap(),
             expected
         );
-        assert!(fs::read(dir.path().join("reply"))
-            .unwrap()
-            .starts_with(RESPONSE));
+        assert!(
+            fs::read(dir.path().join("reply"))
+                .unwrap()
+                .starts_with(RESPONSE)
+        );
     }
 }
 
@@ -285,6 +287,54 @@ fn wait_for_exit(running: &mut Running, limit: Duration) -> std::process::ExitSt
         assert!(Instant::now() < deadline, "OS did not stop the worker");
         thread::sleep(POLL);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_cpu_limit_is_not_relaxed() {
+    use std::os::unix::process::CommandExt;
+    let dir = private_test_dir();
+    let mut cmd = command(dir.path(), "probe").unwrap();
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_CPU, &mut limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_cur.min(2);
+            limit.rlim_max = limit.rlim_cur;
+            if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let limits = os::Limits::configure(&mut cmd).unwrap();
+    let mut running = Running(cmd.spawn().unwrap());
+    limits.attach(&running.0).unwrap();
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::prlimit(
+                running.0.id() as libc::pid_t,
+                libc::RLIMIT_CPU,
+                std::ptr::null(),
+                &mut limit,
+            )
+        },
+        0
+    );
+    assert!(limit.rlim_cur <= 2);
+    assert_eq!(limit.rlim_cur, limit.rlim_max);
+    running.0.stdin.take().unwrap().write_all(&[START]).unwrap();
+    assert!(wait_for_exit(&mut running, Duration::from_secs(15)).success());
+    assert!(completed(dir.path(), running.0.id()).unwrap());
 }
 
 #[test]
