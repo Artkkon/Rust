@@ -16,7 +16,7 @@ build prerequisites installed, run:
 The script uses Cargo directly, wraps the repository PNG in an ICO under
 `target/preview`, and selects a separate Tauri identifier for WebView data.
 It does not require the node executable. The preview registers only
-`get_host_snapshot` from the application commands. CPU, RAM and disk
+`get_host_snapshot` and `check_draft_limits` as application commands. CPU, RAM and disk
 readings are live. The app cannot start or stop a node, access its log,
 poll control events or publish an offer. Other running nodes are outside
 this console. Close the window to end the preview. The build cache and
@@ -55,7 +55,9 @@ These selectors currently apply only to preview and browser mode.
 
 In Tenant preview, enter an application ID and explicitly choose Standard, Preferred or Confidential. Adjust the inbound TCP port, CPU in millicores, memory and disk. **Create manifest** renders a local v1 declaration with one TCP port, outbound traffic disabled and no persistent storage. The form starts with resource values from [web.json](../examples/manifests/web.json). Use **Download JSON** where supported or copy the generated text into a UTF-8 file. Editing the form removes the previous export. Clear, switching workspaces or leaving the page resets the draft. Previously downloaded files remain on disk.
 
-Use the [local Rust manifest check](../README.md#checking-a-workload-manifest-before-placement) with the intended host limits. A valid draft does not contain application code, authorize placement, start a listener, reserve resources, enforce network policy or attest a host. Confidential workloads still require verified hardware evidence. The replica readiness panel below is independent of the draft.
+In the native preview, select **Check host limits** after creating the draft. Choose one UTF-8 JSON file up to 64 KiB, for example [host-limits.json](../examples/manifests/host-limits.json). Only the draft and limits text reach the Rust validator. It reports a fit or the first resource shortfall with the requested amount and limit. Editing the draft or opening the picker again clears the result. These limits are supplied by the user and may differ from live capacity.
+
+In the browser, use the [local Rust manifest check](../README.md#checking-a-workload-manifest-before-placement) with the intended host limits. A valid draft does not contain application code, authorize placement, start a listener, reserve resources, enforce network policy or attest a host. Confidential workloads still require verified hardware evidence. The replica readiness panel below is independent of the draft.
 
 ### Replica readiness in the tenant preview
 

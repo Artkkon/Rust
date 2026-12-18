@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function openConsole(preview, browser = false, storage, language = 'en-US', hardware = {}, clock = Date) {
+function openConsole(preview, browser = false, storage, language = 'en-US', hardware = {}, clock = Date, validate) {
   const read = name => fs.readFileSync(path.join(__dirname, "../ui", name), "utf8");
   const elements = new Map();
   for (const [tag, id] of read("index.html").matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
@@ -19,8 +19,9 @@ function openConsole(preview, browser = false, storage, language = 'en-US', hard
   const get = id => elements.get(id);
   const calls = [];
   const timers = [];
-  const invoke = async command => {
+  const invoke = async (command, args) => {
     calls.push(command);
+    if (command === "check_draft_limits") return validate(args);
     if (command === "get_control_events") return [];
     if (command === "get_host_snapshot") return {
       preview, platform: "windows", cpu_cores: 12, total_ram_mb: 8192,
@@ -391,6 +392,93 @@ test("manifest fields enforce v1 boundaries and discard stale output", async () 
   get("workspace").change();
   assert.equal(get("draft-output").value, "");
   assert.equal(get("draft-privacy").value, "");
+});
+
+async function limitsPanel(validate, browser = false) {
+  const ui = openConsole(true, browser, undefined, "en", {}, Date, validate);
+  await new Promise(setImmediate);
+  const { get } = ui;
+  get("workspace").value = "tenant";
+  get("workspace").change();
+  get("draft-id").value = "web-demo";
+  get("draft-privacy").value = "confidential";
+  const submit = () => get("manifest-form").submit({ preventDefault() {} });
+  submit();
+  const select = (...files) => {
+    const picker = get("limits-file");
+    picker.files = files;
+    return picker.change();
+  };
+  return { ...ui, submit, select, result: get("limits-result") };
+}
+
+test("limits pass only the current JSON strings to Rust and localize the first shortfall", async () => {
+  const limits = fs.readFileSync(path.join(__dirname, "../../examples/manifests/host-limits.json"), "utf8");
+  const requests = [];
+  let reply = { status: "exceeded", resource: "memory", requested: 256, limit: 255 };
+  const { get, result, select, calls } = await limitsPanel(args => {
+    requests.push(args);
+    return reply;
+  });
+  assert.equal(get("limits-open").hidden, false);
+  await select(fileOf("\uFEFF", limits));
+  assert.deepEqual(Object.keys(requests[0]).sort(), ["draft", "limits"]);
+  assert.equal(requests[0].limits, limits);
+  assert.equal(requests[0].draft, get("draft-output").value);
+  assert.equal(JSON.parse(requests[0].draft).privacy, "confidential");
+  assert.match(result.textContent, /Memory.*256.*255/);
+  get("locale").value = "ru";
+  get("locale").change();
+  assert.match(result.textContent, /память.*256.*255/);
+  reply = { status: "fits" };
+  await select(fileOf(limits.padEnd(65536)));
+  assert.equal(result.dataset.check, "limitsFit");
+  await select(fileOf(limits.padEnd(65537)));
+  assert.equal(result.dataset.check, "limitsLarge");
+  await select(fileOf(Buffer.from([0xc3, 0x28])));
+  assert.equal(result.dataset.check, "limitsInvalid");
+  await select(fileOf(limits), fileOf(limits));
+  assert.equal(result.hidden, true);
+  assert.deepEqual(calls, ["get_host_snapshot", "check_draft_limits", "check_draft_limits"]);
+});
+
+test("limits checks ignore stale reads, stale Rust replies and errors without leaking diagnostics", async () => {
+  let response = Promise.withResolvers();
+  const { get, result, select, submit, calls, events } = await limitsPanel(() => response.promise);
+  const slow = deferredFile();
+  const pending = select(slow.file);
+  get("manifest-form").input();
+  slow.finish();
+  await pending;
+  assert.deepEqual(calls, ["get_host_snapshot"]);
+  assert.equal(result.hidden, true);
+  submit();
+  const first = response;
+  const older = select(fileOf("{}"));
+  await new Promise(setImmediate);
+  response = Promise.withResolvers();
+  response.resolve({ status: "invalid_limits" });
+  await select(fileOf("{}"));
+  first.resolve({ status: "fits" });
+  await older;
+  assert.equal(result.dataset.check, "limitsInvalid");
+  response = Promise.withResolvers();
+  const closing = select(fileOf("{}"));
+  await new Promise(setImmediate);
+  events.pagehide();
+  response.reject(new Error("private-path"));
+  await closing;
+  assert.equal(result.textContent, "");
+  get("draft-id").value = "app";
+  get("draft-privacy").value = "standard";
+  submit();
+  await select(fileOf("{}"));
+  assert.equal(result.dataset.check, "limitsFailed");
+  assert.doesNotMatch(result.textContent, /private-path/);
+  const offline = await limitsPanel(null, true);
+  assert.equal(offline.get("limits-open").hidden, true);
+  await offline.select(fileOf("{}"));
+  assert.equal(offline.result.hidden, true);
 });
 
 test("preview catalogue covers markup with matching parameters", () => {

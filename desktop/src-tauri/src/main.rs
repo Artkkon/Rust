@@ -11,6 +11,14 @@ use std::thread;
 use sysinfo::Disks;
 
 mod hardware;
+#[cfg(feature = "preview")]
+#[path = "../../../src/privacy_profile.rs"]
+mod privacy_profile;
+#[cfg(feature = "preview")]
+#[path = "../../../src/manifest.rs"]
+mod manifest;
+#[cfg(feature = "preview")]
+mod limits;
 use tauri::{Manager, State};
 
 struct NodeProcess {
@@ -340,18 +348,20 @@ fn main() {
         .manage(NodeProcess { node: Mutex::new(None), events: Arc::new(Mutex::new(VecDeque::new())) });
 
     // Keep the command boundary in Rust even if the webview is modified.
-    let builder = if cfg!(feature = "preview") {
-        builder.invoke_handler(tauri::generate_handler![get_host_snapshot])
-    } else {
-        builder.invoke_handler(tauri::generate_handler![
-            get_host_snapshot,
-            get_node_logs,
-            start_node,
-            update_node_host_offer,
-            get_control_events,
-            stop_node
-        ])
-    };
+    #[cfg(feature = "preview")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        get_host_snapshot,
+        limits::check_draft_limits
+    ]);
+    #[cfg(not(feature = "preview"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        get_host_snapshot,
+        get_node_logs,
+        start_node,
+        update_node_host_offer,
+        get_control_events,
+        stop_node
+    ]);
     let app = builder
         .build(tauri::generate_context!())
         .expect("error while building DecentralHost desktop");

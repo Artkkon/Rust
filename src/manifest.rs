@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::workload::PrivacyProfile;
+use crate::privacy_profile::PrivacyProfile;
 
 /// Versioned contract shared by tenants, the scheduler, and the host agent.
 /// This module validates declarations; it does not itself enforce OS-level isolation.

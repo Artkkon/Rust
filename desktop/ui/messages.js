@@ -1,5 +1,15 @@
 // Stable keys shared by both preview workspaces. Values are [ru, en].
 const messages = {
+  "limitsOpen": ["Проверить лимиты хоста", "Check host limits"],
+  "limitsHint": ["Черновик готов. Выберите файл лимитов хоста в формате JSON до 64 КиБ.", "Draft ready. Choose a host limits JSON file up to 64 KiB."],
+  "limitsChecking": ["Сравниваем с лимитами…", "Checking limits…"],
+  "limitsFit": ["Заявка укладывается в указанные лимиты. Доступность хоста и аттестация не проверены.", "The draft fits the supplied limits. Host availability and attestation remain unchecked."],
+  "limitsExceeded": ["{resource} — запрошено {requested}, лимит {limit}.", "{resource} — requested {requested}, limit {limit}."],
+  "limitsInvalid": ["Проверьте поля и формат файла лимитов. Нужен JSON в UTF-8.", "Check the fields and format of the limits file. Use UTF-8 JSON."],
+  "limitsLarge": ["Файл лимитов больше 64 КиБ.", "The limits file exceeds 64 KiB."],
+  "limitsFailed": ["Проверка не выполнена. Выберите файл заново или проверьте его через check-manifest.", "Check unavailable. Choose the file again or use check-manifest."],
+  "limitsPorts": ["Входящие порты", "Inbound ports"],
+  "limitsVram": ["Видеопамять, МБ", "Video memory, MB"],
   "draftTitle": ["Манифест веб-приложения", "Web application manifest"],
   "draftId": ["ID приложения", "Application ID"],
   "draftProfile": ["Профиль приватности", "Privacy profile"],

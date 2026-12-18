@@ -167,12 +167,15 @@
           <p data-msg="draftScope"></p>
           <div class="replica-actions">
             <button type="submit" class="primary-button" data-msg="draftBuild"></button>
+            <button type="button" id="limits-open" data-msg="limitsOpen" hidden></button>
             <a id="draft-save" hidden download="manifest.json" data-msg="draftSave"></a>
             <button type="button" id="draft-clear" data-msg="replicaClear"></button>
           </div>
           <div id="draft-message" role="status"></div>
+          <div id="limits-result" hidden role="status"></div>
           <textarea id="draft-output" hidden readonly rows="9" spellcheck="false" aria-label="JSON v1"></textarea>
         </form>
+        <input type="file" id="limits-file" accept=".json,application/json" hidden>
         <article class="panel readiness" aria-labelledby="readiness-title">
           <div class="readiness-heading">
             <h2 id="readiness-title" data-msg="replicaTitle"></h2>
