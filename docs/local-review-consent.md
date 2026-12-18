@@ -94,6 +94,31 @@ Restoring, deleting or replacing the directory defeats replay protection.
 This is local persistence, with no distributed agreement, guarantee after
 power loss or atomic coupling to a workload transaction.
 
+## Receiver challenge
+
+Set `"require_challenge": true` in the receiver policy **before** issuance.
+Omission or false selects the original review-ID mode. Each mode rejects
+tickets submitted in the other mode. Use the same check-manifest command
+through `--offers SNAPSHOT` on both sides, with the following suffixes in order.
+
+1. Receiver appends `--issue-challenge --consent-store RECEIVER_DIR`.
+   Save stdout as a new UTF-8 `request.json` without BOM and transfer a copy
+   to the owner. Keep the receiver's original. Never copy the private store.
+2. Owner appends `--challenge request.json`, reviews the result and follows
+   the owner signing procedure above. Verify the displayed nonce separately.
+3. Receiver appends `--challenge request.json --consume-local PRIVATE_TICKET --consent-store RECEIVER_DIR`.
+
+The request binds the displayed terms, peer and package digests via SHA-256
+over the compact review JSON excluding review ID, review time and the challenge
+itself. The signed report includes all three. The private pin binds the
+request to the exact policy bytes. Even reformatting the policy invalidates
+the match. The challenge expires at the earliest of 120 seconds after issue,
+offer expiry and policy expiry. Clocks must agree. The marker uses workload
+and the 32-byte random nonce, so separate reviews cannot spend it twice.
+Keep pins and markers for the exercise. There is no automatic garbage collection.
+A challenge file alone provides no proof of the sender's identity, and
+restoring older state or rolling back clocks is outside this diagnostic.
+
 ## Repeat the synthetic process test
 
 Build both binaries, set `DH_LOCAL_TEST_CLI` to the absolute path of the
@@ -129,7 +154,7 @@ cargo test --locked --offline --bin dh-owner owner_consent::two_machines::synthe
    before any ticket is created. Authenticate this transfer independently of
    ticket contents. The fixture cannot establish trust in the transfer operator.
 2. The receiver generates an ephemeral libp2p identity, writes its local policy
-   and publishes `target.txt` with its PeerId and offer time. Copy this file
+   and publishes `target.txt` with its PeerId, offer time and hex-encoded challenge. Copy this file
    to the owner. The owner rebuilds the M2-PINS vector, checks the independently
    fixed digests and expected STORE estimate of 772 and issues `ticket.hex`.
 3. Transfer only that synthetic ticket back. Use an atomic rename into place for
@@ -137,8 +162,9 @@ cargo test --locked --offline --bin dh-owner owner_consent::two_machines::synthe
    Both machines must have synchronized clocks. Keep the exchange private and
    discard the temporary files after the run.
 
-The receiver starts five CLI processes using a single temporary decision
-directory. Expected marker counts are 0, 0, 0, 1, 1 for another peer with an
+Transfer the files within the 120-second challenge window. The receiver runs
+seven checks in a single temporary decision directory. Expected marker counts
+are 0, 0, 0, 0, 0, 1, 1 for missing challenge, unknown nonce, another peer with an
 otherwise matching offer, changed price, damaged signature, original ticket
 and replay. The successful marker must contain the signed digest. This is a
 managed file exchange, with no service identity attestation, authenticated
