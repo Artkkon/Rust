@@ -605,3 +605,7 @@ Code: `342cda752ef7b6330da36eec8d12899dfdeb2ecb`. Test-only canonical signed exe
 ## M2-EXEC — fixed WASM DHEX integration (19 December 2026)
 
 Code `32350d2f027ba3ff49f341f641de0b304b3d6adf`: test-only host policy veto before consumption, fixed embedded WASM digest check, consume before supervisor invocation, replay rejected before second spawn. Ubuntu targeted DHEX: 7 passed, 0 failed, 1 helper ignored, 1.29 s; full `cargo test --locked --offline --bin rust`: 300 passed, 0 failed, 4 ignored, 9.48 s, exit 0. Windows Intel, same code: `cargo test --locked --offline --bin rust`: 295 passed, 0 failed, 4 ignored, 13.30 s, exit 0 (31.94 s total). Simulated policy, fixed standard profile only; CPU time quota is not millicore enforcement, disk/GPU contract not enforced, no actual TEE or production authority. No power-loss/rollback guarantee. Next: independent review of trust, time and durable state boundaries before extending the lab. Ryzen/Qwen unavailable.
+
+## M2-EXEC — DHEX clock recheck
+
+Code `4dfd9dcad71b7d7d1d35a926eec96e48feaaede9`: lab clock sampled before and after consumption; expiry, backward time or clock failure denies launch and burns permission. Ubuntu targeted: 8 passed, 0 failed, 1 ignored; full `cargo test --locked --offline --bin rust`: 301 passed, 0 failed, 4 ignored, 9.49 s, exit 0. Windows pending. Injected test clock only; no trusted wall-clock or atomic start guarantee. Next: Windows regression, then replay store loss detection design. Qwen unavailable.
