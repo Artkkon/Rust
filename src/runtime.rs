@@ -125,6 +125,9 @@ pub fn execute_workload_in_sandbox(
 }
 
 #[cfg(test)]
+mod worker_lab;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
