@@ -90,7 +90,7 @@ fn cli(dir: &Path, peer: &str, file: &str) -> Command {
 }
 
 #[test]
-#[ignore = "manual M2-RECEIVER owner on a separate machine"]
+#[ignore = "manual M2-CHALLENGE owner on a separate machine"]
 fn synthetic_owner() {
     let dir = private_test_dir();
     package(dir.path());
@@ -99,6 +99,12 @@ fn synthetic_owner() {
     // Receiver sends this only after installing its own policy.
     let target = receive("target.txt");
     let (peer, issued) = target.split_once(' ').unwrap();
+    let (issued, challenge) = issued.split_once(' ').unwrap();
+    publish_new_private(
+        &dir.path().join("request.json"),
+        &hex::decode(challenge).unwrap(),
+    )
+    .unwrap();
     let peer = peer.parse::<libp2p::PeerId>().unwrap().to_string();
     offers(
         dir.path(),
@@ -107,7 +113,10 @@ fn synthetic_owner() {
         issued.parse().unwrap(),
         4,
     );
-    let output = cli(dir.path(), &peer, "offers.json").output().unwrap();
+    let output = cli(dir.path(), &peer, "offers.json")
+        .args(["--challenge", "request.json"])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "owner review failed");
     let report = std::str::from_utf8(&output.stdout).unwrap().trim_end();
     let (id, reviewed, _) = check_report(report, now().unwrap()).unwrap();
@@ -119,7 +128,7 @@ fn synthetic_owner() {
 }
 
 #[test]
-#[ignore = "manual M2-RECEIVER verifier on a separate machine"]
+#[ignore = "manual M2-CHALLENGE verifier on a separate machine"]
 fn synthetic_receiver() {
     let dir = private_test_dir();
     let root = dir.path();
@@ -132,7 +141,7 @@ fn synthetic_receiver() {
     let at = now().unwrap();
     offers(root, "offers.json", &[&peer, &other], at, 4);
     offers(root, "changed.json", &[&peer], at, 5);
-    let policy = json!({"active":true,"workload_id":hex::encode([7;32]),"authority":hex::encode(pin),
+    let policy = json!({"active":true,"require_challenge":true,"workload_id":hex::encode([7;32]),"authority":hex::encode(pin),
         "epoch":1,"target_peer_id":peer,"manifest_sha256":MANIFEST,"wasm_sha256":MODULE,"valid_until_unix":at+600});
     publish_new_private(
         &root.join("local-consent-policy.json"),
@@ -140,24 +149,44 @@ fn synthetic_receiver() {
     )
     .unwrap();
     assert!(!exchange().join("ticket.hex").exists());
-    publish("target.txt", &format!("{peer} {at}"));
+    let out = cli(root, &peer, "offers.json")
+        .args(["--issue-challenge", "--consent-store"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    publish_new_private(&root.join("request.json"), &out.stdout).unwrap();
+    let mut fake: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let nonce = fake["nonce"].as_str().unwrap().to_owned();
+    fake["nonce"] = json!("ab".repeat(32));
+    publish_new_private(&root.join("fake.json"), fake.to_string().as_bytes()).unwrap();
+    publish(
+        "target.txt",
+        &format!("{peer} {at} {}", hex::encode(out.stdout)),
+    );
     let mut bytes = hex::decode(receive("ticket.hex")).unwrap();
     let ticket = Ticket::decode(&bytes).unwrap();
     publish_new_private(&root.join("original.dhlc"), &bytes).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     publish_new_private(&root.join("altered.dhlc"), &bytes).unwrap();
-    let marker = root.join(format!(
-        "{}-{}.dhlc-used",
-        hex::encode([7; 32]),
-        hex::encode(ticket.grant.id)
-    ));
+    let marker = root.join(format!("{}-{}.dhlc-used", hex::encode([7; 32]), nonce));
     let check = |label: &str,
                  target: &str,
                  file: &str,
                  input: &str,
                  error: Option<&str>,
                  count: usize| {
-        let out = cli(root, target, file)
+        let mut cmd = cli(root, target, file);
+        match label {
+            "missing-challenge" => {}
+            "unknown-nonce" => {
+                cmd.args(["--challenge", "fake.json"]);
+            }
+            _ => {
+                cmd.args(["--challenge", "request.json"]);
+            }
+        }
+        let out = cmd
             .args(["--consume-local", input, "--consent-store"])
             .arg(root)
             .output()
@@ -191,11 +220,27 @@ fn synthetic_receiver() {
         println!("PASS {label} markers={count}");
     };
     check(
+        "missing-challenge",
+        &peer,
+        "offers.json",
+        "original.dhlc",
+        Some("challenge mode"),
+        0,
+    );
+    check(
+        "unknown-nonce",
+        &peer,
+        "offers.json",
+        "original.dhlc",
+        Some("unknown receiver challenge"),
+        0,
+    );
+    check(
         "wrong-host",
         &other,
         "offers.json",
         "original.dhlc",
-        Some("outside local policy"),
+        Some("terms changed"),
         0,
     );
     check(

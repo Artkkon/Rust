@@ -14,7 +14,7 @@ mod consume;
 mod review;
 
 pub(super) const USAGE: &str =
-    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm> [--expect-sha256 <manifest-hex> <wasm-hex> [--review-host <peer-id> --offers <snapshot.json> [--consume-local <ticket> --consent-store <directory>]]]]";
+    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm> [--expect-sha256 <manifest-hex> <wasm-hex> [--review-host <peer-id> --offers <snapshot.json> [--issue-challenge --consent-store <directory> | [--challenge <file>] [--consume-local <ticket> --consent-store <directory>]]]]]";
 const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
@@ -56,7 +56,24 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
         _ => return Err(USAGE.into()),
     };
     #[cfg(any(windows, target_os = "linux"))]
+    let mut args = args.peekable();
+    #[cfg(any(windows, target_os = "linux"))]
+    let challenge = if review.is_some() && args.next_if(|s| s == "--challenge").is_some() {
+        Some(args.next().ok_or(USAGE)?)
+    } else {
+        None
+    };
+    #[cfg(any(windows, target_os = "linux"))]
+    let mut issue_store = None;
+    #[cfg(any(windows, target_os = "linux"))]
     let consume = match args.next() {
+        Some(flag) if review.is_some() && challenge.is_none() && flag == "--issue-challenge" => {
+            if args.next().as_deref() != Some(OsStr::new("--consent-store")) {
+                return Err(USAGE.into());
+            }
+            issue_store = Some(args.next().ok_or(USAGE)?);
+            None
+        }
         None => None,
         Some(flag) if review.is_some() && flag == "--consume-local" => {
             let ticket = args.next().ok_or(USAGE)?;
@@ -112,6 +129,19 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
                 wasm_hash,
                 ticket.as_ref().map(|t| (t.grant.id, t.grant.reviewed)),
             )?;
+            #[cfg(any(windows, target_os = "linux"))]
+            if let Some(store) = issue_store {
+                println!("{}", consume::issue(Path::new(&store), &report)?);
+                return Ok(());
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            let report = if let Some(file) = challenge {
+                consume::attach(report, Path::new(&file))?
+            } else {
+                report
+            };
+            let report =
+                serde_json::to_string_pretty(&report).map_err(|_| "Cannot format review")?;
             #[cfg(any(windows, target_os = "linux"))]
             if let (Some(ticket), Some((_, store))) = (ticket, consume) {
                 consume::once(Path::new(&store), &ticket, &report)?;

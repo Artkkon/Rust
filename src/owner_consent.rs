@@ -55,7 +55,13 @@ fn check_report(text: &str, at: u64) -> Result<([u8; 16], u64, u64), &'static st
     let expiry = v["expires_at_unix"]
         .as_u64()
         .ok_or("missing offer expiry")?;
-    let deadline = expiry.min(reviewed.checked_add(TTL).ok_or("invalid review time")?);
+    let mut deadline = expiry.min(reviewed.checked_add(TTL).ok_or("invalid review time")?);
+    if let Some(raw) = v.get("receiver_challenge") {
+        let challenge: crate::local_consent::challenge::Challenge =
+            serde_json::from_value(raw.clone()).map_err(|_| "invalid receiver challenge")?;
+        challenge.validate(&v, at)?;
+        deadline = deadline.min(challenge.expires_at_unix);
+    }
     if reviewed == 0 || at < reviewed || at >= deadline {
         return Err("future or expired review");
     }
@@ -160,6 +166,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         "Check network and storage declarations against the pinned manifest before confirming."
     );
     println!("LOCAL TEST ONLY. No deployment or payment. Workload {} epoch {epoch}. Expires at Unix {deadline}.",hex::encode(workload));
+    if let Some(c) = v.get("receiver_challenge") {
+        println!(
+            "Receiver challenge {}. Verify separately. Receiver identity unverified.",
+            c["nonce"]
+        );
+    } else {
+        println!("Legacy review without a receiver challenge.");
+    }
     let expected = format!("CONFIRM {}", hex::encode(id));
     print!("Type {expected} to proceed: ");
     std::io::stdout()
@@ -187,6 +201,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         text.as_bytes(),
         now()?,
     )?;
+    check_report(text, now()?)?;
     crate::owner_file_access::publish_new_private(output, &encoded)?;
     println!("Local review signed. Independently confirm the workload authority fingerprint before provisioning the receiver. Workload public key {}",hex::encode(authority.public_key()));
     Ok(())

@@ -56,7 +56,7 @@ pub(super) fn render(
     manifest_hash: [u8; 32],
     wasm_hash: [u8; 32],
     original: Option<([u8; 16], u64)>,
-) -> Result<String, String> {
+) -> Result<serde_json::Value, String> {
     let peer = peer
         .to_str()
         .filter(|s| s.len() <= 128)
@@ -117,5 +117,5 @@ pub(super) fn render(
             "total": total.to_string()
         }
     });
-    serde_json::to_string_pretty(&report).map_err(|_| "Cannot format review".into())
+    Ok(report)
 }

@@ -167,4 +167,91 @@ fn real_receiver_rebuilds_terms_and_consumes_once_across_processes() {
     assert_eq!(count(), 1);
     denied(normal());
     assert_eq!(count(), 1);
+
+    // A fresh policy requires proof issued here even for a valid legacy ticket.
+    let mut strict = policy.clone();
+    strict["require_challenge"] = json!(true);
+    let replace_policy = |v: &serde_json::Value| {
+        std::fs::remove_file(root.join(policy_name)).unwrap();
+        put(policy_name, v.to_string().as_bytes());
+    };
+    replace_policy(&strict);
+    let legacy = cli(&peer, "offers.json").output().unwrap();
+    let report = std::str::from_utf8(&legacy.stdout).unwrap().trim_end();
+    let (fresh, reviewed, _) = check_report(report, now().unwrap()).unwrap();
+    assert_ne!(fresh, id);
+    put(
+        "legacy",
+        &issue(&authority, fresh, reviewed, report.as_bytes()).encode(),
+    );
+    let refused = consume(&peer, "offers.json", "legacy").output().unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("challenge mode"));
+    let issue_request = || {
+        let out = cli(&peer, "offers.json")
+            .args(["--issue-challenge", "--consent-store"])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let request = issue_request();
+    put("c.json", &request);
+    let second = issue_request();
+    assert_ne!(request, second);
+    put("second.json", &second);
+    let mut fake: serde_json::Value = serde_json::from_slice(&request).unwrap();
+    fake["nonce"] = json!("ab".repeat(32));
+    put("fake.json", fake.to_string().as_bytes());
+    let sign = |challenge: &str, name: &str| {
+        let out = cli(&peer, "offers.json")
+            .args(["--challenge", challenge])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let report = std::str::from_utf8(&out.stdout).unwrap().trim_end();
+        let (id, reviewed, deadline) = check_report(report, now().unwrap()).unwrap();
+        assert!(check_report(report, deadline).is_err());
+        put(
+            name,
+            &issue(&authority, id, reviewed, report.as_bytes()).encode(),
+        );
+        id
+    };
+    let first = sign("c.json", "a");
+    assert_ne!(first, sign("c.json", "b"));
+    sign("fake.json", "fake");
+    let submit = |challenge: &str, ticket: &str| {
+        let mut c = cli(&peer, "offers.json");
+        c.args([
+            "--challenge",
+            challenge,
+            "--consume-local",
+            ticket,
+            "--consent-store",
+        ])
+        .arg(root);
+        c
+    };
+    denied(submit("fake.json", "fake"));
+    denied(submit("second.json", "a"));
+    denied(consume(&peer, "offers.json", "a"));
+    let mut updated = strict.clone();
+    updated["valid_until_unix"] = json!(at + 599);
+    replace_policy(&updated);
+    denied(submit("c.json", "a"));
+    replace_policy(&strict);
+    assert_eq!(count(), 1);
+    let a = launch(submit("c.json", "a"));
+    let b = launch(submit("c.json", "b"));
+    let results = [a.wait_with_output().unwrap(), b.wait_with_output().unwrap()];
+    assert_eq!(
+        results.iter().filter(|o| o.status.success()).count(),
+        1,
+        "{results:?}"
+    );
+    denied(submit("c.json", "a"));
+    denied(submit("c.json", "b"));
+    assert_eq!(count(), 2);
 }

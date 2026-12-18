@@ -6,6 +6,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod challenge;
+
 const MAGIC: &[u8; 6] = b"DHLC\0\x01";
 const GRANT: &[u8] = b"DecentralHost/LocalReview/one-review-grant/v1\0";
 const ACCEPT: &[u8] = b"DecentralHost/LocalReview/device-confirm/v1\0";
