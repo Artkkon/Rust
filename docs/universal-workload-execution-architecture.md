@@ -42,6 +42,31 @@ Production WASM runtime work must define:
 
 A WASM workload is portable only within the supported WASM ABI and host capabilities. It is not equivalent to a guest OS.
 
+### M2-EXEC process lifetime experiment
+
+`cargo test --locked --offline --bin rust runtime::worker_lab` runs the
+test-only supervisor. The ignored helper is invoked by the tests with an exact
+filter. It compiles and calls only the built-in demo on a fixed route with a
+1 MiB guest memory limit, the normal fuel budget and no host imports.
+The parent starts one monotonic budget before spawn, clears the child environment
+except for the test selector and Windows SystemRoot, and uses an empty private
+working directory. It checks cancellation and elapsed time while polling for
+exit. It kills and waits for the direct child on interruption. Only a clean exit,
+matching child PID, exact bounded reply and an unexpired budget permit success.
+
+A simulated stall before compilation and a pause after output exercise the
+deadline and cancellation paths. These are not hard real-time bounds on OS
+spawn, scheduling, filesystem I/O or cleanup. The child runs with the same OS
+privileges. This experiment does not limit process-wide RAM, isolate descendants
+or survive supervisor failure. The gateway still calls the in-process runtime.
+Neither a staged package nor a signed review invokes this test helper.
+
+Before considering a delivered package, define a separate one-use execution
+permission and host approval. A proposed scope includes the workload and epoch,
+target PeerId, both package digests, privacy profile, resource budget, expiry
+and nonce. Keep the caller's signing material outside the worker. This proposal
+does not grant execution authority or change admission policy.
+
 ### 3. Isolated compute
 
 For software that needs a conventional operating-system environment or native binaries, add stronger isolation backends in stages.
