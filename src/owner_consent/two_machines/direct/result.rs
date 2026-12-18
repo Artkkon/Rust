@@ -5,6 +5,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use libp2p::identity::PublicKey;
 use std::path::Path;
 
+mod status;
+
 const PROTOCOL: &str = "/decentralhost/lab/local-review/2.0.0";
 const DOMAIN: &[u8] = b"DecentralHost/LocalReview/decision/v1\0";
 const SIZE: usize = 65;
@@ -110,7 +112,10 @@ fn decide(root: &Path, peer: &str, nonce: &str, ticket: &[u8; LEN]) -> io::Resul
 
 fn scenario() -> String {
     let name = std::env::var("DH_RESULT_CASE").unwrap();
-    assert!(matches!(name.as_str(), "accept" | "reject" | "lost"));
+    assert!(matches!(
+        name.as_str(),
+        "accept" | "reject" | "lost" | "status-accept" | "status-reject"
+    ));
     name
 }
 
@@ -131,7 +136,7 @@ async fn result_owner() {
         ),
     );
     let host: PeerId = receive("peer.txt").parse().unwrap();
-    let corrupt = case == "reject";
+    let corrupt = matches!(case.as_str(), "reject" | "status-reject");
     let result = bounded(EXCHANGE, async {
         dial_at(&owner, ip("DH_DIRECT_HOST"), port(), host)
             .await?
@@ -149,26 +154,42 @@ async fn result_owner() {
                 s.write_all(&ticket).await?;
                 s.close().await?;
                 println!("ticket sent once");
-                match verify(&mut s, remote, local, &target, &ticket).await {
-                    Ok(decision) => Ok(Some(decision)),
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-                    Err(e) => Err(e),
-                }
+                let outcome = match verify(&mut s, remote, local, &target, &ticket).await {
+                    Ok(decision) => Some(decision),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
+                    Err(e) => return Err(e),
+                };
+                Ok((outcome, target, ticket))
             })
             .await
     })
     .await;
     match result {
-        Ok(Some(decision)) => {
+        Ok((Some(decision), _, _)) => {
             println!("VERIFIED {decision:?}");
             assert!(matches!(
                 (case.as_str(), decision),
                 ("accept", Decision::Accepted) | ("reject", Decision::Rejected)
             ));
         }
-        Ok(None) => {
-            println!("UNKNOWN no retry (incomplete result)");
-            assert_eq!(case, "lost");
+        Ok((None, target, ticket)) => {
+            println!("UNKNOWN no ticket retry (incomplete result)");
+            if case == "lost" {
+                return;
+            }
+            assert!(case.starts_with("status-"));
+            let decision = status::fetch(&owner, host, &target, &ticket)
+                .await
+                .expect("UNKNOWN status unavailable");
+            println!("RECOVERED {decision:?}");
+            assert_eq!(
+                decision,
+                if corrupt {
+                    Decision::Rejected
+                } else {
+                    Decision::Accepted
+                }
+            );
         }
         Err(e) => panic!("UNKNOWN no retry ({e})"),
     }
@@ -186,8 +207,12 @@ async fn result_receiver() {
     let (client, authority) = pins.split_once(' ').unwrap();
     let expected: PeerId = client.parse().unwrap();
     let (target, nonce, _) = prepare(dir.path(), &host, fixed(authority).unwrap());
-    let lost = case == "lost";
-    let decision = bounded(EXCHANGE, async {
+    let recover = case.starts_with("status-");
+    let lost = case == "lost" || recover;
+    let marker = dir
+        .path()
+        .join(format!("{}-{}.dhlc-used", hex::encode([7; 32]), nonce));
+    let (decision, pending, _guard) = bounded(EXCHANGE, async {
         let listener =
             Listener::bind_at(&host, port(), ip("DH_DIRECT_HOST"), ip("DH_DIRECT_CLIENT")).await?;
         publish("peer.txt", &peer);
@@ -209,21 +234,38 @@ async fn result_receiver() {
                     u8::from(decision == Decision::Accepted)
                 );
                 let frame = sign(&host, remote, &target, &ticket, decision)?;
+                let pending = if recover {
+                    Some(status::Pending::bind(&host, remote, &target, &ticket, frame).await?)
+                } else {
+                    None
+                };
                 if !lost {
                     s.write_all(&frame).await?;
                 } else {
                     println!("result withheld after decision");
                 }
                 s.close().await?;
-                Ok(decision)
+                Ok((decision, pending, _dir))
             })
             .await
     })
     .await
     .unwrap();
+    if let Some(server) = pending {
+        let snapshot = || match std::fs::read(&marker) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => panic!("cannot inspect marker: {e}"),
+        };
+        let before = snapshot();
+        assert_eq!(before.is_some(), decision == Decision::Accepted);
+        server.serve().await.unwrap();
+        assert_eq!(snapshot(), before);
+        println!("PASS saved response only, marker unchanged");
+    }
     assert_eq!(
         decision,
-        if case == "reject" {
+        if matches!(case.as_str(), "reject" | "status-reject") {
             Decision::Rejected
         } else {
             Decision::Accepted
