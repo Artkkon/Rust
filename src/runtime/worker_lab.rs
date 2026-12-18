@@ -101,7 +101,7 @@ impl Drop for Running {
 }
 
 #[derive(Debug, PartialEq)]
-enum Outcome {
+pub(super) enum Outcome {
     Completed,
     Timeout,
     Cancelled,
@@ -147,7 +147,7 @@ fn completed(root: &Path, pid: u32) -> io::Result<bool> {
     Ok(bytes == pid.to_be_bytes())
 }
 
-fn supervise(
+pub(super) fn supervise(
     root: &Path,
     mode: &str,
     budget: Duration,

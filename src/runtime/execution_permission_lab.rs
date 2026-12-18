@@ -386,3 +386,220 @@ fn consumed_permission_survives_process_exit_before_spawn() {
     assert!(consume(dir.path(), &scope, &scope, &authority, &sig, 100).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+// Simulated independent host policy inputs; never evidence of real admission.
+#[cfg(any(windows, target_os = "linux"))]
+struct LabHostPolicy {
+    approved: bool,
+    backend_supported: bool,
+    privacy_satisfied: bool,
+    maximum_resources: [u64; 4],
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn consume_with_lab_policy(
+    root: &std::path::Path,
+    scope: &Scope,
+    expected: &Scope,
+    authority: &VerifyingKey,
+    signature: &Signature,
+    now: u64,
+    policy: &LabHostPolicy,
+) -> Result<(), &'static str> {
+    scope.verify_expected(expected, authority, signature, now)?;
+    if !policy.approved
+        || !policy.backend_supported
+        || !policy.privacy_satisfied
+        || scope
+            .resources
+            .iter()
+            .zip(policy.maximum_resources)
+            .any(|(requested, limit)| *requested > limit)
+    {
+        return Err("lab host policy denied execution");
+    }
+    consume(root, scope, expected, authority, signature, now)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn host_policy_veto_precedes_consumption() {
+    let (scope, authority, sig) = restart_fixture();
+    let dir = crate::owner_file_access::private_test_dir();
+    for veto in 0..7 {
+        let mut policy = LabHostPolicy {
+            approved: true,
+            backend_supported: true,
+            privacy_satisfied: true,
+            maximum_resources: scope.resources,
+        };
+        match veto {
+            0 => policy.approved = false,
+            1 => policy.backend_supported = false,
+            2 => policy.privacy_satisfied = false,
+            3 => policy.maximum_resources[0] -= 1,
+            4 => policy.maximum_resources[1] -= 1,
+            5 => {
+                let mut altered = scope.clone();
+                altered.resources[2] = 1;
+                use ed25519_dalek::{Signer, SigningKey};
+                let signed = SigningKey::from_bytes(&[12; 32]).sign(&altered.transcript().unwrap());
+                assert!(
+                    consume_with_lab_policy(
+                        dir.path(),
+                        &altered,
+                        &altered,
+                        &authority,
+                        &signed,
+                        100,
+                        &policy
+                    )
+                    .is_err()
+                );
+                continue;
+            }
+            _ => {
+                let mut altered = scope.clone();
+                altered.resources[3] = 1;
+                use ed25519_dalek::{Signer, SigningKey};
+                let signed = SigningKey::from_bytes(&[12; 32]).sign(&altered.transcript().unwrap());
+                assert!(
+                    consume_with_lab_policy(
+                        dir.path(),
+                        &altered,
+                        &altered,
+                        &authority,
+                        &signed,
+                        100,
+                        &policy
+                    )
+                    .is_err()
+                );
+                continue;
+            }
+        }
+        assert!(
+            consume_with_lab_policy(dir.path(), &scope, &scope, &authority, &sig, 100, &policy)
+                .is_err()
+        );
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let policy = LabHostPolicy {
+        approved: true,
+        backend_supported: true,
+        privacy_satisfied: true,
+        maximum_resources: scope.resources,
+    };
+    assert!(
+        consume_with_lab_policy(dir.path(), &scope, &scope, &authority, &sig, 100, &policy).is_ok()
+    );
+    assert!(
+        consume_with_lab_policy(dir.path(), &scope, &scope, &authority, &sig, 100, &policy)
+            .is_err()
+    );
+}
+
+// Fixed embedded demo only. CPU millicores are NOT enforced by the existing
+// CPU-time quota; this fixture is not a general resource contract.
+#[cfg(any(windows, target_os = "linux"))]
+fn run_fixed_demo(
+    root: &std::path::Path,
+    worker: &std::path::Path,
+    scope: &Scope,
+    expected: &Scope,
+    authority: &VerifyingKey,
+    signature: &Signature,
+    now: u64,
+    policy: &LabHostPolicy,
+) -> Result<super::worker_lab::Outcome, &'static str> {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(super::build_demo_wasm_app()).into();
+    if scope.wasm != digest || scope.profile != 1 || scope.resources != [1000, 512, 0, 0] {
+        return Err("unsupported fixed demo scope");
+    }
+    consume_with_lab_policy(root, scope, expected, authority, signature, now, policy)?;
+    super::worker_lab::supervise(worker, "demo", std::time::Duration::from_secs(15), || false)
+        .map_err(|_| "fixed worker failed")
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn fixed_demo_requires_one_use_permission() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+    let (mut scope, authority, _) = restart_fixture();
+    scope.wasm = Sha256::digest(super::build_demo_wasm_app()).into();
+    scope.resources = [1000, 512, 0, 0];
+    let key = SigningKey::from_bytes(&[12; 32]);
+    let sig = key.sign(&scope.transcript().unwrap());
+    let root = crate::owner_file_access::private_test_dir();
+    let worker = crate::owner_file_access::private_test_dir();
+    let mut policy = LabHostPolicy {
+        approved: false,
+        backend_supported: true,
+        privacy_satisfied: true,
+        maximum_resources: scope.resources,
+    };
+    assert!(
+        run_fixed_demo(
+            root.path(),
+            worker.path(),
+            &scope,
+            &scope,
+            &authority,
+            &sig,
+            100,
+            &policy
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_dir(worker.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    policy.approved = true;
+    let mut wrong = scope.clone();
+    wrong.wasm[0] ^= 1;
+    let wrong_sig = key.sign(&wrong.transcript().unwrap());
+    assert!(
+        run_fixed_demo(
+            root.path(),
+            worker.path(),
+            &wrong,
+            &wrong,
+            &authority,
+            &wrong_sig,
+            100,
+            &policy
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    assert_eq!(
+        run_fixed_demo(
+            root.path(),
+            worker.path(),
+            &scope,
+            &scope,
+            &authority,
+            &sig,
+            100,
+            &policy
+        )
+        .unwrap(),
+        super::worker_lab::Outcome::Completed
+    );
+    let second = crate::owner_file_access::private_test_dir();
+    assert!(
+        run_fixed_demo(
+            root.path(),
+            second.path(),
+            &scope,
+            &scope,
+            &authority,
+            &sig,
+            100,
+            &policy
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_dir(second.path()).unwrap().count(), 0);
+}
