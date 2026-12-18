@@ -1,0 +1,388 @@
+//! Test-only DHEX codec; no execution authority or production entry point.
+use ed25519_dalek::{Signature, VerifyingKey};
+use libp2p::PeerId;
+const MAGIC: &[u8; 6] = b"DHEX\0\x01";
+const DOMAIN: &[u8] = b"DecentralHost/ExecutionPermission/v1\0";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Scope {
+    workload: [u8; 32],
+    epoch: u32,
+    peer: PeerId,
+    manifest: [u8; 32],
+    wasm: [u8; 32],
+    profile: u8,
+    resources: [u64; 4],
+    issued: u64,
+    expiry: u64,
+    nonce: [u8; 32],
+}
+impl Scope {
+    fn body(&self) -> Result<Vec<u8>, &'static str> {
+        let peer = self.peer.to_bytes();
+        if self.workload == [0; 32]
+            || self.manifest == [0; 32]
+            || self.wasm == [0; 32]
+            || self.nonce == [0; 32]
+            || !(1..=0x7fff_ffff).contains(&self.epoch)
+            || !(1..=64).contains(&peer.len())
+            || !(1..=3).contains(&self.profile)
+            || self.resources[0] == 0
+            || self.resources[1] == 0
+            || self.issued == 0
+            || !matches!(self.expiry.checked_sub(self.issued), Some(1..=300))
+        {
+            return Err("invalid execution scope");
+        }
+        let mut b = MAGIC.to_vec();
+        b.extend(self.workload);
+        b.extend(self.epoch.to_be_bytes());
+        b.push(peer.len() as u8);
+        b.extend(peer);
+        b.extend(self.manifest);
+        b.extend(self.wasm);
+        b.push(self.profile);
+        for r in self.resources {
+            b.extend(r.to_be_bytes());
+        }
+        b.extend(self.issued.to_be_bytes());
+        b.extend(self.expiry.to_be_bytes());
+        b.extend(self.nonce);
+        Ok(b)
+    }
+    fn decode(bytes: &[u8]) -> Result<(Self, Signature), &'static str> {
+        fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8], &'static str> {
+            let (a, b) = r
+                .split_at_checked(n)
+                .ok_or("truncated execution permission")?;
+            *r = b;
+            Ok(a)
+        }
+        fn arr<const N: usize>(r: &mut &[u8]) -> Result<[u8; N], &'static str> {
+            take(r, N)?.try_into().map_err(|_| "invalid field")
+        }
+        if !(253..=316).contains(&bytes.len()) {
+            return Err("invalid permission length");
+        }
+        let mut r = bytes
+            .strip_prefix(MAGIC)
+            .ok_or("invalid permission version")?;
+        let workload = arr(&mut r)?;
+        let epoch = u32::from_be_bytes(arr(&mut r)?);
+        let n = usize::from(arr::<1>(&mut r)?[0]);
+        if !(1..=64).contains(&n) {
+            return Err("invalid peer length");
+        }
+        let raw = take(&mut r, n)?;
+        let peer = PeerId::from_bytes(raw).map_err(|_| "invalid peer")?;
+        if peer.to_bytes() != raw {
+            return Err("noncanonical peer");
+        }
+        let manifest = arr(&mut r)?;
+        let wasm = arr(&mut r)?;
+        let profile = arr::<1>(&mut r)?[0];
+        let mut resources = [0; 4];
+        for v in &mut resources {
+            *v = u64::from_be_bytes(arr(&mut r)?);
+        }
+        let issued = u64::from_be_bytes(arr(&mut r)?);
+        let expiry = u64::from_be_bytes(arr(&mut r)?);
+        let nonce = arr(&mut r)?;
+        let signature = Signature::from_bytes(&arr(&mut r)?);
+        let scope = Self {
+            workload,
+            epoch,
+            peer,
+            manifest,
+            wasm,
+            profile,
+            resources,
+            issued,
+            expiry,
+            nonce,
+        };
+        if !r.is_empty() || scope.body()?.as_slice() != &bytes[..bytes.len() - 64] {
+            return Err("noncanonical permission");
+        }
+        Ok((scope, signature))
+    }
+
+    // Expected scope must come from independent local configuration, never the ticket.
+    fn verify_expected(
+        &self,
+        expected: &Self,
+        authority: &VerifyingKey,
+        signature: &Signature,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        self.verify(authority, signature, now)?;
+        if self != expected {
+            return Err("execution scope differs from local approval");
+        }
+        Ok(())
+    }
+
+    fn transcript(&self) -> Result<Vec<u8>, &'static str> {
+        Ok([DOMAIN, &self.body()?].concat())
+    }
+    fn verify(
+        &self,
+        authority: &VerifyingKey,
+        signature: &Signature,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if authority.is_weak() || now < self.issued || now >= self.expiry {
+            return Err("invalid authority or time");
+        }
+        authority
+            .verify_strict(&self.transcript()?, signature)
+            .map_err(|_| "invalid execution signature")
+    }
+}
+
+#[test]
+fn signature_domain_and_time() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[7; 32]); // test fixture only
+    let mut scope = Scope {
+        workload: [1; 32],
+        epoch: 1,
+        peer: PeerId::random(),
+        manifest: [2; 32],
+        wasm: [3; 32],
+        profile: 1,
+        resources: [100, 64, 0, 0],
+        issued: 100,
+        expiry: 400,
+        nonce: [4; 32],
+    };
+    let sig = key.sign(&scope.transcript().unwrap());
+    assert!(scope.verify(&key.verifying_key(), &sig, 100).is_ok());
+    assert!(scope.verify(&key.verifying_key(), &sig, 400).is_err());
+    assert!(scope.verify(&key.verifying_key(), &sig, 99).is_err());
+    assert!(
+        scope
+            .verify(&key.verifying_key(), &key.sign(&scope.body().unwrap()), 100)
+            .is_err()
+    );
+    scope.resources[0] += 1;
+    assert!(scope.verify(&key.verifying_key(), &sig, 100).is_err());
+}
+
+#[test]
+fn codec_rejects_mutations_and_truncations() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[8; 32]);
+    let scope = Scope {
+        workload: [1; 32],
+        epoch: 1,
+        peer: PeerId::random(),
+        manifest: [2; 32],
+        wasm: [3; 32],
+        profile: 2,
+        resources: [100, 64, 0, 0],
+        issued: 100,
+        expiry: 400,
+        nonce: [4; 32],
+    };
+    let sig = key.sign(&scope.transcript().unwrap());
+    let mut bytes = scope.body().unwrap();
+    bytes.extend(sig.to_bytes());
+    let (decoded, signature) = Scope::decode(&bytes).unwrap();
+    assert_eq!(decoded, scope);
+    assert!(
+        decoded
+            .verify(&key.verifying_key(), &signature, 100)
+            .is_ok()
+    );
+    for n in 0..bytes.len() {
+        assert!(Scope::decode(&bytes[..n]).is_err());
+    }
+    for i in 0..bytes.len() {
+        let mut bad = bytes.clone();
+        bad[i] ^= 1;
+        assert!(
+            Scope::decode(&bad)
+                .and_then(|(s, sig)| s.verify(&key.verifying_key(), &sig, 100))
+                .is_err()
+        );
+    }
+    bytes.push(0);
+    assert!(Scope::decode(&bytes).is_err());
+}
+
+#[test]
+fn valid_signature_cannot_override_local_scope() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[9; 32]);
+    let expected = Scope {
+        workload: [1; 32],
+        epoch: 1,
+        peer: PeerId::random(),
+        manifest: [2; 32],
+        wasm: [3; 32],
+        profile: 3,
+        resources: [100, 64, 0, 0],
+        issued: 100,
+        expiry: 400,
+        nonce: [4; 32],
+    };
+    let sign = |s: &Scope| key.sign(&s.transcript().unwrap());
+    assert!(
+        expected
+            .verify_expected(&expected, &key.verifying_key(), &sign(&expected), 100)
+            .is_ok()
+    );
+    for i in 0..9 {
+        let mut altered = expected.clone();
+        match i {
+            0 => altered.workload[0] ^= 1,
+            1 => altered.epoch += 1,
+            2 => altered.peer = PeerId::random(),
+            3 => altered.manifest[0] ^= 1,
+            4 => altered.wasm[0] ^= 1,
+            5 => altered.profile = 1,
+            6 => altered.resources[0] += 1,
+            7 => altered.nonce[0] ^= 1,
+            _ => altered.expiry -= 1,
+        }
+        let sig = sign(&altered);
+        assert!(altered.verify(&key.verifying_key(), &sig, 100).is_ok());
+        assert!(
+            altered
+                .verify_expected(&expected, &key.verifying_key(), &sig, 100)
+                .is_err()
+        );
+    }
+    let other = SigningKey::from_bytes(&[10; 32]);
+    assert!(
+        expected
+            .verify_expected(&expected, &other.verifying_key(), &sign(&expected), 100)
+            .is_err()
+    );
+}
+
+// Lab only: caller provisions and protects the state directory. No automatic
+// recreation, pruning or rollback recovery. Publication failure denies use.
+#[cfg(any(windows, target_os = "linux"))]
+fn consume(
+    root: &std::path::Path,
+    scope: &Scope,
+    expected: &Scope,
+    authority: &VerifyingKey,
+    signature: &Signature,
+    now: u64,
+) -> Result<(), &'static str> {
+    use sha2::{Digest, Sha256};
+    scope.verify_expected(expected, authority, signature, now)?;
+    let mut hash = Sha256::new();
+    hash.update(b"DecentralHost/ExecutionPermission/consumed/v1\0");
+    hash.update(authority.as_bytes());
+    hash.update(scope.workload);
+    hash.update(scope.epoch.to_be_bytes());
+    hash.update(scope.nonce);
+    let leaf = hex::encode(hash.finalize());
+    crate::owner_file_access::publish_new_private(&root.join(leaf), b"DHEX consumed v1\n")
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn consumption_is_exclusive_and_persists_on_reopen() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let scope = Scope {
+        workload: [1; 32],
+        epoch: 1,
+        peer: PeerId::random(),
+        manifest: [2; 32],
+        wasm: [3; 32],
+        profile: 1,
+        resources: [100, 64, 0, 0],
+        issued: 100,
+        expiry: 400,
+        nonce: [4; 32],
+    };
+    let sig = key.sign(&scope.transcript().unwrap());
+    let authority = key.verifying_key();
+    let dir = crate::owner_file_access::private_test_dir();
+    let root = dir.path();
+    assert!(consume(&root.join("missing"), &scope, &scope, &authority, &sig, 100).is_err());
+    let barrier = std::sync::Barrier::new(2);
+    let wins = std::thread::scope(|t| {
+        let attempt = || {
+            barrier.wait();
+            consume(root, &scope, &scope, &authority, &sig, 100).is_ok()
+        };
+        let a = t.spawn(attempt);
+        let b = t.spawn(attempt);
+        usize::from(a.join().unwrap()) + usize::from(b.join().unwrap())
+    });
+    assert_eq!(wins, 1);
+    assert!(consume(root, &scope, &scope, &authority, &sig, 100).is_err());
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn restart_fixture() -> (Scope, VerifyingKey, Signature) {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[12; 32]);
+    let peer = PeerId::from_bytes(
+        &[0x12, 0x20]
+            .into_iter()
+            .chain([13u8; 32])
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let scope = Scope {
+        workload: [1; 32],
+        epoch: 1,
+        peer,
+        manifest: [2; 32],
+        wasm: [3; 32],
+        profile: 1,
+        resources: [100, 64, 0, 0],
+        issued: 100,
+        expiry: 400,
+        nonce: [4; 32],
+    };
+    let sig = key.sign(&scope.transcript().unwrap());
+    (scope, key.verifying_key(), sig)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+#[ignore = "subprocess helper"]
+fn consume_then_exit_child() {
+    let root = std::env::var_os("DH_DHEX_RESTART_TEST_DIR").expect("test directory required");
+    let (scope, authority, sig) = restart_fixture();
+    consume(
+        std::path::Path::new(&root),
+        &scope,
+        &scope,
+        &authority,
+        &sig,
+        100,
+    )
+    .unwrap();
+    // Exit without unwinding, after publication and before any worker spawn.
+    std::process::exit(73);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn consumed_permission_survives_process_exit_before_spawn() {
+    let dir = crate::owner_file_access::private_test_dir();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::execution_permission_lab::consume_then_exit_child",
+            "--ignored",
+        ])
+        .env("DH_DHEX_RESTART_TEST_DIR", dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let (scope, authority, sig) = restart_fixture();
+    assert!(consume(dir.path(), &scope, &scope, &authority, &sig, 100).is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

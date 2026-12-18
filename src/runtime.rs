@@ -136,6 +136,9 @@ fn execute_with_engine(
 mod worker_lab;
 
 #[cfg(test)]
+mod execution_permission_lab;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
