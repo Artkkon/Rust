@@ -80,6 +80,27 @@ Success covers the declaration and the supplied limits. Placement also requires
 an available host, a compatible runtime and, for Confidential workloads, verified
 TEE evidence.
 
+### Inspect an HTTP WASM package locally
+
+Append `--wasm` and the path to your binary module to check its interface before placement.
+
+```sh
+cargo run --locked -- check-manifest examples/manifests/web.json --limits examples/manifests/host-limits.json --wasm app.wasm
+```
+
+This optional check accepts a binary core module up to 16 MiB and a WASM
+manifest with an inbound TCP port. It checks Wasmtime validation, no imports,
+one private wasm32 memory exported as `memory` with at least one standard page
+and an initial size within the declared memory, and an exported
+`handle_http(i32) -> i64`. It never instantiates the module or calls its start
+function. A valid interface can still trap or produce invalid responses.
+
+On success the command prints separate SHA-256 fingerprints of the exact
+manifest and module bytes it checked. Even a JSON whitespace or BOM change
+affects the manifest fingerprint. Compare both with independently trusted
+values to detect a change. The output supplies no signature, proof of origin,
+execution permission, or guarantee that a later read sees the same bytes.
+
 ## Running a node
 
 ```bash

@@ -13,6 +13,7 @@ path = "src/owner.rs"
 prost = "=0.14.6"
 tempfile = "3"
 wat = "1.219"
+wasmparser = "=0.219.2"
 tokio = { version = "1", features = ["full"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"

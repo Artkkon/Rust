@@ -1,12 +1,17 @@
-use crate::manifest::{HostExecutionLimits, WorkloadManifest};
+use crate::manifest::{
+    HostExecutionLimits, RuntimeRequirement, TransportProtocol, WorkloadManifest,
+};
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use wasmparser::{types::EntityType, ValType, Validator};
 
 pub(super) const USAGE: &str =
-    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json>";
+    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm>]";
+const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
@@ -15,12 +20,33 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
         return Err(USAGE.into());
     }
     let limits_path = args.next().ok_or(USAGE)?;
+    let wasm_path = match args.next() {
+        None => None,
+        Some(flag) if flag == "--wasm" => Some(args.next().ok_or(USAGE)?),
+        _ => return Err(USAGE.into()),
+    };
     if args.next().is_some() {
         return Err(USAGE.into());
     }
-    let manifest: WorkloadManifest = read_json(Path::new(&manifest_path))?;
-    let limits: HostExecutionLimits = read_json(Path::new(&limits_path))?;
+    let (manifest, manifest_bytes): (WorkloadManifest, _) = read_json(Path::new(&manifest_path))?;
+    let (limits, _): (HostExecutionLimits, _) = read_json(Path::new(&limits_path))?;
     manifest.validate(limits).map_err(|e| e.to_string())?;
+    if let Some(path) = wasm_path {
+        if manifest.runtime != RuntimeRequirement::Wasm
+            || !manifest
+                .network
+                .inbound
+                .iter()
+                .any(|p| p.protocol == TransportProtocol::Tcp)
+        {
+            return Err("HTTP check requires a wasm manifest with an inbound TCP port".into());
+        }
+        let wasm = read_bounded(Path::new(&path), MAX_WASM_BYTES, "16 MiB")?;
+        check_http_module(&wasm, manifest.resources.memory_mb)?;
+        println!("Static HTTP interface checked. No module executed or placement authorized.");
+        println!("manifest SHA256 {:x}", Sha256::digest(&manifest_bytes));
+        println!("wasm SHA256 {:x}", Sha256::digest(&wasm));
+    }
     println!(
         "Workload {} fits the supplied limits.",
         manifest.workload_id
@@ -28,15 +54,70 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
     Ok(())
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+fn read_bounded(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes))
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(format!("{} exceeds the 64 KiB limit", path.display()));
+    if bytes.len() as u64 > limit {
+        return Err(format!("{} exceeds the {label} limit", path.display()));
     }
+    Ok(bytes)
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<(T, Vec<u8>), String> {
+    let bytes = read_bounded(path, MAX_FILE_BYTES, "64 KiB")?;
     // UTF-8 files saved by Windows editors may start with a BOM.
-    serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
-        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+    let value = serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?;
+    Ok((value, bytes))
+}
+
+// Match runtime.rs without instantiating the guest, even if it has a start function.
+fn check_http_module(bytes: &[u8], memory_mb: u32) -> Result<(), String> {
+    let engine = crate::runtime::sandbox_engine()?;
+    wasmtime::Module::validate(&engine, bytes)
+        .map_err(|_| "Invalid or unsupported binary WASM module")?;
+    let validated = Validator::new()
+        .validate_all(bytes)
+        .map_err(|_| "Unsupported WASM interface")?;
+    let types = validated.as_ref();
+    if types
+        .core_imports()
+        .ok_or("Expected a core module")?
+        .next()
+        .is_some()
+    {
+        return Err("HTTP modules must have no imports".into());
+    }
+    let mut memory = false;
+    let mut handler = false;
+    for (name, export) in types.core_exports().ok_or("Expected a core module")? {
+        match (name, export) {
+            ("memory", EntityType::Memory(m)) => {
+                if types.memory_count() != 1
+                    || m.shared
+                    || m.memory64
+                    || m.page_size_log2.is_some()
+                    || m.initial == 0
+                {
+                    return Err("Expected one nonempty private wasm32 memory".into());
+                }
+                // Standard WASM pages are 64 KiB, so 16 pages fit in one MiB.
+                if m.initial > u64::from(memory_mb) * 16 {
+                    return Err("Initial WASM memory exceeds manifest memory_mb".into());
+                }
+                memory = true;
+            }
+            ("handle_http", EntityType::Func(id)) => {
+                let f = types[id].unwrap_func();
+                handler = f.params() == [ValType::I32] && f.results() == [ValType::I64];
+            }
+            _ => {}
+        }
+    }
+    if !memory || !handler {
+        return Err("Expected exports memory and handle_http(i32) -> i64".into());
+    }
+    Ok(())
 }

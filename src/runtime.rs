@@ -48,15 +48,18 @@ pub fn build_demo_wasm_app() -> Vec<u8> {
     wat::parse_str(&wat).unwrap_or_else(|_| b"\0asm\x01\0\0\0".to_vec())
 }
 
+pub(crate) fn sandbox_engine() -> Result<Engine, String> {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    Engine::new(&config).map_err(|e| format!("Wasm engine init error: {}", e))
+}
+
 pub fn execute_workload_in_sandbox(
     wasm_bytes: &[u8],
     http_path: &str,
     memory_limit_mb: u32,
 ) -> Result<Vec<u8>, String> {
-    let mut config = Config::new();
-    config.consume_fuel(true);
-
-    let engine = Engine::new(&config).map_err(|e| format!("Wasm engine init error: {}", e))?;
+    let engine = sandbox_engine()?;
     let module = Module::new(&engine, wasm_bytes)
         .map_err(|e| format!("Invalid Wasm module bytecode: {}", e))?;
 
