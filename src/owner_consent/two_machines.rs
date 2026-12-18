@@ -53,6 +53,10 @@ fn package(dir: &Path) {
     assert_eq!(hex::encode(Sha256::digest(&wasm)), MODULE);
     publish_new_private(&dir.join("web.json"), web.as_bytes()).unwrap();
     publish_new_private(&dir.join("app.wasm"), &wasm).unwrap();
+    local_limits(dir);
+}
+
+fn local_limits(dir: &Path) {
     publish_new_private(
         &dir.join("limits.json"),
         include_bytes!("../../examples/manifests/host-limits.json"),

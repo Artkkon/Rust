@@ -5,6 +5,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use libp2p::identity::PublicKey;
 use std::path::Path;
 
+mod stage;
 mod status;
 
 const PROTOCOL: &str = "/decentralhost/lab/local-review/2.0.0";
@@ -114,7 +115,13 @@ fn scenario() -> String {
     let name = std::env::var("DH_RESULT_CASE").unwrap();
     assert!(matches!(
         name.as_str(),
-        "accept" | "reject" | "lost" | "status-accept" | "status-reject"
+        "accept"
+            | "reject"
+            | "lost"
+            | "status-accept"
+            | "status-reject"
+            | "stage"
+            | "stage-corrupt"
     ));
     name
 }
@@ -136,6 +143,17 @@ async fn result_owner() {
         ),
     );
     let host: PeerId = receive("peer.txt").parse().unwrap();
+    if case.starts_with("stage") {
+        let ok = stage::send(dir.path(), &owner, host, case == "stage-corrupt")
+            .await
+            .unwrap();
+        assert_eq!(ok, case == "stage");
+        if !ok {
+            println!("PASS stage refused, no review");
+            return;
+        }
+        println!("PASS stage digests confirmed");
+    }
     let corrupt = matches!(case.as_str(), "reject" | "status-reject");
     let result = bounded(EXCHANGE, async {
         dial_at(&owner, ip("DH_DIRECT_HOST"), port(), host)
@@ -169,7 +187,7 @@ async fn result_owner() {
             println!("VERIFIED {decision:?}");
             assert!(matches!(
                 (case.as_str(), decision),
-                ("accept", Decision::Accepted) | ("reject", Decision::Rejected)
+                ("accept" | "stage", Decision::Accepted) | ("reject", Decision::Rejected)
             ));
         }
         Ok((None, target, ticket)) => {
@@ -200,12 +218,27 @@ async fn result_owner() {
 async fn result_receiver() {
     let case = scenario();
     let dir = private_test_dir();
-    package(dir.path());
     let host = Keypair::generate_ed25519();
     let peer = host.public().to_peer_id().to_string();
     let pins = receive("client.txt");
     let (client, authority) = pins.split_once(' ').unwrap();
     let expected: PeerId = client.parse().unwrap();
+    let (dir, ready) = if case.starts_with("stage") {
+        match stage::receive_package(dir, &host, expected).await.unwrap() {
+            Some((dir, listener)) => {
+                assert_eq!(case, "stage");
+                (dir, Some(listener))
+            }
+            None => {
+                assert_eq!(case, "stage-corrupt");
+                println!("PASS no challenge issued");
+                return;
+            }
+        }
+    } else {
+        package(dir.path());
+        (dir, None)
+    };
     let (target, nonce, _) = prepare(dir.path(), &host, fixed(authority).unwrap());
     let recover = case.starts_with("status-");
     let lost = case == "lost" || recover;
@@ -213,9 +246,15 @@ async fn result_receiver() {
         .path()
         .join(format!("{}-{}.dhlc-used", hex::encode([7; 32]), nonce));
     let (decision, pending, _guard) = bounded(EXCHANGE, async {
-        let listener =
-            Listener::bind_at(&host, port(), ip("DH_DIRECT_HOST"), ip("DH_DIRECT_CLIENT")).await?;
-        publish("peer.txt", &peer);
+        let listener = if let Some(listener) = ready {
+            listener
+        } else {
+            let listener =
+                Listener::bind_at(&host, port(), ip("DH_DIRECT_HOST"), ip("DH_DIRECT_CLIENT"))
+                    .await?;
+            publish("peer.txt", &peer);
+            listener
+        };
         listener
             .accept(expected)
             .await?
