@@ -119,6 +119,33 @@ Keep pins and markers for the exercise. There is no automatic garbage collection
 A challenge file alone provides no proof of the sender's identity, and
 restoring older state or rolling back clocks is outside this diagnostic.
 
+## Pinned receiver proof
+
+For a challenged review on Windows or Linux, the owner can require a detached
+receiver signature before any confirmation or recovery prompt. Obtain the
+expected canonical inline Ed25519 PeerId through a trusted channel **before**
+receiving the request. Never take the pin from the report or proof.
+
+```sh
+dh-owner approve-peer-review DESCRIPTOR review.json OWNER_DIR/approval.dhlc \
+  --expect-fingerprint FINGERPRINT_32_HEX --workload-id WORKLOAD_64_HEX --epoch N \
+  --expect-peer PINNED_PEER_ID --peer-proof SIGNATURE_128_HEX
+```
+
+The signed bytes are the ASCII domain `DecentralHost/LocalReview/receiver-challenge/v1`
+followed by a zero byte, raw 32-byte nonce, issue and expiry as big-endian
+u64 seconds, and raw 32-byte terms digest. The owner recomputes the digest
+including the selected peer, compares the pin and verifies the signature.
+The proof covers parsed challenge fields. JSON whitespace in the detached
+request does not enter the signature. The original owner review formatting
+requirements still apply.
+
+Only the synthetic receiver below produces proofs, using an ephemeral key.
+The normal issuer CLI has no access to a node signing key. The regular
+`approve-local-review` command skips this check. DHLC v1 is unchanged and
+does not tell the receiver which owner command was used. This diagnostic
+does not establish permanent identity, network reachability or attestation.
+
 ## Repeat the synthetic process test
 
 Build both binaries, set `DH_LOCAL_TEST_CLI` to the absolute path of the
@@ -150,14 +177,17 @@ cargo test --locked --offline --bin dh-owner owner_consent::two_machines::synthe
 cargo test --locked --offline --bin dh-owner owner_consent::two_machines::synthetic_receiver -- --exact --ignored --nocapture
 ```
 
-1. Install the owner's synthetic public `authority.hex` separately on the receiver
+1. First copy the synthetic receiver's `peer.txt` to the owner. Verify its
+   provenance separately. The owner pins it before publishing its authority.
+2. Install the owner's synthetic public `authority.hex` separately on the receiver
    before any ticket is created. Authenticate this transfer independently of
    ticket contents. The fixture cannot establish trust in the transfer operator.
-2. The receiver generates an ephemeral libp2p identity, writes its local policy
-   and publishes `target.txt` with its PeerId, offer time and hex-encoded challenge. Copy this file
+3. The receiver writes its local policy and publishes `target.txt` with
+   offer time, hex-encoded challenge and detached signature. Copy this file
    to the owner. The owner rebuilds the M2-PINS vector, checks the independently
-   fixed digests and expected STORE estimate of 772 and issues `ticket.hex`.
-3. Transfer only that synthetic ticket back. Use an atomic rename into place for
+   fixed digests and expected STORE estimate of 772, rejects a damaged proof
+   and wrong pin, verifies the original proof and issues `ticket.hex`.
+4. Transfer only that synthetic ticket back. Use an atomic rename into place for
    each input, with no trailing data. Each wait is bounded to 240 seconds.
    Both machines must have synchronized clocks. Keep the exchange private and
    discard the temporary files after the run.
