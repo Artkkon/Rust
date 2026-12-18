@@ -432,3 +432,6 @@ mod tests {
 
 #[cfg(test)]
 mod physical_lab;
+
+mod pool;
+pub(super) use pool::RelayPool;

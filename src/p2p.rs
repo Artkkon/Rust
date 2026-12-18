@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod relay_reservation;
-use relay_reservation::RelayReservation;
+use relay_reservation::RelayPool;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
@@ -536,16 +536,14 @@ pub async fn run_p2p_node(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local_peer_id = PeerId::from(keypair.public());
     let ws_port = listen_port + 1000;
-    let parsed_bootstrap: Option<Multiaddr> = bootstrap_addr
-        .as_ref().map(|addr| addr.parse::<Multiaddr>()).transpose()?;
-    let mut relay_reservation = if action == NodeAction::HostViaRelay {
-        let addr = parsed_bootstrap.as_ref().ok_or_else(|| {
-            std::io::Error::other("host-relay requires a pinned bootstrap address")
+    let (parsed_bootstrap, mut relay_reservation) = if action == NodeAction::HostViaRelay {
+        let config = bootstrap_addr.as_deref().ok_or_else(|| {
+            std::io::Error::other("host-relay requires pinned bootstrap address(es)")
         })?;
-        Some(RelayReservation::new(addr, local_peer_id, Instant::now())
-            .map_err(std::io::Error::other)?)
+        (None, Some(RelayPool::new(config, local_peer_id, Instant::now())
+            .map_err(std::io::Error::other)?))
     } else {
-        None
+        (bootstrap_addr.as_ref().map(|addr| addr.parse::<Multiaddr>()).transpose()?, None)
     };
 
     let mut host_offer_store = HostOfferStore::open_for_node(&listen_port.to_string()).map_err(std::io::Error::other)?;
