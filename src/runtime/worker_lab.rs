@@ -1,6 +1,12 @@
 //! Process lifetime experiment only. The child accepts no guest bytes or paths.
 //! A local review ticket cannot invoke it. No OS privilege isolation is implied.
-use super::{build_demo_wasm_app, execute_workload_in_sandbox};
+use super::{build_demo_wasm_app, execute_with_engine};
+#[cfg_attr(windows, path = "worker_lab/windows.rs")]
+#[cfg_attr(target_os = "linux", path = "worker_lab/linux.rs")]
+mod os;
+const MEMORY: usize = 512 * 1024 * 1024;
+const CPU_SECS: u64 = 3;
+const START: u8 = 0xA5;
 use crate::owner_file_access::private_test_dir;
 use std::{
     fs::{self, File},
@@ -19,9 +25,13 @@ const POLL: Duration = Duration::from_millis(5);
 #[ignore = "internal child of the fixed WASM process tests"]
 fn child() {
     let mode = std::env::var(MODE).unwrap();
+    // The trusted harness can start, but no fixture or compiler before admission.
+    let mut gate = [0];
+    std::io::stdin().read_exact(&mut gate).unwrap();
+    assert_eq!(gate, [START]);
     assert!(matches!(
         mode.as_str(),
-        "demo" | "before" | "after" | "failed" | "oversize"
+        "demo" | "before" | "after" | "failed" | "oversize" | "uncommitted" | "probe" | "busy"
     ));
     let live = File::create_new("live").unwrap();
     live.try_lock().unwrap();
@@ -32,7 +42,22 @@ fn child() {
     if mode == "before" {
         thread::sleep(Duration::from_secs(60));
     }
-    let bytes = execute_workload_in_sandbox(&build_demo_wasm_app(), "/worker", 1).unwrap();
+    if mode == "busy" {
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+    if mode == "probe" {
+        os::probe_memory();
+    }
+    // Keep the test engine's virtual reservation inside the process budget.
+    let mut config = wasmtime::Config::new();
+    config
+        .consume_fuel(true)
+        .memory_reservation(1024 * 1024)
+        .memory_reservation_for_growth(0);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let bytes = execute_with_engine(engine, &build_demo_wasm_app(), "/worker", 1).unwrap();
     let mut out = File::create_new("reply").unwrap();
     out.write_all(&bytes).unwrap();
     if mode == "oversize" {
@@ -44,6 +69,12 @@ fn child() {
         thread::sleep(Duration::from_secs(60));
     }
     assert_ne!(mode, "failed", "injected failure after output");
+    if mode != "uncommitted" {
+        File::create_new("completed")
+            .unwrap()
+            .write_all(&std::process::id().to_be_bytes())
+            .unwrap();
+    }
 }
 
 struct Running(Child);
@@ -77,6 +108,45 @@ enum Outcome {
     Failed,
 }
 
+fn command(root: &Path, mode: &str) -> io::Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args([
+        "--exact",
+        "runtime::worker_lab::child",
+        "--ignored",
+        "--nocapture",
+    ])
+    .current_dir(root)
+    .env_clear()
+    .env(MODE, mode)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    if let Some(system) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", system);
+    }
+    Ok(cmd)
+}
+
+fn start(mut cmd: Command) -> io::Result<(Running, os::Limits)> {
+    let limits = os::Limits::configure(&mut cmd)?;
+    let mut running = Running(cmd.spawn()?);
+    limits.attach(&running.0)?;
+    running.0.stdin.take().unwrap().write_all(&[START])?;
+    Ok((running, limits))
+}
+
+fn completed(root: &Path, pid: u32) -> io::Result<bool> {
+    let mut bytes = Vec::new();
+    match File::open(root.join("completed")) {
+        Ok(f) => f.take(5).read_to_end(&mut bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(bytes == pid.to_be_bytes())
+}
+
 fn supervise(
     root: &Path,
     mode: &str,
@@ -95,27 +165,11 @@ fn supervise(
             None
         }
     };
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args([
-        "--exact",
-        "runtime::worker_lab::child",
-        "--ignored",
-        "--nocapture",
-    ])
-    .current_dir(root)
-    .env_clear()
-    .env(MODE, mode)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    #[cfg(windows)]
-    if let Some(system) = std::env::var_os("SystemRoot") {
-        cmd.env("SystemRoot", system);
-    }
+    let cmd = command(root, mode)?;
     if let Some(reason) = interrupted() {
         return Ok(reason);
     }
-    let mut running = Running(cmd.spawn()?);
+    let (mut running, _limits) = start(cmd)?;
     let pid = running.0.id();
     loop {
         if let Some(reason) = interrupted() {
@@ -129,6 +183,11 @@ fn supervise(
             break;
         }
         thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+    // A killed job can report exit code zero on Windows. Require a final
+    // event from the trusted harness even when its reply looks complete.
+    if !completed(root, pid)? {
+        return Ok(Outcome::Failed);
     }
     // A test filter matching zero tests can also exit successfully.
     let mut reply = Vec::new();
@@ -152,7 +211,9 @@ fn supervise(
 fn fixed_guest_requires_complete_output_and_clean_exit() {
     for (mode, expected) in [
         ("demo", Outcome::Completed),
+        ("probe", Outcome::Completed),
         ("failed", Outcome::Failed),
+        ("uncommitted", Outcome::Failed),
         ("oversize", Outcome::Failed),
     ] {
         let dir = private_test_dir();
@@ -211,6 +272,84 @@ fn cancellation_discards_complete_but_uncommitted_output() {
     })
     .unwrap();
     assert_eq!(outcome, Outcome::Cancelled);
+    assert_lock_released(dir.path());
+    assert_eq!(fs::read(dir.path().join("reply")).unwrap(), RESPONSE);
+}
+
+fn wait_for_exit(running: &mut Running, limit: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = running.0.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "OS did not stop the worker");
+        thread::sleep(POLL);
+    }
+}
+
+#[test]
+fn closed_gate_cannot_start_guest() {
+    let dir = private_test_dir();
+    let mut cmd = command(dir.path(), "demo").unwrap();
+    let limits = os::Limits::configure(&mut cmd).unwrap();
+    let mut running = Running(cmd.spawn().unwrap());
+    limits.attach(&running.0).unwrap();
+    drop(running.0.stdin.take());
+    assert!(!wait_for_exit(&mut running, Duration::from_secs(10)).success());
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn os_stops_busy_worker_before_watchdog() {
+    let dir = private_test_dir();
+    let start_time = Instant::now();
+    let (mut running, _limits) = start(command(dir.path(), "busy").unwrap()).unwrap();
+    let status = wait_for_exit(&mut running, Duration::from_secs(30));
+    assert!(!status.success());
+    assert!(dir.path().join("ready").is_file());
+    assert!(start_time.elapsed() >= Duration::from_secs(CPU_SECS - 1));
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGKILL)
+    );
+    assert_lock_released(dir.path());
+    assert!(!dir.path().join("reply").try_exists().unwrap());
+}
+
+#[test]
+fn losing_supervisor_stops_live_worker() {
+    let dir = private_test_dir();
+    let root = dir.path().to_owned();
+    // Linux tracks the spawning thread. Windows tracks the last job handle.
+    // Return the child handle so the test can reap without triggering Running::drop.
+    let mut running = thread::spawn(move || {
+        let (mut running, _limits) = start(command(&root, "after").unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root.join("waiting").is_file() {
+            assert!(Instant::now() < deadline);
+            assert!(running.0.try_wait().unwrap().is_none());
+            thread::sleep(POLL);
+        }
+        let live = File::options()
+            .read(true)
+            .write(true)
+            .open(root.join("live"))
+            .unwrap();
+        assert!(matches!(live.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        assert!(running.0.try_wait().unwrap().is_none());
+        running
+    })
+    .join()
+    .unwrap();
+    let status = wait_for_exit(&mut running, Duration::from_secs(10));
+    eprintln!("supervisor loss: {status}");
+    assert!(!completed(dir.path(), running.0.id()).unwrap());
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGKILL)
+    );
     assert_lock_released(dir.path());
     assert_eq!(fs::read(dir.path().join("reply")).unwrap(), RESPONSE);
 }

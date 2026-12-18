@@ -59,7 +59,15 @@ pub fn execute_workload_in_sandbox(
     http_path: &str,
     memory_limit_mb: u32,
 ) -> Result<Vec<u8>, String> {
-    let engine = sandbox_engine()?;
+    execute_with_engine(sandbox_engine()?, wasm_bytes, http_path, memory_limit_mb)
+}
+
+fn execute_with_engine(
+    engine: Engine,
+    wasm_bytes: &[u8],
+    http_path: &str,
+    memory_limit_mb: u32,
+) -> Result<Vec<u8>, String> {
     let module = Module::new(&engine, wasm_bytes)
         .map_err(|e| format!("Invalid Wasm module bytecode: {}", e))?;
 
@@ -124,7 +132,7 @@ pub fn execute_workload_in_sandbox(
     Ok(output)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod worker_lab;
 
 #[cfg(test)]
