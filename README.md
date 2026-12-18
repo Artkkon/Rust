@@ -139,6 +139,13 @@ the network, the limits belong to this peer, or the host can satisfy the
 requested privacy profile. It does not open a node store, make a connection,
 sign, pay, reserve resources or execute code. Keep the report private.
 
+### Confirm a local review once
+
+The [local consent exercise](docs/local-review-consent.md) lets a test owner
+approve one review on Windows or Linux. A separate local receiver recomputes
+the report and consumes the approval in a private directory. This exercises
+signatures and replay rejection only. It grants no right to deploy.
+
 ## Running a node
 
 ```bash

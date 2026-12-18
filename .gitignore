@@ -98,3 +98,8 @@ repair-device-state.lock
 # Local DHAC lab state and exclusive writer marker
 state.dhac
 writer.lock
+
+# Offline approval exercise
+*.dhlc
+*.dhlc-used
+local-consent-policy.json

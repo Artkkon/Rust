@@ -55,6 +55,7 @@ pub(super) fn render(
     wasm_bytes: usize,
     manifest_hash: [u8; 32],
     wasm_hash: [u8; 32],
+    original: Option<([u8; 16], u64)>,
 ) -> Result<String, String> {
     let peer = peer
         .to_str()
@@ -77,6 +78,8 @@ pub(super) fn render(
         .map_err(|_| "Invalid system clock")?
         .as_secs();
     offer.validate_at(now)?;
+    let (review_id, reviewed) = original.unwrap_or_else(|| (rand::random(), now));
+    offer.validate_at(reviewed)?;
     let r = &manifest.resources;
     let terms = offer.store_terms(wasm_bytes, r.memory_mb, r.gpu_vram_mb);
     let total = terms
@@ -94,8 +97,8 @@ pub(super) fn render(
     let report = json!({
         "status": "local_review_only",
         "notice": "Unverified snapshot. No host admission, reservation, payment, authorization or execution.",
-        "review_id": hex::encode(rand::random::<[u8; 16]>()),
-        "reviewed_at_unix": now,
+        "review_id": hex::encode(review_id),
+        "reviewed_at_unix": reviewed,
         "manifest_sha256": hex::encode(manifest_hash),
         "wasm_sha256": hex::encode(wasm_hash),
         "manifest": manifest,

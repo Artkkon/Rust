@@ -1,0 +1,108 @@
+# One-time confirmation of a local placement review
+
+This is a Windows and Linux diagnostic for synthetic identities and test files.
+It has no RPC, payment, scheduling, key release, attestation or execution path.
+Use a disposable local owner in a trusted terminal. Keep recovery material out
+of scripts, arguments, logs, the receiver and the repository. Never use a real
+wallet or production recovery phrase for this exercise.
+
+## Owner
+
+1. Produce the [offline review](../README.md#review-one-hosts-terms-without-deployment)
+   with independent package pins and a selected peer. Save its stdout as
+   `review.json` in a private working area. Preserve the exact UTF-8 ASCII
+   JSON with LF line endings and no BOM. One final LF or CRLF is optional.
+   Non-ASCII reviews are outside this first terminal profile.
+2. Check both package digests, the declared network and storage policy, the host,
+   amount and expiry independently. The 32-byte workload identity below is a
+   separately provisioned cryptographic ID, distinct from the manifest's app
+   name. Use an epoch from 1 through 2147483647.
+3. In the owner terminal use an existing test descriptor and a new file in
+   a protected directory created with `dh-owner init-vault-directory`.
+
+```sh
+dh-owner approve-local-review DESCRIPTOR review.json OWNER_DIR/approval.dhlc \
+  --expect-fingerprint FINGERPRINT_32_HEX --workload-id WORKLOAD_64_HEX --epoch N
+```
+
+Read the displayed scope before entering the requested confirmation. The
+existing owner recovery prompt derives the workload authority locally for
+this operation. No global device enrollment or recovery data appears in the
+ticket. The workload key certifies a new, ephemeral signing key for exactly
+one review. That key signs the confirmation and is discarded. Its signature
+does not prove physical device identity or human presence to the receiver.
+The deadline is the earlier of offer expiry and 300 seconds after review
+creation. Repeating approval for the same review does not change its ID.
+
+## Local receiver
+
+In a **fixed private directory** under the receiver's control, provision
+`local-consent-policy.json` from independent trusted inputs. Keep it separate
+from the ticket and the owner vault. The operator must supply the actual target
+identity and the latest workload authority and epoch. Never accept these from
+the ticket sender alone. The following is a template, with illustrative times.
+Replace placeholders and the deadline before use.
+
+```json
+{
+  "active": true,
+  "workload_id": "WORKLOAD_64_HEX",
+  "authority": "PINNED_WORKLOAD_PUBLIC_KEY_64_HEX",
+  "epoch": 1,
+  "target_peer_id": "RECEIVER_PEER_ID",
+  "manifest_sha256": "MANIFEST_64_HEX",
+  "wasm_sha256": "MODULE_64_HEX",
+  "valid_until_unix": 1800000000
+}
+```
+
+Use a private file with owner-only permissions (Linux directory 0700,
+file 0600, Windows protected owner/SYSTEM ACL). Apply the same file protections
+to the ticket. The policy must be at most 4096 bytes of UTF-8 JSON without a BOM.
+An inactive, missing or expired policy blocks consumption. To withdraw trust,
+disable the policy or advance the trusted workload epoch and key before the
+next check. Serialize policy updates with verification. There is no online
+revocation, rollback protection or independent proof of policy freshness.
+
+Run the same package and offer checks as the original review with locally
+trusted inputs. Append the two final options shown below.
+
+```sh
+decentralhost check-manifest MANIFEST --limits LIMITS --wasm MODULE \
+  --expect-sha256 MANIFEST_HEX WASM_HEX --review-host RECEIVER_PEER_ID \
+  --offers SNAPSHOT --consume-local PRIVATE_TICKET --consent-store RECEIVER_DIR
+```
+
+The receiver checks actual package bytes and compatibility, then reconstructs
+the report using only its signed review ID and timestamp from the ticket.
+The signatures cover the SHA-256 of the entire rendered review, including the
+selected offer terms shown, package digests and peer. Use the same build on
+both sides. Changes to JSON rendering can invalidate tickets. The limits file
+is evaluated separately, and the offer snapshot cannot prove host availability.
+An independently verified local peer, actual current offer and current
+revocation state are still required before any network deployment design.
+
+The 222-byte DHLC v1 ticket contains a six-byte header, 16-byte review ID,
+eight-byte big-endian timestamp, 32-byte report digest, 32-byte one-use public
+key and two 64-byte Ed25519 signatures in separate local-only domains.
+The authority signature also binds the workload ID and epoch. Only after
+verification does the receiver exclusively publish a private marker keyed
+by workload and review ID. This is the single decision point for competing
+processes. Failure to publish is a refusal. Retain all markers across
+restarts. On an uncertain result inspect local state before proceeding.
+Restoring, deleting or replacing the directory defeats replay protection.
+This is local persistence, with no distributed agreement, guarantee after
+power loss or atomic coupling to a workload transaction.
+
+## Repeat the synthetic process test
+
+Build both binaries, set `DH_LOCAL_TEST_CLI` to the absolute path of the
+freshly built `rust` executable, then run the test below. It creates a disposable
+owner in memory, signs two tickets for one review and races two real verifier
+processes. It skips terminal input and never uses an existing identity.
+
+```sh
+cargo build --locked --offline --bin rust --bin dh-owner
+export DH_LOCAL_TEST_CLI="$PWD/target/debug/rust"
+cargo test --locked --offline --bin dh-owner owner_consent::tests -- --include-ignored
+```

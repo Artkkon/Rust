@@ -58,6 +58,7 @@ mod process_lock;
 mod node_shutdown;
 mod manifest;
 mod manifest_cli;
+mod local_consent;
 mod p2p;
 mod placement;
 mod replica_scheduler;

@@ -346,6 +346,11 @@ impl WorkloadAuthoritySigner {
         Ok(self.key.sign(&scope.transcript()?))
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn sign_local_review(&self, grant: &crate::local_consent::Grant) -> Signature {
+        self.key.sign(&grant.message(self.workload_id.as_bytes(), self.key_epoch))
+    }
+
     // Separate signature domain: a vault envelope signature is not a
     // workload RPC authorization, even though the scoped key is shared.
     pub(crate) fn sign_owner_envelope(&self, encoded: &[u8]) -> Signature {

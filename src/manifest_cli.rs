@@ -9,10 +9,12 @@ use std::io::Read;
 use std::path::Path;
 use wasmparser::{types::EntityType, ValType, Validator};
 
+#[cfg(any(windows, target_os = "linux"))]
+mod consume;
 mod review;
 
 pub(super) const USAGE: &str =
-    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm> [--expect-sha256 <manifest-hex> <wasm-hex> [--review-host <peer-id> --offers <snapshot.json>]]]";
+    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm> [--expect-sha256 <manifest-hex> <wasm-hex> [--review-host <peer-id> --offers <snapshot.json> [--consume-local <ticket> --consent-store <directory>]]]]";
 const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
@@ -53,6 +55,18 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
         }
         _ => return Err(USAGE.into()),
     };
+    #[cfg(any(windows, target_os = "linux"))]
+    let consume = match args.next() {
+        None => None,
+        Some(flag) if review.is_some() && flag == "--consume-local" => {
+            let ticket = args.next().ok_or(USAGE)?;
+            if args.next().as_deref() != Some(OsStr::new("--consent-store")) {
+                return Err(USAGE.into());
+            }
+            Some((ticket, args.next().ok_or(USAGE)?))
+        }
+        _ => return Err(USAGE.into()),
+    };
     if args.next().is_some() {
         return Err(USAGE.into());
     }
@@ -82,6 +96,13 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
         }
         check_http_module(&wasm, manifest.resources.memory_mb)?;
         if let Some((peer, snapshot)) = review {
+            #[cfg(any(windows, target_os = "linux"))]
+            let ticket = consume
+                .as_ref()
+                .map(|(file, _)| consume::load(Path::new(file)))
+                .transpose()?;
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let ticket: Option<crate::local_consent::Ticket> = None;
             let report = review::render(
                 &peer,
                 Path::new(&snapshot),
@@ -89,7 +110,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
                 wasm.len(),
                 manifest_hash,
                 wasm_hash,
+                ticket.as_ref().map(|t| (t.grant.id, t.grant.reviewed)),
             )?;
+            #[cfg(any(windows, target_os = "linux"))]
+            if let (Some(ticket), Some((_, store))) = (ticket, consume) {
+                consume::once(Path::new(&store), &ticket, &report)?;
+                println!("Local review consumed once. No deployment, payment or execution.");
+                return Ok(());
+            }
             println!("{report}");
             return Ok(());
         }
