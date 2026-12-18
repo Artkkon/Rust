@@ -5,16 +5,18 @@ struct SandboxState {
 }
 
 pub fn build_demo_wasm_app() -> Vec<u8> {
-    let wat = r#"
+    const PREFIX: &str = "DecentralHost Wasm Microservice (Sandbox OK) | Route: ";
+    let wat = format!(
+        r#"
     (module
       (memory (export "memory") 1)
-      (data (i32.const 1024) "DecentralHost Wasm Microservice (Sandbox OK) | Route: ")
+      (data (i32.const 1024) "{PREFIX}")
 
       (func (export "handle_http") (param $path_len i32) (result i64)
         (local $i i32)
         (local $prefix_len i32)
         (local $max_len i32)
-        (local.set $prefix_len (i32.const 53))
+        (local.set $prefix_len (i32.const {prefix_len}))
         (local.set $max_len (local.get $path_len))
         (if (i32.gt_u (local.get $max_len) (i32.const 512))
           (then (local.set $max_len (i32.const 512)))
@@ -25,7 +27,7 @@ pub fn build_demo_wasm_app() -> Vec<u8> {
           (loop $copy
             (br_if $done (i32.ge_u (local.get $i) (local.get $max_len)))
             (i32.store8
-              (i32.add (i32.const 1077) (local.get $i))
+              (i32.add (i32.add (i32.const 1024) (local.get $prefix_len)) (local.get $i))
               (i32.load8_u (local.get $i))
             )
             (local.set $i (i32.add (local.get $i) (i32.const 1)))
@@ -39,9 +41,11 @@ pub fn build_demo_wasm_app() -> Vec<u8> {
         )
       )
     )
-    "#;
+    "#,
+        prefix_len = PREFIX.len(),
+    );
 
-    wat::parse_str(wat).unwrap_or_else(|_| b"\0asm\x01\0\0\0".to_vec())
+    wat::parse_str(&wat).unwrap_or_else(|_| b"\0asm\x01\0\0\0".to_vec())
 }
 
 pub fn execute_workload_in_sandbox(
@@ -104,4 +108,19 @@ pub fn execute_workload_in_sandbox(
         .map_err(|e| format!("Wasm memory read error: {}", e))?;
 
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_http_module_executes_locally_and_returns_the_requested_route() {
+        let response = execute_workload_in_sandbox(&build_demo_wasm_app(), "/m2-check", 32)
+            .expect("demo HTTP module must run in the local sandbox");
+        assert_eq!(
+            response,
+            b"DecentralHost Wasm Microservice (Sandbox OK) | Route: /m2-check"
+        );
+    }
 }

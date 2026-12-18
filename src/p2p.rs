@@ -275,15 +275,16 @@ pub enum NodeAction {
 }
 
 impl NodeAction {
-    fn uses_demo_workload_key(&self) -> bool {
+    fn initiates_demo_placement(&self) -> bool {
         matches!(
             self,
-            Self::DemoDeployTestApp
-                | Self::DemoDeployBotWithDb
-                | Self::DemoDeployAiJob
-                | Self::DemoFindTestApp
-                | Self::DemoGatewayProxy
+            Self::DemoDeployTestApp | Self::DemoDeployBotWithDb | Self::DemoDeployAiJob
         )
+    }
+
+    fn uses_demo_workload_key(&self) -> bool {
+        self.initiates_demo_placement()
+            || matches!(self, Self::DemoFindTestApp | Self::DemoGatewayProxy)
     }
 
     fn accepts_demo_workloads(&self) -> bool {
@@ -424,37 +425,6 @@ fn current_capacity_snapshot() -> HostCapacitySnapshot {
         available_ram_mb: resources.available_ram_mb,
         available_disk_mb: resources.available_disk_mb,
         available_vram_mb: resources.gpu.map(|gpu| gpu.available_vram_mb),
-    }
-}
-
-fn spawn_background_worker_if_needed(workload: &SealedWorkload) {
-    let slot_short = &workload.blind_slot_id[..16];
-    match &workload.capabilities.execution_mode {
-        ExecutionMode::AlwaysOnWorker => {
-            println!(
-                "[HOST -> WORKER] Запущен фоновый процесс 24/7 (слот {}..., outbound_net: {}, реплик: {})",
-                slot_short, workload.capabilities.allow_outbound_net, workload.replication_factor
-            );
-        }
-        ExecutionMode::ScheduledCron { interval_secs } => {
-            println!(
-                "[HOST -> CRON] Зарегистрирована периодическая задача каждые {} сек (слот {}...)",
-                interval_secs, slot_short
-            );
-        }
-        ExecutionMode::AiInferenceJob { engine } => {
-            println!(
-                "[HOST -> GPU/AI] Запущен AI-инференс ({}, VRAM: {} МБ, слот {}...)",
-                engine, workload.capabilities.required_vram_mb, slot_short
-            );
-        }
-        ExecutionMode::OnDemandHttp => {}
-    }
-    if workload.capabilities.stateful_db {
-        println!(
-            "[HOST -> STATEFUL] Подключена реплицируемая зашифрованная БД (слот {}..., state_seq={})",
-            slot_short, workload.state_seq
-        );
     }
 }
 
@@ -613,7 +583,7 @@ pub async fn run_p2p_node(
     let mut pending_admission: HashMap<PeerId, (request_response::OutboundRequestId, tee::AttestationChallenge)> = HashMap::new();
     let mut admitted_peers: HashSet<PeerId> = HashSet::new();
     let mut attested_peers: HashSet<PeerId> = HashSet::new();
-    let mut pending_placement: Option<SealedWorkload> = None;
+    let mut pending_demo_placement: Option<SealedWorkload> = None;
     let mut placement_in_flight: Option<PeerId> = None;
     let mut placement_excluded_peers: HashSet<PeerId> = HashSet::new();
     let mut action_triggered = false;
@@ -696,8 +666,8 @@ pub async fn run_p2p_node(
                     );
                 }
                 remote_capacity.retain(|_, snapshot| snapshot.is_fresh_at(now_unix));
-                if placement_in_flight.is_none() {
-                    if let Some(workload) = pending_placement.as_ref() {
+                if action.initiates_demo_placement() && placement_in_flight.is_none() {
+                    if let Some(workload) = pending_demo_placement.as_ref() {
                         let remote_offers = host_offer_store.remote_offers();
                         let policy = protocol_policy_state.lock().unwrap().clone();
                         if let Some(target) = select_placement_peer(
@@ -712,11 +682,8 @@ pub async fn run_p2p_node(
                             now_unix,
                         ) {
                             println!("[PLACEMENT] Выбран хост {} по offer, capacity, admission, privacy и цене", target);
-                            let request = if action.uses_demo_workload_key() {
-                                HostRpcRequest::DemoDeploySealed(workload.clone())
-                            } else {
-                                HostRpcRequest::DeploySealed(workload.clone())
-                            };
+                            // The legacy queue has no owner-authorized production request.
+                            let request = HostRpcRequest::DemoDeploySealed(workload.clone());
                             swarm.behaviour_mut().rpc.send_request(&target, request);
                             placement_in_flight = Some(target);
                         }
@@ -975,14 +942,7 @@ pub async fn run_p2p_node(
                             );
                         }
 
-                        if !action_triggered
-                            && matches!(
-                                action,
-                                NodeAction::DemoDeployTestApp
-                                    | NodeAction::DemoDeployBotWithDb
-                                    | NodeAction::DemoDeployAiJob
-                            )
-                        {
+                        if !action_triggered && action.initiates_demo_placement() {
                             action_triggered = true;
                             let demo_key = require_demo_workload_key(demo_workload_key.as_ref())?;
                             let secret_app_code = build_demo_wasm_app();
@@ -1036,7 +996,7 @@ pub async fn run_p2p_node(
                                 sealed.replication_factor,
                                 &sealed.blind_slot_id[..16]
                             );
-                            pending_placement = Some(sealed);
+                            pending_demo_placement = Some(sealed);
                             println!("[PLACEMENT] Workload поставлен в очередь: ожидаем актуальные HostOffer, capacity и admission от кандидатов");
                         }
                     }
@@ -1271,7 +1231,7 @@ pub async fn run_p2p_node(
                                     Ok(path) => {
                                         let dht_key = RecordKey::new(&workload_dht_record_key(&workload, namespace));
                                         let _ = swarm.behaviour_mut().kademlia.start_providing(dht_key);
-                                        spawn_background_worker_if_needed(&workload);
+                                        println!("[DEMO HOST] Сохранён зашифрованный пакет. Исполнение на хосте не запускалось.");
 
                                         let offer_snapshot = host_offer_store.local_offer();
                                         let protocol_snapshot = protocol_policy_state.lock().unwrap().clone();
@@ -1511,9 +1471,12 @@ pub async fn run_p2p_node(
                             HostRpcResponse::Deployed { blind_slot_id, stored_bytes, receipt } => {
                                 if placement_in_flight.as_ref() == Some(&peer) {
                                     placement_in_flight = None;
-                                    pending_placement = None;
+                                    pending_demo_placement = None;
                                     placement_excluded_peers.clear();
-                                    println!("[PLACEMENT] Workload {}... размещён на {} ({} байт, стоимость {})", &blind_slot_id[..blind_slot_id.len().min(16)], peer, stored_bytes, receipt.billing.total_cost);
+                                    println!(
+                                        "[DEMO PLACEMENT] Узел {} сообщил о сохранении слота {:.16} ({} байт, стоимость {}). Запуск не подтверждён.",
+                                        peer, blind_slot_id, stored_bytes, receipt.billing.total_cost
+                                    );
                                 }
                             }
                             HostRpcResponse::WorkloadData {
@@ -1540,9 +1503,6 @@ pub async fn run_p2p_node(
                                 match demo_key.unseal(&sealed) {
                                     Ok(wasm_bundle) if !gateway_bound => {
                                         gateway_bound = true;
-                                        println!(
-                                            "[GATEWAY] Публичный HTTP-шлюз workload слушает 0.0.0.0:8080; management routes disabled"
-                                        );
                                         tokio::spawn(async move {
                                             let listener = match tokio::net::TcpListener::bind("0.0.0.0:8080").await {
                                                 Ok(listener) => listener,
@@ -1551,6 +1511,7 @@ pub async fn run_p2p_node(
                                                     return;
                                                 }
                                             };
+                                            println!("[DEMO GATEWAY] HTTP-шлюз слушает 0.0.0.0:8080. WASM выполняется локально на шлюзе при запросе.");
                                             loop {
                                                 match listener.accept().await {
                                                     Ok((mut stream, _)) => {
@@ -1778,6 +1739,26 @@ mod privacy_placement_tests {
         assert!(retry.take_attempt(now, false).is_none());
         assert!(retry.take_attempt(now + Duration::from_secs(2), false).is_some());
         assert_eq!(retry.delay, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn only_demo_deploy_commands_initiate_legacy_placement() {
+        for action in [
+            NodeAction::DemoDeployTestApp,
+            NodeAction::DemoDeployBotWithDb,
+            NodeAction::DemoDeployAiJob,
+        ] {
+            assert!(action.initiates_demo_placement());
+            assert!(action.uses_demo_workload_key());
+        }
+        for action in [
+            NodeAction::ListenOnly,
+            NodeAction::HostViaRelay,
+            NodeAction::DemoFindTestApp,
+            NodeAction::DemoGatewayProxy,
+        ] {
+            assert!(!action.initiates_demo_placement());
+        }
     }
 
     #[test]
