@@ -323,3 +323,154 @@ fn rejects_missing_text_oversized_and_mismatched_packages() {
         assert_rejected(check_wasm(dir), "inbound TCP");
     }
 }
+
+mod placement_review {
+    use super::*;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn snapshot(peer: &str) -> Value {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let offer = json!({
+            "offer_version": 7,
+            "issued_at_unix": now,
+            "expires_at_unix": now+3600,
+            "price_per_mb_storage": 10,
+            "price_per_mb_bandwidth": 5,
+            "price_per_mb_ram": 20,
+            "price_per_mb_vram": 150,
+            "price_per_gpu_second": 50,
+            "privacy_capabilities": ["confidential"],
+            "workload_capabilities": ["wasm"]
+        });
+        let mut local = offer.clone();
+        local["price_per_mb_storage"] = 999.into();
+        json!({"schema_version":1,"local_offer":local,"remote_offers":{(peer):offer}})
+    }
+
+    fn review(dir: &Path, peer: &str, data: &str) -> Output {
+        let wasm = wat::parse_str(HTTP).unwrap();
+        std::fs::write(dir.join("app.wasm"), &wasm).unwrap();
+        let file = dir.join("offers.json");
+        std::fs::write(&file, data).unwrap();
+        let manifest = std::fs::read(dir.join("workload.json")).unwrap();
+        let output = check_with_args(
+            dir,
+            &[
+                "--expect-sha256",
+                &hex::encode(Sha256::digest(manifest)),
+                &hex::encode(Sha256::digest(&wasm)),
+                "--review-host",
+                peer,
+                "--offers",
+                "offers.json",
+            ],
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), data);
+        assert_eq!(dir.read_dir().unwrap().count(), 4);
+        output
+    }
+
+    #[test]
+    fn only_selected_remote_terms_are_shown_without_claiming_admission() {
+        let temp = package_dir();
+        let dir = temp.path();
+        let peer = libp2p::PeerId::random().to_string();
+        let other = libp2p::PeerId::random().to_string();
+        let mut data = snapshot(&peer);
+        data["remote_offers"][&other] = data["local_offer"].clone();
+        std::fs::write(
+            dir.join("workload.json"),
+            MANIFEST.replace("standard", "confidential"),
+        )
+        .unwrap();
+        let render = || {
+            let out = review(dir, &peer, &data.to_string());
+            assert!(out.status.success(), "{:?}", out.stderr);
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(&other));
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let report = render();
+        assert_eq!(report["status"], "local_review_only");
+        assert_eq!(report["manifest"]["privacy"], "confidential");
+        assert_eq!(report["attestation"], "not_checked");
+        assert_eq!(report["limits_binding_to_peer"], "unverified");
+        assert_eq!(report["target_peer_id"], peer);
+        assert_eq!(report["offer_version"], "7");
+        assert_eq!(report["store_estimate"]["storage"]["subtotal"], "10");
+        assert_eq!(report["store_estimate"]["ram"]["subtotal"], "5120");
+        assert_eq!(report["store_estimate"]["total"], "5130");
+        assert_ne!(report["review_id"], render()["review_id"]);
+    }
+
+    #[test]
+    fn rejects_missing_invalid_expired_and_ambiguous_offers() {
+        let temp = package_dir();
+        let peer = libp2p::PeerId::random().to_string();
+        let data = snapshot(&peer);
+        let run = |who: &str, body: &str| review(temp.path(), who, body);
+        assert_rejected(run("bad", &data.to_string()), "PeerId");
+        assert_rejected(
+            run(&libp2p::PeerId::random().to_string(), &data.to_string()),
+            "no remote offer",
+        );
+        let entry = format!("\"{peer}\":{}", data["remote_offers"][&peer]);
+        let duplicate = data
+            .to_string()
+            .replace(&entry, &format!("{entry},{entry}"));
+        assert_rejected(run(&peer, &duplicate), "ambiguous");
+        let mut invalid = data.clone();
+        invalid["schema_version"] = 2.into();
+        assert_rejected(run(&peer, &invalid.to_string()), "version");
+        let mut expired = data.clone();
+        let now = expired["remote_offers"][&peer]["issued_at_unix"]
+            .as_u64()
+            .unwrap();
+        expired["remote_offers"][&peer]["issued_at_unix"] = (now - 60).into();
+        expired["remote_offers"][&peer]["expires_at_unix"] = now.into();
+        assert_rejected(run(&peer, &expired.to_string()), "offer_expired");
+        assert_rejected(run(&peer, &" ".repeat(8 * 1024 * 1024 + 1)), "8 MiB");
+        for (field, value, reason) in [
+            ("issued_at_unix", now + 3600, "offer_issued_in_future"),
+            ("offer_version", 0, "invalid_offer_version"),
+            ("price_per_mb_ram", u64::MAX, "exceeds u64"),
+            ("price_per_mb_storage", u64::MAX, "exceeds u64"),
+        ] {
+            let mut bad = data.clone();
+            bad["remote_offers"][&peer][field] = value.into();
+            assert_rejected(run(&peer, &bad.to_string()), reason);
+        }
+    }
+
+    #[test]
+    fn review_requires_both_package_pins_and_snapshot_path() {
+        let temp = package_dir();
+        let check = |args: &[&str]| check_with_args(temp.path(), args);
+        assert_rejected(
+            check(&["--review-host", "peer", "--offers", "offers.json"]),
+            "Usage:",
+        );
+        let pin = "0".repeat(64);
+        assert_rejected(
+            check(&["--expect-sha256", &pin, &pin, "--review-host", "peer"]),
+            "Usage:",
+        );
+        std::fs::write(temp.path().join("app.wasm"), wat::parse_str(HTTP).unwrap()).unwrap();
+        assert_rejected(
+            check(&[
+                "--expect-sha256",
+                &pin,
+                &pin,
+                "--review-host",
+                "peer",
+                "--offers",
+                "missing.json",
+            ]),
+            "Manifest SHA256 mismatch",
+        );
+    }
+}

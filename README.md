@@ -110,6 +110,35 @@ A mismatch or failed static check returns a nonzero exit code with a reason
 on stderr and no success output. The limits file is validated separately and
 is outside this pair of fingerprints.
 
+### Review one host's terms without deployment
+
+Use a private copy of a node's version 1 `host-offers.json` catalogue (up to
+8 MiB). Select the intended publisher's libp2p PeerId independently. For
+example, after setting the four shell variables and providing the files:
+
+```sh
+cargo run --locked -- check-manifest examples/manifests/web.json \
+  --limits examples/manifests/host-limits.json --wasm app.wasm \
+  --expect-sha256 "$MANIFEST_HEX" "$WASM_HEX" \
+  --review-host "$PEER_ID" --offers "$OFFERS_FILE"
+```
+
+The command checks both pins, the package and the selected remote offer's
+version and validity window. It never substitutes the local offer or another
+host. A successful review writes one JSON object with a fresh review ID, both
+digests, the parsed manifest, target, offer version, Unix timestamps in seconds,
+and an itemized STORE estimate. Prices and the offer version are decimal
+strings to preserve large integers. Invalid input or an overflowing estimate
+fails without printing a review.
+
+The estimate applies the prototype STORE rates to the raw module size
+(whole MiB rounded down, minimum one) and requested RAM and VRAM. It excludes
+execution time, transfer charges and packaging overhead. Treat the snapshot
+as unverified. The command cannot establish that the offer is current on
+the network, the limits belong to this peer, or the host can satisfy the
+requested privacy profile. It does not open a node store, make a connection,
+sign, pay, reserve resources or execute code. Keep the report private.
+
 ## Running a node
 
 ```bash

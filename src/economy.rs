@@ -86,6 +86,20 @@ impl HostOffer {
         Ok(())
     }
 
+    // Quantities and unit prices for the existing STORE operation. A local
+    // review can check the arithmetic without inventing a protocol fee policy.
+    pub(crate) fn store_terms(&self, bytes: usize, ram_mb: u32, vram_mb: u32) -> [(u64, u64); 3] {
+        [
+            (Self::billable_mb(bytes), self.price_per_mb_storage),
+            (u64::from(ram_mb), self.price_per_mb_ram),
+            (u64::from(vram_mb), self.price_per_mb_vram),
+        ]
+    }
+
+    fn billable_mb(bytes: usize) -> u64 {
+        ((bytes as u64) / (1024 * 1024)).max(1)
+    }
+
     pub fn calculate_split(
         &self,
         protocol: &ProtocolEconomicPolicy,
@@ -94,17 +108,15 @@ impl HostOffer {
         ram_mb: u32,
         vram_mb: u32,
     ) -> BillingSplit {
-        let size_mb = ((bytes as u64) / (1024 * 1024)).max(1);
         let base_cost = match operation {
-            "STORE" => {
-                size_mb * self.price_per_mb_storage
-                    + (ram_mb as u64) * self.price_per_mb_ram
-                    + (vram_mb as u64) * self.price_per_mb_vram
-            }
+            "STORE" => self.store_terms(bytes, ram_mb, vram_mb)
+                .into_iter()
+                .map(|(quantity, price)| quantity * price)
+                .sum(),
             "GPU_INFERENCE" => {
                 (vram_mb as u64) * self.price_per_mb_vram + self.price_per_gpu_second
             }
-            _ => size_mb * self.price_per_mb_bandwidth,
+            _ => Self::billable_mb(bytes) * self.price_per_mb_bandwidth,
         };
         let protocol_fee = (base_cost * (protocol.protocol_fee_bps as u64)) / 10_000;
         let host_payout = base_cost.saturating_sub(protocol_fee);

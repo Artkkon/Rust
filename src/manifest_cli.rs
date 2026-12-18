@@ -9,8 +9,10 @@ use std::io::Read;
 use std::path::Path;
 use wasmparser::{types::EntityType, ValType, Validator};
 
+mod review;
+
 pub(super) const USAGE: &str =
-    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm> [--expect-sha256 <manifest-hex> <wasm-hex>]]";
+    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm> [--expect-sha256 <manifest-hex> <wasm-hex> [--review-host <peer-id> --offers <snapshot.json>]]]";
 const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
@@ -38,6 +40,17 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
             parse_sha256(args.next().ok_or(USAGE)?)?,
             parse_sha256(args.next().ok_or(USAGE)?)?,
         )),
+        _ => return Err(USAGE.into()),
+    };
+    let review = match args.next() {
+        None => None,
+        Some(flag) if expected.is_some() && flag == "--review-host" => {
+            let peer = args.next().ok_or(USAGE)?;
+            if args.next().as_deref() != Some(OsStr::new("--offers")) {
+                return Err(USAGE.into());
+            }
+            Some((peer, args.next().ok_or(USAGE)?))
+        }
         _ => return Err(USAGE.into()),
     };
     if args.next().is_some() {
@@ -68,6 +81,18 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
             }
         }
         check_http_module(&wasm, manifest.resources.memory_mb)?;
+        if let Some((peer, snapshot)) = review {
+            let report = review::render(
+                &peer,
+                Path::new(&snapshot),
+                &manifest,
+                wasm.len(),
+                manifest_hash,
+                wasm_hash,
+            )?;
+            println!("{report}");
+            return Ok(());
+        }
         if expected.is_some() {
             println!("Both SHA256 fingerprints match the supplied values.");
         }

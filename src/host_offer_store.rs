@@ -5,9 +5,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: u32 = 1;
-const MAX_STORE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_REMOTE_PUBLISHERS: usize = 4096;
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const MAX_STORE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_REMOTE_PUBLISHERS: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedState {
