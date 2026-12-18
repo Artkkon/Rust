@@ -9,7 +9,9 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 
-const USAGE: &str = "dh-owner approve-local-review DESCRIPTOR REVIEW OUTPUT --expect-fingerprint HEX --workload-id HEX --epoch N";
+mod peer;
+
+const LOCAL_USAGE: &str = "dh-owner approve-local-review DESCRIPTOR REVIEW OUTPUT --expect-fingerprint HEX --workload-id HEX --epoch N";
 
 fn issue(
     authority: &WorkloadAuthoritySigner,
@@ -108,21 +110,34 @@ fn check_report(text: &str, at: u64) -> Result<([u8; 16], u64, u64), &'static st
     Ok((id, reviewed, deadline))
 }
 
-pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
-    let descriptor = args.next().ok_or(USAGE)?;
-    let input = args.next().ok_or(USAGE)?;
-    let output = args.next().ok_or(USAGE)?;
+pub(super) fn run(
+    mut args: impl Iterator<Item = OsString>,
+    require_peer: bool,
+) -> Result<(), &'static str> {
+    let usage = if require_peer {
+        "dh-owner approve-peer-review DESCRIPTOR REVIEW OUTPUT --expect-fingerprint HEX --workload-id HEX --epoch N --expect-peer PEER --peer-proof SIGNATURE_HEX"
+    } else {
+        LOCAL_USAGE
+    };
+    let descriptor = args.next().ok_or(usage)?;
+    let input = args.next().ok_or(usage)?;
+    let output = args.next().ok_or(usage)?;
     let mut option = |name: &str| {
         if args.next().as_deref() != Some(std::ffi::OsStr::new(name)) {
-            return Err(USAGE);
+            return Err(usage);
         }
-        args.next().and_then(|s| s.into_string().ok()).ok_or(USAGE)
+        args.next().and_then(|s| s.into_string().ok()).ok_or(usage)
     };
     let fingerprint = fixed(&option("--expect-fingerprint")?)?;
     let workload = fixed(&option("--workload-id")?)?;
-    let epoch = option("--epoch")?.parse::<u32>().map_err(|_| USAGE)?;
+    let epoch = option("--epoch")?.parse::<u32>().map_err(|_| usage)?;
+    let proof = if require_peer {
+        Some((option("--expect-peer")?, option("--peer-proof")?))
+    } else {
+        None
+    };
     if args.next().is_some() || !(1..=0x7fff_ffff).contains(&epoch) {
-        return Err(USAGE);
+        return Err(usage);
     }
     if !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal()
@@ -143,6 +158,9 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
     let (id, reviewed, deadline) = check_report(text, now()?)?;
     // Do not display arbitrary strings from the input before a secret prompt.
     let v: serde_json::Value = serde_json::from_str(text).map_err(|_| "invalid review")?;
+    if let Some((pin, signature)) = &proof {
+        peer::verify(&v, pin, signature, now()?)?;
+    }
     let m = &v["manifest"];
     let r = &m["resources"];
     println!("Check independently. Snapshot, limits and attestation are unverified.");
@@ -167,10 +185,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
     );
     println!("LOCAL TEST ONLY. No deployment or payment. Workload {} epoch {epoch}. Expires at Unix {deadline}.",hex::encode(workload));
     if let Some(c) = v.get("receiver_challenge") {
-        println!(
-            "Receiver challenge {}. Verify separately. Receiver identity unverified.",
-            c["nonce"]
-        );
+        println!("Receiver challenge {}", c["nonce"]);
+        if proof.is_some() {
+            println!("Challenge signature verified against the supplied PeerId. Check the pin independently.");
+        } else {
+            println!(
+                "Receiver identity unverified. Use approve-peer-review for a pinned receiver."
+            );
+        }
     } else {
         println!("Legacy review without a receiver challenge.");
     }

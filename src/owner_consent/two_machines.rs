@@ -90,22 +90,27 @@ fn cli(dir: &Path, peer: &str, file: &str) -> Command {
 }
 
 #[test]
-#[ignore = "manual M2-CHALLENGE owner on a separate machine"]
+#[ignore = "manual M2-PEER owner on a separate machine"]
 fn synthetic_owner() {
     let dir = private_test_dir();
     package(dir.path());
+    // Pin before releasing the authority, so the receiver cannot issue first.
+    let peer = receive("peer.txt")
+        .parse::<libp2p::PeerId>()
+        .unwrap()
+        .to_string();
     let authority = signer();
     publish("authority.hex", &hex::encode(authority.public_key()));
     // Receiver sends this only after installing its own policy.
     let target = receive("target.txt");
-    let (peer, issued) = target.split_once(' ').unwrap();
-    let (issued, challenge) = issued.split_once(' ').unwrap();
+    let (issued, body) = target.split_once(' ').unwrap();
+    let (challenge, proof) = body.split_once(' ').unwrap();
     publish_new_private(
         &dir.path().join("request.json"),
         &hex::decode(challenge).unwrap(),
     )
     .unwrap();
-    let peer = peer.parse::<libp2p::PeerId>().unwrap().to_string();
+
     offers(
         dir.path(),
         "offers.json",
@@ -123,20 +128,40 @@ fn synthetic_owner() {
     let v: serde_json::Value = serde_json::from_str(report).unwrap();
     assert_eq!(v["target_peer_id"], peer);
     assert_eq!(v["store_estimate"]["total"], "772");
+    let at = now().unwrap();
+    let mut damaged = fixed::<64>(proof).unwrap();
+    damaged[0] ^= 1;
+    assert_eq!(
+        super::peer::verify(&v, &peer, &hex::encode(damaged), at),
+        Err("invalid receiver proof")
+    );
+    println!("PASS bad-proof");
+    let wrong = libp2p::identity::Keypair::generate_ed25519()
+        .public()
+        .to_peer_id()
+        .to_string();
+    assert_eq!(
+        super::peer::verify(&v, &wrong, proof, at),
+        Err("receiver differs from independent peer pin")
+    );
+    println!("PASS wrong-pin");
+    super::peer::verify(&v, &peer, proof, at).unwrap();
+    println!("PASS pinned-proof");
     let ticket = issue(&authority, id, reviewed, report.as_bytes());
     publish("ticket.hex", &hex::encode(ticket.encode()));
 }
 
 #[test]
-#[ignore = "manual M2-CHALLENGE verifier on a separate machine"]
+#[ignore = "manual M2-PEER verifier on a separate machine"]
 fn synthetic_receiver() {
     let dir = private_test_dir();
     let root = dir.path();
     package(root);
-    let authority = receive("authority.hex");
-    let pin = fixed::<32>(&authority).unwrap();
     let receiver = libp2p::identity::Keypair::generate_ed25519();
     let peer = receiver.public().to_peer_id().to_string();
+    publish("peer.txt", &peer);
+    let authority = receive("authority.hex");
+    let pin = fixed::<32>(&authority).unwrap();
     let other = libp2p::PeerId::random().to_string();
     let at = now().unwrap();
     offers(root, "offers.json", &[&peer, &other], at, 4);
@@ -160,9 +185,14 @@ fn synthetic_receiver() {
     let nonce = fake["nonce"].as_str().unwrap().to_owned();
     fake["nonce"] = json!("ab".repeat(32));
     publish_new_private(&root.join("fake.json"), fake.to_string().as_bytes()).unwrap();
+    // Only the synthetic receiver signs its own locally generated challenge.
+    let challenge = serde_json::from_slice(&out.stdout).unwrap();
+    let proof = receiver
+        .sign(&super::peer::message(&challenge).unwrap())
+        .unwrap();
     publish(
         "target.txt",
-        &format!("{peer} {at} {}", hex::encode(out.stdout)),
+        &format!("{at} {} {}", hex::encode(out.stdout), hex::encode(proof)),
     );
     let mut bytes = hex::decode(receive("ticket.hex")).unwrap();
     let ticket = Ticket::decode(&bytes).unwrap();

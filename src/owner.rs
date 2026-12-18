@@ -178,7 +178,7 @@ fn protect_process() -> Result<(), &'static str> {
 
 fn run() -> Result<(), &'static str> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: dh-owner approve-local-review (Windows/Linux) or dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, seal-owner-payload, open-owner-payload, prepare-key-rotation, verify-prepared-rotation, stage-rotation-data, sign-rotation-inventory, verify-rotation-inventory, select-key-rotation, verify-rotation-decision, request-replica-readiness, verify-replica-readiness, replica-readiness-status, collect-replica-readiness and verify-readiness-aggregate; Windows/Linux device custody: enroll-device <descriptor> <new-private-file> --expect-fingerprint <32 hex>, verify-device <descriptor> <private-file> --expect-fingerprint <32 hex> --expect-device-key <64 hex>";
+    let usage = "usage: dh-owner approve-local-review or approve-peer-review (Windows/Linux) or dh-owner generate-identity <file> <tenant-slot> or dh-owner create-identity <file> <tenant-slot> or dh-owner verify-descriptor <file> [--expect-fingerprint <hex>] or dh-owner verify-recovery <file> --expect-fingerprint <hex>; workload key commands: init-vault-directory <new-directory>, create-workload-key, verify-workload-key, register-workload-key, verify-registered-key, seal-owner-payload, open-owner-payload, prepare-key-rotation, verify-prepared-rotation, stage-rotation-data, sign-rotation-inventory, verify-rotation-inventory, select-key-rotation, verify-rotation-decision, request-replica-readiness, verify-replica-readiness, replica-readiness-status, collect-replica-readiness and verify-readiness-aggregate; Windows/Linux device custody: enroll-device <descriptor> <new-private-file> --expect-fingerprint <32 hex>, verify-device <descriptor> <private-file> --expect-fingerprint <32 hex> --expect-device-key <64 hex>";
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("create-identity") => {
             let path = args.next().ok_or(usage)?;
@@ -208,7 +208,9 @@ fn run() -> Result<(), &'static str> {
             return Ok(());
         }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("approve-local-review") => return owner_consent::run(args),
+        Some(command @ ("approve-local-review" | "approve-peer-review")) => {
+            return owner_consent::run(args, command == "approve-peer-review");
+        }
         Some(command @ ("enroll-device" | "verify-device")) => {
             #[cfg(any(windows, target_os = "linux"))]
             return owner_device::run(args, command == "enroll-device");
