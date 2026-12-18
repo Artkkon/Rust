@@ -194,3 +194,6 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod two_machines;

@@ -7,7 +7,7 @@ use crate::{
 use serde_json::json;
 use std::process::Command;
 
-fn signer() -> WorkloadAuthoritySigner {
+pub(super) fn signer() -> WorkloadAuthoritySigner {
     let phrase = RecoveryPhrase::generate().unwrap();
     let pass = RecoveryPassphrase::empty();
     let descriptor = TenantRecoveryBundleV2::create(&phrase, &pass, 0).unwrap();

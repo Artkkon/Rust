@@ -106,3 +106,40 @@ cargo build --locked --offline --bin rust --bin dh-owner
 export DH_LOCAL_TEST_CLI="$PWD/target/debug/rust"
 cargo test --locked --offline --bin dh-owner owner_consent::tests -- --include-ignored
 ```
+
+## Two-machine synthetic exercise
+
+Use two separate checkouts of the same revision. On each machine, build the
+`rust` executable and the `dh-owner` test binary before starting the timed
+exchange. Set `DH_LOCAL_TEST_CLI` to the absolute path of that local executable
+and `DH_SYNTHETIC_EXCHANGE` to a new empty absolute private directory unique
+to that machine. Use no production files or credentials. These manual tests
+are compiled only for tests and simulate owner confirmation in memory.
+
+```sh
+cargo build --locked --offline --bin rust
+cargo test --locked --offline --bin dh-owner --no-run
+# Owner computer
+cargo test --locked --offline --bin dh-owner owner_consent::two_machines::synthetic_owner -- --exact --ignored --nocapture
+# Receiver computer
+cargo test --locked --offline --bin dh-owner owner_consent::two_machines::synthetic_receiver -- --exact --ignored --nocapture
+```
+
+1. Install the owner's synthetic public `authority.hex` separately on the receiver
+   before any ticket is created. Authenticate this transfer independently of
+   ticket contents. The fixture cannot establish trust in the transfer operator.
+2. The receiver generates an ephemeral libp2p identity, writes its local policy
+   and publishes `target.txt` with its PeerId and offer time. Copy this file
+   to the owner. The owner rebuilds the M2-PINS vector, checks the independently
+   fixed digests and expected STORE estimate of 772 and issues `ticket.hex`.
+3. Transfer only that synthetic ticket back. Use an atomic rename into place for
+   each input, with no trailing data. Each wait is bounded to 240 seconds.
+   Both machines must have synchronized clocks. Keep the exchange private and
+   discard the temporary files after the run.
+
+The receiver starts five CLI processes using a single temporary decision
+directory. Expected marker counts are 0, 0, 0, 1, 1 for another peer with an
+otherwise matching offer, changed price, damaged signature, original ticket
+and replay. The successful marker must contain the signed digest. This is a
+managed file exchange, with no service identity attestation, authenticated
+transport protocol, automatic revocation feed, or remote workload execution.

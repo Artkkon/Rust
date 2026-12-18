@@ -1,0 +1,226 @@
+//! Manual two-computer exercise. Only synthetic public values and a single
+//! test ticket cross the boundary. Never point either side at real state.
+use super::{check_report, fixed, issue, now, tests::signer, Ticket};
+use crate::owner_file_access::{private_test_dir, publish_new_private};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const MANIFEST: &str = "7b75dccb4a9ae2dfe1f8b88d184c55084c4abb32c9461635cc2c4f62d9d0b474";
+const MODULE: &str = "9703c5df5265fbcbc4f30ce8b208e754ec90f5b6ba1404fc8ceb78292812fd70";
+const WASM: &str = "0061736D0100000001060160017F017E030201000503010001071802066D656D6F727902000B68616E646C655F6874747000000A0601040042000B";
+
+fn exchange() -> PathBuf {
+    let dir = PathBuf::from(std::env::var_os("DH_SYNTHETIC_EXCHANGE").unwrap());
+    assert!(dir.is_absolute() && dir.is_dir());
+    dir
+}
+
+fn publish(name: &str, data: &str) {
+    let mut out = std::fs::File::create_new(exchange().join(name)).unwrap();
+    out.write_all(data.as_bytes()).unwrap();
+    out.sync_all().unwrap();
+    println!("ready: {name}");
+}
+
+fn receive(name: &str) -> String {
+    let file = exchange().join(name);
+    let start = Instant::now();
+    loop {
+        if let Ok(meta) = file.symlink_metadata() {
+            assert!(meta.is_file() && meta.len() <= 1024);
+            return std::fs::read_to_string(&file).unwrap().trim().to_owned();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(240),
+            "exchange timeout for {name}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn package(dir: &Path) {
+    // M2-PINS vector. Normalize this test fixture only, never user input.
+    let web = include_str!("../../examples/manifests/web.json").replace("\r\n", "\n");
+    let wasm = hex::decode(WASM).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(web.as_bytes())), MANIFEST);
+    assert_eq!(hex::encode(Sha256::digest(&wasm)), MODULE);
+    publish_new_private(&dir.join("web.json"), web.as_bytes()).unwrap();
+    publish_new_private(&dir.join("app.wasm"), &wasm).unwrap();
+    publish_new_private(
+        &dir.join("limits.json"),
+        include_bytes!("../../examples/manifests/host-limits.json"),
+    )
+    .unwrap();
+}
+
+fn offers(dir: &Path, file: &str, peers: &[&str], at: u64, storage: u64) {
+    let offer = json!({"offer_version":23,"issued_at_unix":at,"expires_at_unix":at+1800,
+        "price_per_mb_storage":storage,"price_per_mb_bandwidth":0,"price_per_mb_ram":3,
+        "price_per_mb_vram":2,"price_per_gpu_second":0,"workload_capabilities":[],"privacy_capabilities":[]});
+    let mut snapshot = json!({"schema_version":1,"local_offer":offer,"remote_offers":{}});
+    for p in peers {
+        snapshot["remote_offers"][*p] = offer.clone();
+    }
+    publish_new_private(&dir.join(file), snapshot.to_string().as_bytes()).unwrap();
+}
+
+fn cli(dir: &Path, peer: &str, file: &str) -> Command {
+    let mut c = Command::new(std::env::var_os("DH_LOCAL_TEST_CLI").unwrap());
+    c.current_dir(dir).args([
+        "check-manifest",
+        "web.json",
+        "--limits",
+        "limits.json",
+        "--wasm",
+        "app.wasm",
+        "--expect-sha256",
+        MANIFEST,
+        MODULE,
+        "--review-host",
+        peer,
+        "--offers",
+        file,
+    ]);
+    c
+}
+
+#[test]
+#[ignore = "manual M2-RECEIVER owner on a separate machine"]
+fn synthetic_owner() {
+    let dir = private_test_dir();
+    package(dir.path());
+    let authority = signer();
+    publish("authority.hex", &hex::encode(authority.public_key()));
+    // Receiver sends this only after installing its own policy.
+    let target = receive("target.txt");
+    let (peer, issued) = target.split_once(' ').unwrap();
+    let peer = peer.parse::<libp2p::PeerId>().unwrap().to_string();
+    offers(
+        dir.path(),
+        "offers.json",
+        &[&peer],
+        issued.parse().unwrap(),
+        4,
+    );
+    let output = cli(dir.path(), &peer, "offers.json").output().unwrap();
+    assert!(output.status.success(), "owner review failed");
+    let report = std::str::from_utf8(&output.stdout).unwrap().trim_end();
+    let (id, reviewed, _) = check_report(report, now().unwrap()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(report).unwrap();
+    assert_eq!(v["target_peer_id"], peer);
+    assert_eq!(v["store_estimate"]["total"], "772");
+    let ticket = issue(&authority, id, reviewed, report.as_bytes());
+    publish("ticket.hex", &hex::encode(ticket.encode()));
+}
+
+#[test]
+#[ignore = "manual M2-RECEIVER verifier on a separate machine"]
+fn synthetic_receiver() {
+    let dir = private_test_dir();
+    let root = dir.path();
+    package(root);
+    let authority = receive("authority.hex");
+    let pin = fixed::<32>(&authority).unwrap();
+    let receiver = libp2p::identity::Keypair::generate_ed25519();
+    let peer = receiver.public().to_peer_id().to_string();
+    let other = libp2p::PeerId::random().to_string();
+    let at = now().unwrap();
+    offers(root, "offers.json", &[&peer, &other], at, 4);
+    offers(root, "changed.json", &[&peer], at, 5);
+    let policy = json!({"active":true,"workload_id":hex::encode([7;32]),"authority":hex::encode(pin),
+        "epoch":1,"target_peer_id":peer,"manifest_sha256":MANIFEST,"wasm_sha256":MODULE,"valid_until_unix":at+600});
+    publish_new_private(
+        &root.join("local-consent-policy.json"),
+        policy.to_string().as_bytes(),
+    )
+    .unwrap();
+    assert!(!exchange().join("ticket.hex").exists());
+    publish("target.txt", &format!("{peer} {at}"));
+    let mut bytes = hex::decode(receive("ticket.hex")).unwrap();
+    let ticket = Ticket::decode(&bytes).unwrap();
+    publish_new_private(&root.join("original.dhlc"), &bytes).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    publish_new_private(&root.join("altered.dhlc"), &bytes).unwrap();
+    let marker = root.join(format!(
+        "{}-{}.dhlc-used",
+        hex::encode([7; 32]),
+        hex::encode(ticket.grant.id)
+    ));
+    let check = |label: &str,
+                 target: &str,
+                 file: &str,
+                 input: &str,
+                 error: Option<&str>,
+                 count: usize| {
+        let out = cli(root, target, file)
+            .args(["--consume-local", input, "--consent-store"])
+            .arg(root)
+            .output()
+            .unwrap();
+        if let Some(reason) = error {
+            assert_eq!(out.status.code(), Some(1), "{label}");
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "{label}: wrong refusal"
+            );
+        } else {
+            assert!(out.status.success(), "{label}: valid ticket refused");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("Local review consumed once"));
+        }
+        assert_eq!(
+            std::fs::read_dir(root)
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".dhlc-used"))
+                .count(),
+            count
+        );
+        if count == 1 {
+            assert_eq!(std::fs::read(&marker).unwrap(), ticket.grant.digest);
+        }
+        println!("PASS {label} markers={count}");
+    };
+    check(
+        "wrong-host",
+        &other,
+        "offers.json",
+        "original.dhlc",
+        Some("outside local policy"),
+        0,
+    );
+    check(
+        "changed-price",
+        &peer,
+        "changed.json",
+        "original.dhlc",
+        Some("terms changed"),
+        0,
+    );
+    check(
+        "bad-signature",
+        &peer,
+        "offers.json",
+        "altered.dhlc",
+        Some("invalid device confirmation"),
+        0,
+    );
+    check("valid", &peer, "offers.json", "original.dhlc", None, 1);
+    check(
+        "replay",
+        &peer,
+        "offers.json",
+        "original.dhlc",
+        Some("already consumed"),
+        1,
+    );
+}
