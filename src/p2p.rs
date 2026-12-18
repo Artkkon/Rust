@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod relay_reservation;
+use relay_reservation::RelayReservation;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostRpcRequest {
     AttestationProbe {
@@ -471,45 +474,11 @@ impl BootstrapRetry {
     }
 }
 
-pub async fn run_p2p_node(
-    signing_key: SigningKey,
+// Shared by the node and loopback transport tests; no listeners are opened here.
+async fn build_hosting_swarm(
     keypair: Keypair,
-    listen_port: u16,
-    bootstrap_addr: Option<String>,
-    action: NodeAction,
-    mut shutdown: crate::node_shutdown::Signals,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let local_peer_id = PeerId::from(keypair.public());
-    let ws_port = listen_port + 1000;
-
-    let mut host_offer_store = HostOfferStore::open_for_node(&listen_port.to_string()).map_err(std::io::Error::other)?;
-    let demo_workload_key = if action.uses_demo_workload_key() {
-        Some(DemoWorkloadKey::load_or_create().map_err(std::io::Error::other)?)
-    } else {
-        None
-    };
-    let host_offer = host_offer_store.local_offer();
-    let mut protocol_policy = ProtocolEconomicPolicy::default();
-    if let Ok(fee_env) = std::env::var("PROTOCOL_FEE_BPS") {
-        if let Ok(bps) = fee_env.parse::<u16>() {
-            let _ = protocol_policy.set_fee_bps(bps);
-        }
-    }
-    println!(
-        "[ECONOMY] Host offer v{}; protocol policy v{}: fee {} bps ({:.2}%), treasury: {}",
-        host_offer.offer_version,
-        protocol_policy.policy_version,
-        protocol_policy.protocol_fee_bps,
-        (protocol_policy.protocol_fee_bps as f64) / 100.0,
-        protocol_policy.treasury_address
-    );
-    let protocol_policy_state = Arc::new(Mutex::new(protocol_policy));
-    let signing_key_arc = Arc::new(signing_key);
-
-    println!("Запуск цензуроустойчивого P2P-роя (TCP + WS + Noise + Circuit Relay + Kademlia)...");
-    println!("libp2p PeerId: {}", local_peer_id);
-
-    let mut swarm = SwarmBuilder::with_existing_identity(keypair)
+) -> Result<libp2p::Swarm<HostingBehaviour>, Box<dyn std::error::Error + Send + Sync>> {
+    let swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(
             tcp::Config::default().nodelay(true),
@@ -554,6 +523,59 @@ pub async fn run_p2p_node(
         })?
         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
         .build();
+    Ok(swarm)
+}
+
+pub async fn run_p2p_node(
+    signing_key: SigningKey,
+    keypair: Keypair,
+    listen_port: u16,
+    bootstrap_addr: Option<String>,
+    action: NodeAction,
+    mut shutdown: crate::node_shutdown::Signals,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let local_peer_id = PeerId::from(keypair.public());
+    let ws_port = listen_port + 1000;
+    let parsed_bootstrap: Option<Multiaddr> = bootstrap_addr
+        .as_ref().map(|addr| addr.parse::<Multiaddr>()).transpose()?;
+    let mut relay_reservation = if action == NodeAction::HostViaRelay {
+        let addr = parsed_bootstrap.as_ref().ok_or_else(|| {
+            std::io::Error::other("host-relay requires a pinned bootstrap address")
+        })?;
+        Some(RelayReservation::new(addr, local_peer_id, Instant::now())
+            .map_err(std::io::Error::other)?)
+    } else {
+        None
+    };
+
+    let mut host_offer_store = HostOfferStore::open_for_node(&listen_port.to_string()).map_err(std::io::Error::other)?;
+    let demo_workload_key = if action.uses_demo_workload_key() {
+        Some(DemoWorkloadKey::load_or_create().map_err(std::io::Error::other)?)
+    } else {
+        None
+    };
+    let host_offer = host_offer_store.local_offer();
+    let mut protocol_policy = ProtocolEconomicPolicy::default();
+    if let Ok(fee_env) = std::env::var("PROTOCOL_FEE_BPS") {
+        if let Ok(bps) = fee_env.parse::<u16>() {
+            let _ = protocol_policy.set_fee_bps(bps);
+        }
+    }
+    println!(
+        "[ECONOMY] Host offer v{}; protocol policy v{}: fee {} bps ({:.2}%), treasury: {}",
+        host_offer.offer_version,
+        protocol_policy.policy_version,
+        protocol_policy.protocol_fee_bps,
+        (protocol_policy.protocol_fee_bps as f64) / 100.0,
+        protocol_policy.treasury_address
+    );
+    let protocol_policy_state = Arc::new(Mutex::new(protocol_policy));
+    let signing_key_arc = Arc::new(signing_key);
+
+    println!("Запуск цензуроустойчивого P2P-роя (TCP + WS + Noise + Circuit Relay + Kademlia)...");
+    println!("libp2p PeerId: {}", local_peer_id);
+
+    let mut swarm = build_hosting_swarm(keypair).await?;
 
     let tcp_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port).parse()?;
     swarm.listen_on(tcp_addr)?;
@@ -561,8 +583,6 @@ pub async fn run_p2p_node(
     let ws_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}/ws", ws_port).parse()?;
     swarm.listen_on(ws_addr)?;
 
-    let parsed_bootstrap: Option<Multiaddr> = bootstrap_addr
-        .as_ref().map(|addr| addr.parse::<Multiaddr>()).transpose()?;
     let mut bootstrap_retry = match &parsed_bootstrap {
         Some(addr) => BootstrapRetry::new(addr, local_peer_id, Instant::now())
             .map_err(std::io::Error::other)?,
@@ -587,7 +607,6 @@ pub async fn run_p2p_node(
     let mut placement_in_flight: Option<PeerId> = None;
     let mut placement_excluded_peers: HashSet<PeerId> = HashSet::new();
     let mut action_triggered = false;
-    let mut relay_listening = false;
     let mut pending_fetch_peers: HashSet<PeerId> = HashSet::new();
     let mut failover_replicas: VecDeque<PeerId> = VecDeque::new();
     let mut gateway_bound = false;
@@ -632,6 +651,9 @@ pub async fn run_p2p_node(
                             eprintln!("[P2P] Попытка bootstrap отложена: {error}");
                         }
                     }
+                }
+                if let Some(reservation) = relay_reservation.as_mut() {
+                    reservation.tick(&mut swarm, now);
                 }
                 let now_unix = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                 pending_admission.retain(|_, (_, challenge)| challenge.expires_at_unix_secs >= now_unix);
@@ -845,9 +867,16 @@ pub async fn run_p2p_node(
                 }
             }
             event = swarm.select_next_some() => {
+                if let Some(reservation) = relay_reservation.as_mut() {
+                    reservation.observe(&mut swarm, &event, Instant::now());
+                }
                 match event {
                     SwarmEvent::NewListenAddr { address, .. } => {
-                        println!("Узел слушает адрес: {}/p2p/{}", address, local_peer_id);
+                        if address.iter().last() == Some(Protocol::P2p(local_peer_id)) {
+                            println!("Узел слушает адрес: {address}");
+                        } else {
+                            println!("Узел слушает адрес: {}/p2p/{}", address, local_peer_id);
+                        }
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         let first_connection = connected_peers.insert(peer_id);
@@ -910,22 +939,6 @@ pub async fn run_p2p_node(
                             "[+] Шифрованный канал Noise установлен с {} ({})",
                             peer_id, remote
                         );
-
-                        if action == NodeAction::HostViaRelay && !relay_listening {
-                            if let Some(ref b_addr) = parsed_bootstrap {
-                                relay_listening = true;
-                                let mut circuit_addr = b_addr.clone();
-                                if !circuit_addr.iter().any(|p| matches!(p, Protocol::P2p(_))) {
-                                    circuit_addr.push(Protocol::P2p(peer_id));
-                                }
-                                circuit_addr.push(Protocol::P2pCircuit);
-                                println!(
-                                    "[HOST-NAT] Запрашиваем скрытый ретранслируемый адрес через Relay: {}",
-                                    circuit_addr
-                                );
-                                let _ = swarm.listen_on(circuit_addr);
-                            }
-                        }
 
                         if pending_fetch_peers.remove(&peer_id) {
                             let demo_key = require_demo_workload_key(demo_workload_key.as_ref())?;
