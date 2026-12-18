@@ -389,3 +389,6 @@ HEAD 5ebe052. Used the documented preview.ps1 TAURI_CONFIG override (empty bundl
 
 ### Windows Ryzen: native Desktop preview tests unblocked (2026-12-18)
 HEAD fdc8148. Same documented preview TAURI_CONFIG override as Iron, cargo test --features preview --target-dir target/preview --offline. PID 25292: 17 passed, 0 failed, 0 ignored, exit 0, 5.24 s total, 12 warnings. Desktop native preview suite now confirmed on Ubuntu, Iron and Ryzen (51 successful test executions, 17 per machine). Full bundled build remains untested. No tracked source changes.
+
+### Desktop tenant preview: readiness and placement calculator (2026-12-18)
+Ryzen UI screenshots: synthetic readiness v1 ready 4/5, insufficient 3/5 (missing 1), inconsistent ready 3/5 missing 0 rejected and previous display cleared, ready 5/5 restored after error. Placement calculator: 10 GB -> 50 GB, 1000 GB -> 5000 GB; 0.5 (displayed 0,5), zero, -10 and empty input rejected with integer range 1..1000000 message; previous successful result cleared. Fractional rejection differs from initial test expectation but matches displayed integer-only constraint. UX recommendations for Codex: support sub-GB workloads (MB or fractional GB) and distinguish validation errors from green success text. No actual replica signatures, freshness, deployment or storage reservation tested. No source changes.
