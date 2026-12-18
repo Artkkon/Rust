@@ -1,5 +1,7 @@
 //! Manual two-computer exercise. Only synthetic public values and a single
 //! test ticket cross the boundary. Never point either side at real state.
+mod direct;
+
 use super::{check_report, fixed, issue, now, tests::signer, Ticket};
 use crate::owner_file_access::{private_test_dir, publish_new_private};
 use serde_json::json;
@@ -103,22 +105,22 @@ fn synthetic_owner() {
     publish("authority.hex", &hex::encode(authority.public_key()));
     // Receiver sends this only after installing its own policy.
     let target = receive("target.txt");
+    let ticket = approve(dir.path(), &peer, &authority, &target);
+    publish("ticket.hex", &hex::encode(ticket));
+}
+
+fn approve(
+    root: &Path,
+    peer: &str,
+    authority: &super::WorkloadAuthoritySigner,
+    target: &str,
+) -> [u8; crate::local_consent::LEN] {
     let (issued, body) = target.split_once(' ').unwrap();
     let (challenge, proof) = body.split_once(' ').unwrap();
-    publish_new_private(
-        &dir.path().join("request.json"),
-        &hex::decode(challenge).unwrap(),
-    )
-    .unwrap();
+    publish_new_private(&root.join("request.json"), &hex::decode(challenge).unwrap()).unwrap();
 
-    offers(
-        dir.path(),
-        "offers.json",
-        &[&peer],
-        issued.parse().unwrap(),
-        4,
-    );
-    let output = cli(dir.path(), &peer, "offers.json")
+    offers(root, "offers.json", &[peer], issued.parse().unwrap(), 4);
+    let output = cli(root, peer, "offers.json")
         .args(["--challenge", "request.json"])
         .output()
         .unwrap();
@@ -132,7 +134,7 @@ fn synthetic_owner() {
     let mut damaged = fixed::<64>(proof).unwrap();
     damaged[0] ^= 1;
     assert_eq!(
-        super::peer::verify(&v, &peer, &hex::encode(damaged), at),
+        super::peer::verify(&v, peer, &hex::encode(damaged), at),
         Err("invalid receiver proof")
     );
     println!("PASS bad-proof");
@@ -145,10 +147,12 @@ fn synthetic_owner() {
         Err("receiver differs from independent peer pin")
     );
     println!("PASS wrong-pin");
-    super::peer::verify(&v, &peer, proof, at).unwrap();
+    super::peer::verify(&v, peer, proof, at).unwrap();
     println!("PASS pinned-proof");
-    let ticket = issue(&authority, id, reviewed, report.as_bytes());
-    publish("ticket.hex", &hex::encode(ticket.encode()));
+    issue(authority, id, reviewed, report.as_bytes())
+        .encode()
+        .try_into()
+        .unwrap()
 }
 
 #[test]
@@ -162,6 +166,24 @@ fn synthetic_receiver() {
     publish("peer.txt", &peer);
     let authority = receive("authority.hex");
     let pin = fixed::<32>(&authority).unwrap();
+    assert!(!exchange().join("ticket.hex").exists());
+    let (target, nonce, other) = prepare(root, &receiver, pin);
+    publish("target.txt", &target);
+    check_ticket(
+        root,
+        &peer,
+        &other,
+        &nonce,
+        hex::decode(receive("ticket.hex")).unwrap(),
+    );
+}
+
+fn prepare(
+    root: &Path,
+    receiver: &libp2p::identity::Keypair,
+    pin: [u8; 32],
+) -> (String, String, String) {
+    let peer = receiver.public().to_peer_id().to_string();
     let other = libp2p::PeerId::random().to_string();
     let at = now().unwrap();
     offers(root, "offers.json", &[&peer, &other], at, 4);
@@ -173,7 +195,6 @@ fn synthetic_receiver() {
         policy.to_string().as_bytes(),
     )
     .unwrap();
-    assert!(!exchange().join("ticket.hex").exists());
     let out = cli(root, &peer, "offers.json")
         .args(["--issue-challenge", "--consent-store"])
         .arg(root)
@@ -190,11 +211,14 @@ fn synthetic_receiver() {
     let proof = receiver
         .sign(&super::peer::message(&challenge).unwrap())
         .unwrap();
-    publish(
-        "target.txt",
-        &format!("{at} {} {}", hex::encode(out.stdout), hex::encode(proof)),
-    );
-    let mut bytes = hex::decode(receive("ticket.hex")).unwrap();
+    (
+        format!("{at} {} {}", hex::encode(out.stdout), hex::encode(proof)),
+        nonce,
+        other,
+    )
+}
+
+fn check_ticket(root: &Path, peer: &str, other: &str, nonce: &str, mut bytes: Vec<u8>) {
     let ticket = Ticket::decode(&bytes).unwrap();
     publish_new_private(&root.join("original.dhlc"), &bytes).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
