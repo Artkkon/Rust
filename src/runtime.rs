@@ -63,7 +63,11 @@ pub fn execute_workload_in_sandbox(
     let module = Module::new(&engine, wasm_bytes)
         .map_err(|e| format!("Invalid Wasm module bytecode: {}", e))?;
 
-    let max_bytes = (memory_limit_mb.max(16) as usize) * 1024 * 1024;
+    let max_bytes = usize::try_from(memory_limit_mb)
+        .ok()
+        .and_then(|mb| mb.checked_mul(1024 * 1024))
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| "Invalid WASM memory quota".to_string())?;
     let limits = StoreLimitsBuilder::new()
         .memory_size(max_bytes)
         .instances(4)
@@ -105,6 +109,13 @@ pub fn execute_workload_in_sandbox(
         return Err("Wasm output exceeds memory quota".to_string());
     }
 
+    if out_offset
+        .checked_add(out_len)
+        .is_none_or(|end| end > memory.data_size(&store))
+    {
+        return Err("Wasm output outside guest memory".to_string());
+    }
+
     let mut output = vec![0u8; out_len];
     memory
         .read(&mut store, out_offset, &mut output)
@@ -125,5 +136,44 @@ mod tests {
             response,
             b"DecentralHost Wasm Microservice (Sandbox OK) | Route: /m2-check"
         );
+    }
+    #[test]
+    fn sandbox_rejects_zero_and_excess_initial_memory() {
+        let demo = build_demo_wasm_app();
+        assert!(execute_workload_in_sandbox(&demo, "/", 0).is_err());
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 17)
+            (func (export "handle_http") (param i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        assert!(execute_workload_in_sandbox(&wasm, "/", 1).is_err());
+        assert!(execute_workload_in_sandbox(&wasm, "/", 2).is_ok());
+    }
+
+    #[test]
+    fn sandbox_rejects_output_outside_guest_memory() {
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1)
+            (func (export "handle_http") (param i32) (result i64)
+                i64.const 281470681743362))"#,
+        )
+        .unwrap();
+        let error = execute_workload_in_sandbox(&wasm, "/", 1).unwrap_err();
+        assert!(error.contains("outside guest memory"), "{error}");
+    }
+
+    #[test]
+    fn sandbox_exhausts_fuel_on_infinite_loop() {
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1)
+            (func (export "handle_http") (param i32) (result i64)
+                (loop $again (br $again)) i64.const 0))"#,
+        )
+        .unwrap();
+        let error = execute_workload_in_sandbox(&wasm, "/", 1).unwrap_err();
+        assert!(error.contains("execution trapped"), "{error}");
     }
 }
