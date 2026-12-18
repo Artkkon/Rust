@@ -386,3 +386,6 @@ Windows Ryzen UI at code revision 25cde81: screenshots confirm empty ID rejected
 
 ### Windows Iron: native Desktop preview tests unblocked (2026-12-18)
 HEAD 5ebe052. Used the documented preview.ps1 TAURI_CONFIG override (empty bundle resources, separate preview identifier and generated ICO) with cargo test --features preview --target-dir target/preview --offline. PID 9760: 17 passed, 0 failed, 0 ignored, exit 0, 30.16 s total, 12 compiler warnings. No tracked source changes or Windows protection changes. Full bundled node build remains untested. Recommendation: reuse preview configuration for Windows native test invocation.
+
+### Windows Ryzen: native Desktop preview tests unblocked (2026-12-18)
+HEAD fdc8148. Same documented preview TAURI_CONFIG override as Iron, cargo test --features preview --target-dir target/preview --offline. PID 25292: 17 passed, 0 failed, 0 ignored, exit 0, 5.24 s total, 12 warnings. Desktop native preview suite now confirmed on Ubuntu, Iron and Ryzen (51 successful test executions, 17 per machine). Full bundled build remains untested. No tracked source changes.
