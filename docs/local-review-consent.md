@@ -199,3 +199,41 @@ otherwise matching offer, changed price, damaged signature, original ticket
 and replay. The successful marker must contain the signed digest. This is a
 managed file exchange, with no service identity attestation, authenticated
 transport protocol, automatic revocation feed, or remote workload execution.
+
+## Direct synthetic exchange
+
+This alternative to the file exercise is compiled only in tests. Use the same
+two builds, CLI paths and fresh private exchange directories as above. The
+fixture creates its own ephemeral keys. Both operators set `DH_DIRECT_HOST`
+to the receiver's literal private IPv4 address and `DH_DIRECT_PORT` to an
+agreed unused nonzero TCP port. The receiver also sets `DH_DIRECT_CLIENT`
+to the expected private IPv4 source address of the owner.
+
+```sh
+# Owner computer
+cargo test --locked --offline --bin dh-owner owner_consent::two_machines::direct::direct_owner -- --exact --ignored --nocapture
+# Receiver computer
+cargo test --locked --offline --bin dh-owner owner_consent::two_machines::direct::direct_receiver -- --exact --ignored --nocapture
+```
+
+1. Start both roles. Authenticate and atomically install the owner's
+   `client.txt` on the receiver (transport PeerId and public workload key).
+2. The receiver prepares the challenge and binds its listener. Authenticate
+   and atomically install its `peer.txt` on the owner immediately. The same
+   ephemeral receiver key identifies the Noise endpoint and signs the challenge.
+   The owner uses a distinct transport key and workload authority.
+3. No further file transfer is needed. Inspect **both** test outcomes, then
+   discard the temporary bootstrap files. A retry requires fresh directories
+   and new pins. Initial file waits are bounded to 240 seconds. The network
+   operation has a 40-second timeout including the listener wait. It does
+   not interrupt an already running local subprocess.
+
+One TCP/Noise/Yamux stream negotiates `/decentralhost/lab/local-review/1.0.0`.
+The receiver sends the same synthetic target text as above, prefixed with its
+big-endian u16 byte count (1–1024). The owner verifies the peer proof and
+returns exactly one 222-byte DHLC ticket followed by a write half-close.
+The receiver returns the raw SHA-256 of those bytes and closes its write half.
+This confirms transport only. After the exchange the receiver independently
+runs the seven local checks described above. No application bytes, private
+keys or credentials are transferred. There is no production listener, peer
+discovery, automatic pin enrollment, deployment or payment.
