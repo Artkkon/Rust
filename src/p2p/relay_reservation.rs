@@ -429,3 +429,6 @@ mod tests {
         exercise_relay(true).await;
     }
 }
+
+#[cfg(test)]
+mod physical_lab;
