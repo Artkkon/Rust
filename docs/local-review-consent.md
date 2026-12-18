@@ -237,3 +237,42 @@ This confirms transport only. After the exchange the receiver independently
 runs the seven local checks described above. No application bytes, private
 keys or credentials are transferred. There is no production listener, peer
 discovery, automatic pin enrollment, deployment or payment.
+
+## Signed result exercise
+
+The test-only protocol `/decentralhost/lab/local-review/2.0.0` keeps the
+direct exchange's bootstrap, request and ticket. It replaces the byte receipt
+with a decision after the receiver runs the local CLI. There is no fallback
+to v1. Use the same private address variables, builds and file setup as above.
+Set `DH_RESULT_CASE` on both computers to the same value. Use new private
+exchange directories, keys and a fresh challenge for each run.
+
+```sh
+# Owner computer
+cargo test --locked --offline --bin dh-owner owner_consent::two_machines::direct::result::result_owner -- --exact --ignored --nocapture
+# Receiver computer
+cargo test --locked --offline --bin dh-owner owner_consent::two_machines::direct::result::result_receiver -- --exact --ignored --nocapture
+```
+
+Transfer only the authenticated bootstrap files, first `client.txt`, then
+`peer.txt`. Check the outcome on both sides.
+
+| Case | Receiver | Owner |
+| --- | --- | --- |
+| `accept` | CLI success and matching stored review digest | Verified acceptance |
+| `reject` | Damaged device signature, explicit CLI refusal, marker absent | Verified rejection |
+| `lost` | Successful consumption, deliberately close without sending the signed result | Unknown, no retry |
+
+The 65-byte response is a status byte (1 accepted, 2 rejected) followed by
+an Ed25519 signature from the pinned receiver. The signed message consists
+of ASCII `DecentralHost/LocalReview/decision/v1`, a zero byte, the status byte,
+and three raw SHA-256 digests in order, over the owner transport PeerId bytes,
+the exact request body excluding its length prefix, and the complete ticket.
+The owner requires a complete response and EOF. It treats missing, invalid
+or unverified results as unknown. Unexpected errors fail the test.
+
+This fixture recognizes only the specific refusal above. Unexpected CLI
+output, process failures or unclear recording errors cannot produce a signed
+refusal. A signed acceptance reports the local review decision only. Temporary
+state is discarded after the test. There is no status recovery after restart,
+payment, application execution or persistent admission.
