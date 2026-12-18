@@ -12,6 +12,8 @@ use libp2p::{identity::Keypair, PeerId};
 use sha2::{Digest, Sha256};
 use std::{io, net::Ipv4Addr};
 
+mod result;
+
 const PROTOCOL: &str = "/decentralhost/lab/local-review/1.0.0";
 const MAX: usize = 1024;
 
@@ -34,7 +36,7 @@ async fn read_request(s: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
     String::from_utf8(data).map_err(|_| invalid("invalid challenge encoding"))
 }
 
-async fn receive_ticket<S: AsyncRead + AsyncWrite + Unpin>(
+async fn read_ticket<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     target: &str,
 ) -> io::Result<[u8; LEN]> {
@@ -47,7 +49,17 @@ async fn receive_ticket<S: AsyncRead + AsyncWrite + Unpin>(
     let mut ticket = [0; LEN];
     s.read_exact(&mut ticket).await?;
     expect_eof(s).await?;
-    // A successful write after EOF also checks the Yamux write half is still open.
+    // Locked Yamux may report RST as EOF. Check the write half before any decision.
+    // Same check as demo_payload_server::expect_request_end.
+    s.write(&[]).await?;
+    Ok(ticket)
+}
+
+async fn receive_ticket<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    target: &str,
+) -> io::Result<[u8; LEN]> {
+    let ticket = read_ticket(s, target).await?;
     // This acknowledges bytes only. The receiver checks the ticket separately.
     s.write_all(&Sha256::digest(ticket)).await?;
     s.close().await?;
