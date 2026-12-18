@@ -276,3 +276,31 @@ output, process failures or unclear recording errors cannot produce a signed
 refusal. A signed acceptance reports the local review decision only. Temporary
 state is discarded after the test. There is no status recovery after restart,
 payment, application execution or persistent admission.
+
+## Recovering a withheld decision
+
+Use the signed result exercise above with `DH_RESULT_CASE=status-accept`
+or `status-reject` on both computers. Also set `DH_STATUS_PORT` to a second
+agreed unused nonzero TCP port distinct from `DH_DIRECT_PORT`. Use fresh
+directories and pins for each case. The first stream ends without a result
+after the receiver signs the decision. Expect UNKNOWN at the owner.
+
+Within the same run the owner opens one new connection to the same pinned
+receiver using the same temporary owner key. The dedicated protocol is
+`/decentralhost/lab/local-review/status/1.0.0`. The receiver accepts one
+connection from the pinned private source and checks the Noise PeerId. The
+request is exactly 64 bytes followed by a write half-close. It contains the
+raw SHA-256 of the original request body followed by the raw SHA-256 of the
+ticket. Neither the ticket nor the workload authority is sent again.
+
+The receiver retains one signed frame in memory. An exact match returns
+those same 65 bytes without issuing, consuming or signing again. The owner
+verifies the original signature and context, then reports RECOVERED Accepted
+or RECOVERED Rejected. The receiver checks the presence and contents of the
+consumption marker before and after the lookup. A failed lookup leaves the
+decision unknown to the owner.
+
+This test models a withheld reply with EOF. The second exchange has its
+own 40-second bound. A failed first connection to the status listener
+uses up that opportunity. No reconnect loop, persistent service, recovery
+after process exit, new deployment authority or payment is introduced.
