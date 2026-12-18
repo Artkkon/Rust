@@ -400,7 +400,7 @@ mod tests {
 
     impl Fixture {
         fn new(count: usize) -> Self {
-            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let key = SigningKey::generate(&mut rand_crypto::rng());
             let nodes: Vec<_> = (0..count).map(|_| Keypair::generate_ed25519()).collect();
             let members: Vec<_> = nodes.iter().map(|n| Member {
                 peer: n.public().to_peer_id(), store: true, catch_up: false,

@@ -143,9 +143,9 @@ mod tests{
     #[test]
     fn offline_lab_pins_protected_store_and_live_cast(){
         let keys:Vec<_>=(0..5).map(|_|Keypair::generate_ed25519()).collect();
-        let authority=SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority=SigningKey::generate(&mut rand_crypto::rng());
         let candidate=Keypair::generate_ed25519();
-        let successor=SigningKey::generate(&mut rand::rngs::OsRng);
+        let successor=SigningKey::generate(&mut rand_crypto::rng());
         let ctx=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
         let members:Vec<_>=keys.iter().map(|k|Member{peer:k.public().to_peer_id(),store:true,catch_up:false}).collect();
         let roster=replica_membership::issue(&ctx,&members,&authority).unwrap();

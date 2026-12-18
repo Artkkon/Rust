@@ -15,8 +15,9 @@ tempfile = "3"
 wat = "1.219"
 wasmparser = "=0.219.2"
 tokio = { version = "1", features = ["full"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "=3.0.0", features = ["rand_core"] }
 rand = "0.8"
+rand_crypto = { package = "rand", version = "=0.10.5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
@@ -28,12 +29,12 @@ hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "ge
 bip39 = { version = "=3.0.0", default-features = false, features = ["std", "unicode-normalization", "zeroize"] }
 hmac = "=0.12.1"
 sha2 = "=0.10.9"
-x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
+x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }
 unicode-normalization = "=0.1.26"
 zeroize = { version = "1", features = ["derive"] }
-wasmtime = { version = "27", features = ["wat"] }
+wasmtime = { version = "=48.0.12", default-features = false, features = ["cranelift", "runtime", "std", "wat", "anyhow"] }
 sysinfo = "0.32"
-libp2p = { version = "0.54", features = [
+libp2p = { version = "=0.57.1", features = [
     "tokio",
     "tcp",
     "dns",
@@ -60,7 +61,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_System_ErrorReporting", "Win32_System_Threading"] }
 
 [dev-dependencies]
-snow = "=0.9.6"
+snow = "=0.10.3"
 
 [profile.dev]
 debug = 0

@@ -171,7 +171,7 @@ mod tests {
     use crate::replica_grant::{self, Permission};
     use libp2p::identity::Keypair;
 
-    fn key() -> SigningKey { SigningKey::generate(&mut rand::rngs::OsRng) }
+    fn key() -> SigningKey { SigningKey::generate(&mut rand_crypto::rng()) }
     fn roster(epoch:u32, key_epoch:u32, key:&SigningKey) -> (VerifiedMembership,Vec<u8>,libp2p::PeerId) {
         let context = Context { workload:[7;32],key_epoch,replica_epoch:epoch };
         let peer = Keypair::generate_ed25519().public().to_peer_id();

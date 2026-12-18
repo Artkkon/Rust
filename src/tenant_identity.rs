@@ -465,7 +465,7 @@ mod tests {
     #[test]
     fn root_can_enroll_a_device_signing_key() {
         let owner = TenantIdentity::generate().unwrap();
-        let device_key = SigningKey::generate(&mut OsRng);
+        let device_key = SigningKey::generate(&mut rand_crypto::rng());
         let authorization = owner
             .authorize_device(device_key.verifying_key().to_bytes())
             .unwrap();
@@ -496,7 +496,7 @@ mod tests {
     fn device_authorization_is_bound_to_device_key_and_owner_root() {
         let owner = TenantIdentity::generate().unwrap();
         let other_owner = TenantIdentity::generate().unwrap();
-        let device_key = SigningKey::generate(&mut OsRng);
+        let device_key = SigningKey::generate(&mut rand_crypto::rng());
         let authorization = owner
             .authorize_device(device_key.verifying_key().to_bytes())
             .unwrap();
@@ -513,7 +513,7 @@ mod tests {
     #[test]
     fn device_authorization_rejects_bad_signatures_and_versions() {
         let owner = TenantIdentity::generate().unwrap();
-        let device_key = SigningKey::generate(&mut OsRng);
+        let device_key = SigningKey::generate(&mut rand_crypto::rng());
         let mut authorization = owner
             .authorize_device(device_key.verifying_key().to_bytes())
             .unwrap();
@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn device_authorization_round_trips_as_owner_vault_data() {
         let owner = TenantIdentity::generate().unwrap();
-        let device_key = SigningKey::generate(&mut OsRng);
+        let device_key = SigningKey::generate(&mut rand_crypto::rng());
         let authorization = owner
             .authorize_device(device_key.verifying_key().to_bytes())
             .unwrap();
@@ -549,8 +549,8 @@ mod tests {
     #[test]
     fn workload_identities_have_independent_random_ids_and_authority_keys() {
         let owner = TenantIdentity::generate().unwrap();
-        let device = SigningKey::generate(&mut OsRng);
-        let node = SigningKey::generate(&mut OsRng);
+        let device = SigningKey::generate(&mut rand_crypto::rng());
+        let node = SigningKey::generate(&mut rand_crypto::rng());
         let first = WorkloadIdentity::generate().unwrap();
         let second = WorkloadIdentity::generate().unwrap();
 

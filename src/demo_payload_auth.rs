@@ -250,7 +250,7 @@ mod tests {
             host: peer(),
             challenge: [0; 32],
         };
-        (bytes, scope, SigningKey::generate(&mut OsRng))
+        (bytes, scope, SigningKey::generate(&mut rand_crypto::rng()))
     }
 
     #[test]
@@ -270,7 +270,7 @@ mod tests {
         let mut pending = PendingRequest::issue(scope, key.verifying_key().as_bytes()).unwrap();
         let scope = pending.scope().clone();
         let signature = key.sign(&scope.transcript().unwrap()).to_bytes();
-        let attacker = SigningKey::generate(&mut OsRng);
+        let attacker = SigningKey::generate(&mut rand_crypto::rng());
         let wrong_signature = attacker.sign(&scope.transcript().unwrap()).to_bytes();
         assert!(pending.authorize(&scope.client, &scope.host, &scope, &wrong_signature).is_err());
         assert!(pending.authorize(&peer(), &scope.host, &scope, &signature).is_err());

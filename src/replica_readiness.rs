@@ -196,8 +196,8 @@ mod tests {
     fn readiness_requires_exact_ciphertext_node_and_fresh_request() {
         let dir = crate::owner_file_access::private_test_dir();
         let data = vec![17;216];
-        let key = SigningKey::generate(&mut OsRng);
-        let other = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
+        let other = SigningKey::generate(&mut rand_crypto::rng());
         let make = || Request::from_verified_report(&report(&data),[3;32],[4;32],7,key.verifying_key().to_bytes()).unwrap();
         let request = make();
         assert!(request.attest(&key,dir.path()).is_err());
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn request_parser_rejects_duplicate_entries_and_wrong_pin() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let request = Request::from_verified_report(&report(&[0;216]),[3;32],[4;32],7,key.verifying_key().to_bytes()).unwrap();
         let mut duplicate = request.bytes.clone();
         duplicate[178..182].copy_from_slice(&2u32.to_be_bytes());

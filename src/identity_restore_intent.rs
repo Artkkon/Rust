@@ -145,7 +145,7 @@ mod tests {
         { Mode::SystemHost }
     }
     fn peer() -> PeerId {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         PeerId::from(NodeIdentity { signing_key: key }.to_libp2p_keypair().unwrap().public())
     }
 

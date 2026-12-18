@@ -904,7 +904,7 @@ mod tests {
         let bundle =
             TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
                 .unwrap();
-        let device = SigningKey::generate(&mut OsRng);
+        let device = SigningKey::generate(&mut rand_crypto::rng());
         let authorization = bundle
             .authorize_device(&phrase, &passphrase, device.verifying_key().to_bytes())
             .unwrap();

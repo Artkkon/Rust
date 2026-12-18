@@ -20,7 +20,7 @@ fn issue(
     report: &[u8],
 ) -> Ticket {
     // One operation, no persistent device secret or global enrollment certificate.
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rand_crypto::rng());
     let grant = Grant {
         id,
         reviewed,

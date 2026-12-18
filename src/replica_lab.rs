@@ -207,7 +207,7 @@ mod tests{
     fn fixture()->Ticket{
         let sender=Keypair::generate_ed25519().public().to_peer_id();
         let receiver=Keypair::generate_ed25519().public().to_peer_id();
-        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let key=SigningKey::generate(&mut rand_crypto::rng());
         let context=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
         let roster=replica_membership::issue(&context,&[Member{peer:receiver,store:true,catch_up:false}],&key).unwrap();
         Ticket{context,policy:Policy{profile:0,manifest:[2;32],envelope:[3;32]},authority:key.verifying_key().to_bytes(),
@@ -237,13 +237,13 @@ mod tests{
         t.approval.receiver=Keypair::generate_ed25519().public().to_peer_id();
         let text=t.text();
         assert!(Ticket::parse(&text,blake3::hash(text.as_bytes()).as_bytes()).is_err());
-        let mut t=fixture();t.authority=SigningKey::generate(&mut rand::rngs::OsRng).verifying_key().to_bytes();
+        let mut t=fixture();t.authority=SigningKey::generate(&mut rand_crypto::rng()).verifying_key().to_bytes();
         let text=t.text();
         assert!(Ticket::parse(&text,blake3::hash(text.as_bytes()).as_bytes()).is_err());
     }
 
     fn multi_fixture(count:usize)->(Ticket,SigningKey,Vec<Member>){
-        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let key=SigningKey::generate(&mut rand_crypto::rng());
         let members:Vec<_>=(0..count).map(|_|Member{
             peer:Keypair::generate_ed25519().public().to_peer_id(),store:true,catch_up:false,
         }).collect();

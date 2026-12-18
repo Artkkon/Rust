@@ -309,9 +309,9 @@ mod tests {
 
     #[test]
     fn backup_authentication_binds_every_byte_and_peer() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let expected = peer(&key).unwrap();
-        let other = peer(&SigningKey::generate(&mut OsRng)).unwrap();
+        let other = peer(&SigningKey::generate(&mut rand_crypto::rng())).unwrap();
         let mut code = Zeroizing::new([0u8;32]);
         OsRng.fill_bytes(&mut code[..]);
         let record = seal(&key, &code).unwrap();
@@ -337,7 +337,7 @@ mod tests {
     fn export_never_replaces_existing_backup() {
         let root = crate::owner_file_access::private_test_dir();
         let path = root.path().join("node.dhnb");
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let expected = peer(&key).unwrap();
         let code = Zeroizing::new([71u8;32]);
         export(&path, &key, &expected, &code).unwrap();
@@ -349,9 +349,9 @@ mod tests {
     #[test]
     fn restore_checks_peer_before_creating_state_and_resumes_after_failure() {
         let root = crate::owner_file_access::private_test_dir();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let expected = peer(&key).unwrap();
-        let other = peer(&SigningKey::generate(&mut OsRng)).unwrap();
+        let other = peer(&SigningKey::generate(&mut rand_crypto::rng())).unwrap();
         let code = Zeroizing::new([72u8;32]);
         let record = seal(&key, &code).unwrap();
         let legacy = root.path().join("legacy.key");
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn restored_identity_is_wrapped_with_dpapi_for_new_instance() {
         let root = crate::owner_file_access::private_test_dir();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let expected = peer(&key).unwrap();
         let code = Zeroizing::new([73u8;32]);
         let record = seal(&key, &code).unwrap();

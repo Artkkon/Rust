@@ -177,9 +177,9 @@ mod tests {
     #[test]
     fn fence_persists_and_rejects_old_writer_and_old_epoch() {
         let dir = crate::owner_file_access::private_test_dir();
-        let owner = SigningKey::generate(&mut OsRng);
-        let old = SigningKey::generate(&mut OsRng);
-        let new = SigningKey::generate(&mut OsRng);
+        let owner = SigningKey::generate(&mut rand_crypto::rng());
+        let old = SigningKey::generate(&mut rand_crypto::rng());
+        let new = SigningKey::generate(&mut rand_crypto::rng());
         let g = Head::initial([1;32],owner.verifying_key().to_bytes(),old.verifying_key().to_bytes()).unwrap();
         let write = event(g,1,1,1,g.writer,[0;32],b"ciphertext",&old);
         let a = apply(dir.path(),g,&g.hash,&write).unwrap();
@@ -202,8 +202,8 @@ mod tests {
     #[test]
     fn write_and_fence_cannot_both_win_the_same_position() {
         let dir = crate::owner_file_access::private_test_dir();
-        let owner = SigningKey::generate(&mut OsRng);
-        let writer = SigningKey::generate(&mut OsRng);
+        let owner = SigningKey::generate(&mut rand_crypto::rng());
+        let writer = SigningKey::generate(&mut rand_crypto::rng());
         let g = Head::initial([1;32],owner.verifying_key().to_bytes(),writer.verifying_key().to_bytes()).unwrap();
         let write = event(g,1,1,1,g.writer,[0;32],b"ciphertext",&writer);
         let fence = event(g,2,2,0,g.writer,[2;32],b"",&owner);
@@ -221,8 +221,8 @@ mod tests {
     #[test]
     fn rejects_unsigned_fence_wrong_context_and_tampered_ciphertext() {
         let dir = crate::owner_file_access::private_test_dir();
-        let owner = SigningKey::generate(&mut OsRng);
-        let writer = SigningKey::generate(&mut OsRng);
+        let owner = SigningKey::generate(&mut rand_crypto::rng());
+        let writer = SigningKey::generate(&mut rand_crypto::rng());
         let g = Head::initial([1;32],owner.verifying_key().to_bytes(),writer.verifying_key().to_bytes()).unwrap();
         let bad = event(g,2,2,0,g.writer,[2;32],b"",&writer);
         assert!(apply(dir.path(),g,&g.hash,&bad).is_err());

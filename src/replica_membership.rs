@@ -199,7 +199,7 @@ mod tests {
     use libp2p::identity::Keypair;
 
     fn peer() -> PeerId { Keypair::generate_ed25519().public().to_peer_id() }
-    fn key() -> SigningKey { SigningKey::generate(&mut rand::rngs::OsRng) }
+    fn key() -> SigningKey { SigningKey::generate(&mut rand_crypto::rng()) }
     fn pin(bytes: &[u8]) -> [u8;32] { *blake3::hash(bytes).as_bytes() }
     fn context() -> Context { Context { workload: [1;32], key_epoch: 2, replica_epoch: 3 } }
     fn members() -> Vec<Member> {
@@ -244,7 +244,7 @@ mod tests {
         let alternative = issue(&ctx,&members,&key).unwrap();
         assert!(VerifiedMembership::verify(&old,ctx,&pin(&alternative),&key.verifying_key().to_bytes()).is_err());
         let next_ctx = Context { replica_epoch: 4, ..ctx };
-        let next_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let next_key = SigningKey::generate(&mut rand_crypto::rng());
         let next = issue(&next_ctx,&members,&next_key).unwrap();
         let roster = checked(&next,next_ctx,&next_key);
         assert!(roster.verify_grant(&removed_grant,&removed,Permission::Store,150).is_err());
@@ -300,7 +300,7 @@ mod tests {
         let members = members();
         let bytes = issue(&ctx,&members,&key).unwrap();
         let public = key.verifying_key().to_bytes();
-        assert!(VerifiedMembership::verify(&bytes,ctx,&pin(&bytes),&SigningKey::generate(&mut rand::rngs::OsRng).verifying_key().to_bytes()).is_err());
+        assert!(VerifiedMembership::verify(&bytes,ctx,&pin(&bytes),&SigningKey::generate(&mut rand_crypto::rng()).verifying_key().to_bytes()).is_err());
         for wrong in [Context { workload:[2;32],..ctx },Context { key_epoch:3,..ctx },
             Context { replica_epoch:4,..ctx }] {
             assert!(VerifiedMembership::verify(&bytes,wrong,&pin(&bytes),&public).is_err());

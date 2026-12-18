@@ -83,7 +83,7 @@ impl NodeIdentity {
                 let (signing_key, migrated) = match fs::symlink_metadata(legacy_path) {
                     Ok(_) => (read_signing_key(legacy_path)?, true),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        (SigningKey::generate(&mut OsRng), false)
+                        (SigningKey::generate(&mut rand_crypto::rng()), false)
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -199,7 +199,7 @@ fn load_or_create_windows(instance: &str, directory: &Path, legacy: &Path) -> Re
     if exists_checked(&directory.join("identity.ed25519"))? || exists_checked(legacy)? {
         return Err("Existing raw node identity requires explicit migrate-node-identity-dpapi with an independently trusted PeerId; do not delete the old key".into());
     }
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rand_crypto::rng());
     publish_dpapi(instance, &protected, &key)?;
     Ok(NodeIdentity { signing_key: key })
 }
@@ -426,7 +426,7 @@ mod tests {
         let raw = directory.join("identity.ed25519");
         let protected = directory.join(DPAPI_FILE);
         let legacy = root.join("node_9001.key");
-        let original = NodeIdentity { signing_key: SigningKey::generate(&mut OsRng) };
+        let original = NodeIdentity { signing_key: SigningKey::generate(&mut rand_crypto::rng()) };
         let expected = PeerId::from(original.to_libp2p_keypair().unwrap().public());
         let wrong = PeerId::from(Keypair::generate_ed25519().public());
         persist_new_key(&raw, &original.signing_key).unwrap();
@@ -453,7 +453,7 @@ mod tests {
         let temp = TestDirectory::new();
         let root = temp.0.path();
         let legacy = root.join("node_9001.key");
-        let original = NodeIdentity { signing_key: SigningKey::generate(&mut OsRng) };
+        let original = NodeIdentity { signing_key: SigningKey::generate(&mut rand_crypto::rng()) };
         let expected = PeerId::from(original.to_libp2p_keypair().unwrap().public());
         persist_new_key(&legacy, &original.signing_key).unwrap();
         migrate_dpapi(root, "9001", &legacy, &expected).unwrap();
@@ -491,8 +491,8 @@ mod tests {
     fn publication_never_replaces_existing_identity() {
         let temp = TestDirectory::new();
         let path = temp.0.path().join("identity.ed25519");
-        let first = SigningKey::generate(&mut OsRng);
-        let second = SigningKey::generate(&mut OsRng);
+        let first = SigningKey::generate(&mut rand_crypto::rng());
+        let second = SigningKey::generate(&mut rand_crypto::rng());
         persist_new_key(&path, &first).unwrap();
         assert!(persist_new_key(&path, &second).is_err());
         assert_eq!(read_signing_key(&path).unwrap().to_bytes(), first.to_bytes());
@@ -506,7 +506,7 @@ mod tests {
         let directory = root.join("node-9001");
         crate::owner_file_access::init_private_directory(&directory).unwrap();
         let path = directory.join("identity.ed25519");
-        let identity = NodeIdentity { signing_key: SigningKey::generate(&mut OsRng) };
+        let identity = NodeIdentity { signing_key: SigningKey::generate(&mut rand_crypto::rng()) };
         let expected = PeerId::from(identity.to_libp2p_keypair().unwrap().public());
         let wrong = PeerId::from(Keypair::generate_ed25519().public());
         persist_new_key(&path, &identity.signing_key).unwrap();
@@ -532,7 +532,7 @@ mod tests {
         let directory = root.join("node-9001");
         crate::owner_file_access::init_private_directory(&directory).unwrap();
         let path = directory.join("identity.ed25519");
-        let identity = NodeIdentity { signing_key: SigningKey::generate(&mut OsRng) };
+        let identity = NodeIdentity { signing_key: SigningKey::generate(&mut rand_crypto::rng()) };
         let expected = PeerId::from(identity.to_libp2p_keypair().unwrap().public());
         let wrong = PeerId::from(Keypair::generate_ed25519().public());
         persist_new_key(&path, &identity.signing_key).unwrap();

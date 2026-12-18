@@ -142,9 +142,9 @@ mod tests {
     fn binding_is_pinned_and_missing_credentials_never_fall_back() {
         let root = crate::owner_file_access::private_test_dir();
         let credentials = crate::owner_file_access::private_test_dir();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let expected = peer(&key).unwrap();
-        let wrong = peer(&SigningKey::generate(&mut OsRng)).unwrap();
+        let wrong = peer(&SigningKey::generate(&mut rand_crypto::rng())).unwrap();
         let path = fixture(credentials.path(), "9001", &key);
         let directory = root.path().join("node-9001");
         let legacy = root.path().join("legacy.key");
@@ -158,7 +158,7 @@ mod tests {
         crate::owner_file_access::publish_new_private(&directory.join("identity.ed25519"), &seed[..]).unwrap();
         assert!(load_if_bound("9001", &directory, None, None).is_err());
         fs::remove_file(path).unwrap();
-        fixture(credentials.path(), "9001", &SigningKey::generate(&mut OsRng));
+        fixture(credentials.path(), "9001", &SigningKey::generate(&mut rand_crypto::rng()));
         assert!(load_if_bound("9001", &directory, None, Some(credentials.path())).is_err());
         assert!(directory.join("identity.ed25519").exists());
     }
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn rejects_writable_linked_and_unbound_credentials() {
         let root = crate::owner_file_access::private_test_dir();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let path = fixture(root.path(), "9001", &key);
         assert!(load_if_bound("9001", root.path(), Some(OsStr::new("systemd-credential")), None).is_err());
         assert!(load_if_bound("9001", root.path(), None, None).unwrap().is_none());

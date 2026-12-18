@@ -360,7 +360,7 @@ mod tests {
         use ed25519_dalek::{Signer, SigningKey};
         use libp2p::{identity::Keypair, PeerId};
         use rand::rngs::OsRng;
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let scope = Scope {
             operation,
             workload_id: [1; 32],

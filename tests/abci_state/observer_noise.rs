@@ -24,9 +24,9 @@ fn handshake(
     ]
     .concat();
     let builder = Builder::new("Noise_KK_25519_ChaChaPoly_SHA256".parse().unwrap())
-        .prologue(&prologue)
-        .local_private_key(local.as_bytes())
-        .remote_public_key(pin);
+        .prologue(&prologue).expect("valid local prologue")
+        .local_private_key(local.as_bytes()).expect("valid local private key")
+        .remote_public_key(pin).expect("valid pinned public key");
     if initiator {
         builder.build_initiator()
     } else {
@@ -94,9 +94,9 @@ pub(super) fn open(session: &mut TransportState, frame: &[u8], expected: usize) 
 #[test]
 fn rejects_unpinned_keys_wrong_context_and_forged_response() {
     let roster = [7; 32];
-    let client_key = StaticSecret::random_from_rng(rand::rngs::OsRng);
-    let server_key = StaticSecret::random_from_rng(rand::rngs::OsRng);
-    let wrong = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let client_key = StaticSecret::random_from_rng(&mut rand_crypto::rng());
+    let server_key = StaticSecret::random_from_rng(&mut rand_crypto::rng());
+    let wrong = StaticSecret::random_from_rng(&mut rand_crypto::rng());
     let cp = PublicKey::from(&client_key).to_bytes();
     let sp = PublicKey::from(&server_key).to_bytes();
     let respond =
@@ -115,8 +115,8 @@ fn rejects_unpinned_keys_wrong_context_and_forged_response() {
 
 #[test]
 fn encrypted_frames_are_bound_to_session_direction_and_counter() {
-    let ck = StaticSecret::random_from_rng(rand::rngs::OsRng);
-    let sk = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let ck = StaticSecret::random_from_rng(&mut rand_crypto::rng());
+    let sk = StaticSecret::random_from_rng(&mut rand_crypto::rng());
     let pair = || {
         let (client, first) = start(1, &[3; 32], &ck, PublicKey::from(&sk).as_bytes());
         let (server, second) =

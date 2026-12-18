@@ -228,7 +228,7 @@ mod tests{
     fn peer()->PeerId{Keypair::generate_ed25519().public().to_peer_id()}
 
     fn fixture()->(Ticket,Scope,SigningKey,Vec<u8>){
-        let key=SigningKey::generate(&mut OsRng);
+        let key=SigningKey::generate(&mut rand_crypto::rng());
         let host=peer();
         let context=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
         let roster=replica_membership::issue(&context,&[Member{peer:host,store:true,catch_up:false}],&key).unwrap();
@@ -280,7 +280,7 @@ mod tests{
     #[test]
     fn changed_scope_fields_and_wrong_domain_or_key_fail(){
         let (_,scope,key,_)=fixture();
-        let attacker=SigningKey::generate(&mut OsRng);
+        let attacker=SigningKey::generate(&mut rand_crypto::rng());
         let pending=issue(&scope);
         assert!(scope.sign(pending.challenge(),&attacker).is_err());
         assert!(scope.sign(&[0;32],&key).is_err());

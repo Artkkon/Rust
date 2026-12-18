@@ -311,7 +311,7 @@ fn current_checkpoint_for_another_envelope_cannot_be_substituted() {
 fn genuine_membership_transition_invalidates_plan_with_either_head_pin() {
     let case = Case::new(2);
     let old = &case.batch.membership;
-    let next_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let next_key = SigningKey::generate(&mut rand_crypto::rng());
     let ctx = Context {
         replica_epoch: 2,
         ..old.context()

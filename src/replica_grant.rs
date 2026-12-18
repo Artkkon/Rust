@@ -139,7 +139,7 @@ mod tests {
             replica: Keypair::generate_ed25519().public().to_peer_id(),
             permission: Permission::Store,
         };
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let grant = issue(&scope, 100, 200, &key).unwrap();
         (scope, key, grant)
     }
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn reject_wrong_key_weak_key_and_other_signature_domain() {
         let (scope, key, grant) = fixture();
-        let other = SigningKey::generate(&mut rand::rngs::OsRng);
+        let other = SigningKey::generate(&mut rand_crypto::rng());
         assert!(verify(&grant, &scope, &scope.replica, &other.verifying_key().to_bytes(), 150).is_err());
         let mut weak = [0; 32];
         weak[0] = 1; // identity point

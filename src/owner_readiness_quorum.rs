@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn threshold_counts_distinct_current_members_and_rejects_replayed_receipts() {
         let dir = crate::owner_file_access::private_test_dir();
-        let keys: Vec<_> = (0..5).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let keys: Vec<_> = (0..5).map(|_| SigningKey::generate(&mut rand_crypto::rng())).collect();
         let public: Vec<_> = keys.iter().map(|k| hex::encode(k.verifying_key().to_bytes())).collect();
         let roster_bytes = serde_json::to_vec(&serde_json::json!({
             "version":1,"workload_id":hex::encode([1;32]),"membership_epoch":2,
@@ -385,12 +385,12 @@ mod tests {
         assert!(Outstanding::parse(&bytes,&pin(&bytes),&roster,&decision).is_err());
         assert!(verified_receipts(&roster,&outstanding,&report,&[9;32],dir.path()).is_err());
         assert!(roster.check_member(&[1;32],8,&keys[0].verifying_key().to_bytes()).is_err());
-        assert!(roster.check_member(&[1;32],7,&SigningKey::generate(&mut OsRng).verifying_key().to_bytes()).is_err());
+        assert!(roster.check_member(&[1;32],7,&SigningKey::generate(&mut rand_crypto::rng()).verifying_key().to_bytes()).is_err());
     }
 
     #[test]
     fn roster_rejects_low_threshold_duplicate_keys_and_untrusted_pin() {
-        let key = hex::encode(SigningKey::generate(&mut OsRng).verifying_key().to_bytes());
+        let key = hex::encode(SigningKey::generate(&mut rand_crypto::rng()).verifying_key().to_bytes());
         let build = |required: usize, members: Vec<String>| serde_json::to_vec(&serde_json::json!({
             "version":1,"workload_id":hex::encode([1;32]),"membership_epoch":1,
             "writer_epoch":1,"required":required,"members":members

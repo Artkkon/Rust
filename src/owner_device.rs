@@ -206,8 +206,8 @@ mod tests {
     fn rejects_wrong_owner_device_root_authorization_and_malformed_record() {
         let (first, phrase, passphrase) = owner();
         let (second, _, _) = owner();
-        let key = SigningKey::generate(&mut OsRng);
-        let other = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
+        let other = SigningKey::generate(&mut rand_crypto::rng());
         let public = key.verifying_key().to_bytes();
         let auth = first.authorize_device(&phrase, &passphrase, public).unwrap();
         let record = seal(&first, &key, &auth).unwrap();
@@ -226,8 +226,8 @@ mod tests {
     fn root_authorization_and_foreign_format_are_rejected_before_keyring_access() {
         let (first, phrase, passphrase) = owner();
         let (second, _, _) = owner();
-        let key = SigningKey::generate(&mut OsRng);
-        let other = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
+        let other = SigningKey::generate(&mut rand_crypto::rng());
         let public = key.verifying_key().to_bytes();
         let auth = first.authorize_device(&phrase, &passphrase, public).unwrap();
         verify_authorization(&first, &key, &auth).unwrap();

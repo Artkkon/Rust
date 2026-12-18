@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn user_scoped_record_round_trips_and_is_bound_to_instance() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let record = seal("9001", &key).unwrap();
         assert_eq!(open("9001", &record).unwrap().to_bytes(), key.to_bytes());
         assert!(open("9002", &record).is_err());
@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn malformed_records_are_rejected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let record = seal("9001", &key).unwrap();
         assert!(open("9001", &record[..record.len()-1]).is_err());
         let mut extra = record.clone();

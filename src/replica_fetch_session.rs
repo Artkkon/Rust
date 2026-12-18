@@ -90,7 +90,7 @@ mod tests{
     use crate::demo_payload_session::test_io::Duplex;
 
     fn fixture()->(Scope,Vec<u8>,PeerId,PeerId){
-        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let key=SigningKey::generate(&mut rand_crypto::rng());
         let host=Keypair::generate_ed25519().public().to_peer_id();
         let client=Keypair::generate_ed25519().public().to_peer_id();
         let context=Context{workload:[7;32],key_epoch:1,replica_epoch:1};

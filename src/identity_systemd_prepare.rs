@@ -146,7 +146,7 @@ fn prepare(root: &Path, instance: &str, legacy: &Path, source: Source,
             if identity::exists_checked(&directory)? || identity::exists_checked(legacy)? {
                 return Err("new identity requires an unused instance and no legacy key".into());
             }
-            SigningKey::generate(&mut OsRng)
+            SigningKey::generate(&mut rand_crypto::rng())
         }
         Source::Existing(expected) => {
             let path = if identity::exists_checked(&raw)? { raw.as_path() } else { legacy };
@@ -212,11 +212,11 @@ mod tests {
     fn migration_requires_pin_and_preserves_source_on_failure() {
         let root = crate::owner_file_access::private_test_dir();
         let legacy = root.path().join("legacy.key");
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_crypto::rng());
         let seed = Zeroizing::new(key.to_bytes());
         crate::owner_file_access::publish_new_private(&legacy, &seed[..]).unwrap();
         let expected = identity_systemd::peer(&key).unwrap();
-        let wrong = identity_systemd::peer(&SigningKey::generate(&mut OsRng)).unwrap();
+        let wrong = identity_systemd::peer(&SigningKey::generate(&mut rand_crypto::rng())).unwrap();
         assert!(prepare(root.path(), "9001", &legacy, Source::Existing(wrong), |_| panic!("must not seal")).is_err());
         assert!(prepare(root.path(), "9001", &legacy, Source::Existing(expected.clone()), |_| Err("injected encryption failure".into())).is_err());
         assert!(!root.path().join("node-9001").exists());

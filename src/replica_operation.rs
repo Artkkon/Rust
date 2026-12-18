@@ -252,7 +252,7 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let key = SigningKey::generate(&mut rand_crypto::rng());
             let receiver = peer();
             let roster = roster(&key,receiver,1);
             let head = Head::initial(&roster,receiver,Policy {profile:0,manifest:[2;32],envelope:[3;32]}).unwrap();
@@ -318,7 +318,7 @@ mod tests {
             }
             assert!(verify(&f.head,&f.roster,&input,&f.receiver,150,&bytes).is_err());
         }
-        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let key=SigningKey::generate(&mut rand_crypto::rng());
         let new=roster(&key,f.receiver,2);
         assert!(verify(&f.head,&new,&f.input(),&f.receiver,150,&bytes).is_err());
         assert!(issue(&f.head,&f.roster,&f.input(),110,200,&key).is_err());

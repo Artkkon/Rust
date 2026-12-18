@@ -347,7 +347,7 @@ mod tests{
         members.push(Member{peer:candidate,store:true,catch_up:false});
         let ctx=old.context();
         let roster=replica_membership::body(&Context{replica_epoch:ctx.replica_epoch+1,..ctx},&members).unwrap();
-        let next=SigningKey::generate(&mut rand::rngs::OsRng);
+        let next=SigningKey::generate(&mut rand_crypto::rng());
         let mut body=request_body(old,proposal,*blake3::hash(&roster).as_bytes(),remove,candidate,next.verifying_key().to_bytes()).unwrap();
         let sig=authority.sign(&owner_transcript(ctx,&body));
         body.extend(sig.to_bytes());
@@ -357,7 +357,7 @@ mod tests{
     #[test]
     fn four_of_five_and_exact_request_binding(){
         let keys:Vec<_>=(0..5).map(|_|Keypair::generate_ed25519()).collect();
-        let owner=SigningKey::generate(&mut rand::rngs::OsRng);
+        let owner=SigningKey::generate(&mut rand_crypto::rng());
         let ctx=Context{workload:[1;32],key_epoch:1,replica_epoch:1};
         let roster=old(&keys,&owner,ctx);
         let candidate=Keypair::generate_ed25519();
@@ -426,7 +426,7 @@ mod tests{
     #[test]
     fn live_authorization_is_separate_and_expiry_never_unlocks_vote(){
         let keys:Vec<_>=(0..5).map(|_|Keypair::generate_ed25519()).collect();
-        let owner=SigningKey::generate(&mut rand::rngs::OsRng);
+        let owner=SigningKey::generate(&mut rand_crypto::rng());
         let ctx=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
         let roster=old(&keys,&owner,ctx);
         let candidate=Keypair::generate_ed25519().public().to_peer_id();
@@ -469,7 +469,7 @@ mod tests{
     #[test]
     fn conflicting_roster_and_key_epoch_share_slot_and_corruption_fails_closed(){
         let keys:Vec<_>=(0..5).map(|_|Keypair::generate_ed25519()).collect();
-        let owner=SigningKey::generate(&mut rand::rngs::OsRng);
+        let owner=SigningKey::generate(&mut rand_crypto::rng());
         let ctx=Context{workload:[7;32],key_epoch:1,replica_epoch:2};
         let a=old(&keys,&owner,ctx);
         let b=old(&keys,&owner,Context{key_epoch:2,..ctx});

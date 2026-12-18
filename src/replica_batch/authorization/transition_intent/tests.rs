@@ -37,7 +37,7 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
         let draft=inputs.check().unwrap();
         let state_dir=case.dir.path().join("device-state");
         let state_pin=crate::repair_device_state::initialize(&state_dir,&owner,&phrase,&pass).unwrap();
-        let device=SigningKey::generate(&mut OsRng);
+        let device=SigningKey::generate(&mut rand_crypto::rng());
         let public=device.verifying_key().to_bytes();
         let state=State::load(&state_dir,&owner,1,&state_pin).unwrap();
         let cert=owner.authorize_device(&phrase,&pass,public).unwrap().enrollment_signature().unwrap();
@@ -213,7 +213,7 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
 
             // Both alternative ballots are independently valid, with a
             // full quorum. Neither belongs to the exact audited DHPQ.
-            let other_authority=SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+            let other_authority=SigningKey::generate(&mut rand_crypto::rng()).verifying_key().to_bytes();
             for (proposal_pin,authority) in [([17;32],next_signer.public_key()),(package_pin,other_authority)] {
                 let mut other=vote::request_body(&draft.plan.predecessor,proposal_pin,
                     *blake3::hash(&roster).as_bytes(),draft.plan.remove,draft.plan.candidate,authority).unwrap();
@@ -269,7 +269,7 @@ fn transition_intent_binds_historical_preparation_fresh_read_and_current_authori
         assert_eq!(snapshot(case.dir.path()),before_audit);
         let state=State::load(&state_dir,&owner,1,&state_pin).unwrap();
         assert!(state.publish_transition_proposal(predecessor,&alternate).is_err());
-        let other=SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let other=SigningKey::generate(&mut rand_crypto::rng()).verifying_key().to_bytes();
         let next=state.revoke(&owner,other,&phrase,&pass).unwrap();
         let state=State::load(&state_dir,&owner,2,&next).unwrap();
         state.require_active(&owner,&public).unwrap();

@@ -789,7 +789,7 @@ mod tests {
         use crate::{replica_lab::{self,Ticket},replica_membership::{self,Context,Member},
             replica_operation::Policy,replica_session,replica_grant::Permission,replica_receipt};
         let (dir,fresh,signer,record)=fixture();
-        let authority=ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority=ed25519_dalek::SigningKey::generate(&mut rand_crypto::rng());
         let host=Keypair::generate_ed25519();
         let receiver=host.public().to_peer_id();
         let context=Context{workload:*fresh.workload.as_bytes(),key_epoch:1,replica_epoch:1};

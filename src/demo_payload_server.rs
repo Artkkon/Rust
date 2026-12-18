@@ -149,7 +149,7 @@ mod tests {
             host: PeerId::from(Keypair::generate_ed25519().public()),
             challenge: [0; 32],
         };
-        (dir, root, bytes, scope, SigningKey::generate(&mut OsRng))
+        (dir, root, bytes, scope, SigningKey::generate(&mut rand_crypto::rng()))
     }
 
     fn pair() -> (Duplex, Duplex) {

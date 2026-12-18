@@ -78,7 +78,7 @@ fn init_at(root:&Path,instance:&str,legacy:&Path)->Result<PeerId,Error>{
     }
     identity::ensure_state_root(root)?;
     crate::owner_file_access::init_private_directory(&directory)?;
-    let signing_key=ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let signing_key=ed25519_dalek::SigningKey::generate(&mut rand_crypto::rng());
     let peer=NodeIdentity{signing_key:signing_key.clone()}.to_libp2p_keypair()?.public().to_peer_id();
     identity::publish_dpapi(instance,&directory.join(identity::DPAPI_FILE),&signing_key)?;
     load_at(root,instance,&peer)?;
@@ -125,7 +125,7 @@ mod tests{
     #[test]
     fn missing_identity_and_wrong_peer_never_generate_replacement(){
         let root=crate::owner_file_access::private_test_dir();
-        let signing_key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key=SigningKey::generate(&mut rand_crypto::rng());
         let peer=NodeIdentity{signing_key:signing_key.clone()}.to_libp2p_keypair().unwrap().public().to_peer_id();
         let wrong=Keypair::generate_ed25519().public().to_peer_id();
         assert!(checked_key(NodeIdentity{signing_key:signing_key.clone()},&wrong).is_err());
@@ -159,7 +159,7 @@ mod tests{
         let root=crate::owner_file_access::private_test_dir();
         let directory=root.path().join("node-dhrp-lab-test");
         crate::owner_file_access::init_private_directory(&directory).unwrap();
-        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let key=SigningKey::generate(&mut rand_crypto::rng());
         let peer=NodeIdentity{signing_key:key.clone()}.to_libp2p_keypair().unwrap().public().to_peer_id();
         let raw=directory.join("identity.ed25519");
         let seed=zeroize::Zeroizing::new(key.to_bytes());

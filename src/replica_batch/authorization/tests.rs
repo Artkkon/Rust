@@ -33,7 +33,7 @@ impl Lab {
         publish_new_private(&saved,draft.text.as_bytes()).unwrap();
         let state=case.dir.path().join("device-state");
         let state_pin=crate::repair_device_state::initialize(&state,&owner,&phrase,&pass).unwrap();
-        let device=SigningKey::generate(&mut OsRng);
+        let device=SigningKey::generate(&mut rand_crypto::rng());
         let request=Request{inputs,saved,draft_pin:*blake3::hash(draft.text.as_bytes()).as_bytes(),
             state,epoch:1,state_pin,device:device.verifying_key().to_bytes()};
         Self{case,owner,phrase,pass,signer,device,request}
@@ -149,7 +149,7 @@ fn newer_authorization_epoch_invalidates_approvals_even_for_retained_devices(){
     let draft=lab.request.check().unwrap();
     let state=lab.request.current(&draft).unwrap();
     let bytes=lab.sample(&draft,&state,100);
-    let other=SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+    let other=SigningKey::generate(&mut rand_crypto::rng()).verifying_key().to_bytes();
     let new=state.revoke(&lab.owner,other,&lab.phrase,&lab.pass).unwrap();
     let state=State::load(&lab.request.state,&lab.owner,2,&new).unwrap();
     state.require_active(&lab.owner,&lab.request.device).unwrap();

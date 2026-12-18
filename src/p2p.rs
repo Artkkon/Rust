@@ -1078,7 +1078,7 @@ pub async fn run_p2p_node(
                         }
                     }
                     SwarmEvent::Behaviour(HostingBehaviourEvent::Rpc(
-                        request_response::Event::Message { peer, message },
+                        request_response::Event::Message { peer, message, connection_id: _ },
                     )) => match message {
                         request_response::Message::Request {
                             request: HostRpcRequest::AttestationProbe { challenge },

@@ -77,7 +77,7 @@ mod tests {
         fn new(root:PathBuf)->Self{
             let host=Keypair::generate_ed25519();let sender=Keypair::generate_ed25519();
             let receiver=host.public().to_peer_id();let client=sender.public().to_peer_id();
-            let key=SigningKey::generate(&mut rand::rngs::OsRng);
+            let key=SigningKey::generate(&mut rand_crypto::rng());
             let ctx=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
             let bytes=replica_membership::issue(&ctx,&[Member{peer:receiver,store:true,catch_up:false}],&key).unwrap();
             let membership=VerifiedMembership::verify(&bytes,ctx,blake3::hash(&bytes).as_bytes(),key.verifying_key().as_bytes()).unwrap();
@@ -200,7 +200,7 @@ mod tests {
         let _guard=TESTS.lock().await;
         let dir=crate::owner_file_access::private_test_dir();
         let hosts=[Keypair::generate_ed25519(),Keypair::generate_ed25519()];
-        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let key=SigningKey::generate(&mut rand_crypto::rng());
         let members:Vec<_>=hosts.iter().map(|h|Member{
             peer:h.public().to_peer_id(),store:true,catch_up:false,
         }).collect();

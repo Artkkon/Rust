@@ -93,7 +93,7 @@ mod tests{
             let client=Keypair::generate_ed25519();
             let receiver=host.public().to_peer_id();
             let sender=Keypair::generate_ed25519().public().to_peer_id();
-            let key=SigningKey::generate(&mut rand::rngs::OsRng);
+            let key=SigningKey::generate(&mut rand_crypto::rng());
             let context=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
             let roster=replica_membership::issue(&context,&[Member{peer:receiver,store:true,catch_up:false}],&key).unwrap();
             let membership_hash=*blake3::hash(&roster).as_bytes();
@@ -361,7 +361,7 @@ mod tests{
         let client=Keypair::generate_ed25519();
         let client_id=client.public().to_peer_id();
         let sender=Keypair::generate_ed25519().public().to_peer_id();
-        let key=SigningKey::generate(&mut rand::rngs::OsRng);
+        let key=SigningKey::generate(&mut rand_crypto::rng());
         let context=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
         let roster=replica_membership::issue(&context,&[
             Member{peer:first,store:true,catch_up:false},Member{peer:receiver,store:true,catch_up:false},
