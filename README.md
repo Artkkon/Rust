@@ -101,6 +101,15 @@ affects the manifest fingerprint. Compare both with independently trusted
 values to detect a change. The output supplies no signature, proof of origin,
 execution permission, or guarantee that a later read sees the same bytes.
 
+To require an exact match, append `--expect-sha256 MANIFEST_HEX WASM_HEX`
+after `--wasm app.wasm`. Supply both expected digests from an independent
+trusted record, manifest first. Each must contain exactly 64 hexadecimal
+digits, in either case, without spaces or a prefix. Pass the original files
+unchanged between systems. Converting CRLF to LF also changes the digest.
+A mismatch or failed static check returns a nonzero exit code with a reason
+on stderr and no success output. The limits file is validated separately and
+is outside this pair of fingerprints.
+
 ## Running a node
 
 ```bash

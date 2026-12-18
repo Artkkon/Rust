@@ -10,9 +10,16 @@ use std::path::Path;
 use wasmparser::{types::EntityType, ValType, Validator};
 
 pub(super) const USAGE: &str =
-    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm>]";
+    "Usage: decentralhost check-manifest <manifest.json> --limits <host-limits.json> [--wasm <module.wasm> [--expect-sha256 <manifest-hex> <wasm-hex>]]";
 const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+fn parse_sha256(value: OsString) -> Result<[u8; 32], String> {
+    let invalid = "Expected a SHA-256 digest of exactly 64 hexadecimal digits";
+    let mut digest = [0; 32];
+    hex::decode_to_slice(value.to_str().ok_or(invalid)?, &mut digest).map_err(|_| invalid)?;
+    Ok(digest)
+}
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let manifest_path = args.next().ok_or(USAGE)?;
@@ -23,6 +30,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
     let wasm_path = match args.next() {
         None => None,
         Some(flag) if flag == "--wasm" => Some(args.next().ok_or(USAGE)?),
+        _ => return Err(USAGE.into()),
+    };
+    let expected = match args.next() {
+        None => None,
+        Some(flag) if wasm_path.is_some() && flag == "--expect-sha256" => Some((
+            parse_sha256(args.next().ok_or(USAGE)?)?,
+            parse_sha256(args.next().ok_or(USAGE)?)?,
+        )),
         _ => return Err(USAGE.into()),
     };
     if args.next().is_some() {
@@ -42,10 +57,23 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
             return Err("HTTP check requires a wasm manifest with an inbound TCP port".into());
         }
         let wasm = read_bounded(Path::new(&path), MAX_WASM_BYTES, "16 MiB")?;
+        let manifest_hash: [u8; 32] = Sha256::digest(&manifest_bytes).into();
+        let wasm_hash: [u8; 32] = Sha256::digest(&wasm).into();
+        if let Some((expected_manifest, expected_wasm)) = expected {
+            if manifest_hash != expected_manifest {
+                return Err("Manifest SHA256 mismatch".into());
+            }
+            if wasm_hash != expected_wasm {
+                return Err("WASM SHA256 mismatch".into());
+            }
+        }
         check_http_module(&wasm, manifest.resources.memory_mb)?;
+        if expected.is_some() {
+            println!("Both SHA256 fingerprints match the supplied values.");
+        }
         println!("Static HTTP interface checked. No module executed or placement authorized.");
-        println!("manifest SHA256 {:x}", Sha256::digest(&manifest_bytes));
-        println!("wasm SHA256 {:x}", Sha256::digest(&wasm));
+        println!("manifest SHA256 {}", hex::encode(manifest_hash));
+        println!("wasm SHA256 {}", hex::encode(wasm_hash));
     }
     println!(
         "Workload {} fits the supplied limits.",

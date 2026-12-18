@@ -130,6 +130,10 @@ fn requires_both_paths_and_rejects_extra_arguments() {
 }
 
 fn check_wasm(dir: &Path) -> Output {
+    check_with_args(dir, &[])
+}
+
+fn check_with_args(dir: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rust"))
         .current_dir(dir)
         .args([
@@ -140,6 +144,7 @@ fn check_wasm(dir: &Path) -> Output {
             "--wasm",
             "app.wasm",
         ])
+        .args(extra)
         .output()
         .unwrap()
 }
@@ -155,6 +160,74 @@ const HTTP: &str = r#"(module
     (memory (export "memory") 1)
     (func (export "handle_http") (param i32) (result i64) i64.const 0)
     (func $trap unreachable) (start $trap))"#;
+
+#[test]
+fn pins_cover_both_exact_files_and_do_not_bypass_validation() {
+    use sha2::{Digest, Sha256};
+    let temp = package_dir();
+    let dir = temp.path();
+    let wasm = wat::parse_str(HTTP).unwrap();
+    let path = dir.join("app.wasm");
+    std::fs::write(&path, &wasm).unwrap();
+    let m = format!("{:X}", Sha256::digest(MANIFEST.as_bytes()));
+    let w = format!("{:x}", Sha256::digest(&wasm));
+    let verify = |a: &str, b: &str| check_with_args(dir, &["--expect-sha256", a, b]);
+    let out = verify(&m, &w);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Both SHA256 fingerprints match"));
+    assert_rejected(verify(&w, &m), "Manifest SHA256 mismatch");
+
+    let manifest = dir.join("workload.json");
+    std::fs::write(&manifest, format!("{MANIFEST} ")).unwrap();
+    assert_rejected(verify(&m, &w), "Manifest SHA256 mismatch");
+    std::fs::write(manifest, MANIFEST).unwrap();
+    std::fs::write(
+        &path,
+        wat::parse_str(HTTP.replace("const 0", "const 1")).unwrap(),
+    )
+    .unwrap();
+    assert_rejected(verify(&m, &w), "WASM SHA256 mismatch");
+    let invalid = b"invalid";
+    std::fs::write(path, invalid).unwrap();
+    assert_rejected(
+        verify(&m, &hex::encode(Sha256::digest(invalid))),
+        "binary WASM",
+    );
+}
+
+#[test]
+fn pins_are_a_strict_pair_after_wasm_only() {
+    let dir = package_dir();
+    let good = "a".repeat(64);
+    let flag = "--expect-sha256";
+    let check = |args: &[&str]| check_with_args(dir.path(), args);
+    for bad in [
+        "".into(),
+        "0".repeat(63),
+        "0".repeat(65),
+        "z".repeat(64),
+        format!(" {good}"),
+    ] {
+        assert_rejected(check(&[flag, &bad, &good]), "64 hexadecimal");
+        assert_rejected(check(&[flag, &good, &bad]), "64 hexadecimal");
+    }
+    assert_rejected(check(&[flag, &good]), "Usage:");
+    assert_rejected(check(&[flag, &good, &good, flag, &good, &good]), "Usage:");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust"))
+        .current_dir(dir.path())
+        .args([
+            "check-manifest",
+            "workload.json",
+            "--limits",
+            "host limits.json",
+            flag,
+            &good,
+            &good,
+        ])
+        .output()
+        .unwrap();
+    assert_rejected(out, "Usage:");
+}
 
 #[test]
 fn checks_exact_files_without_running_the_start_function() {
