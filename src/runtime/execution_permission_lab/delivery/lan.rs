@@ -183,7 +183,10 @@ mod physical_lan {
                 .unwrap();
             println!("READY");
             let result = pending.serve().await;
-            if mode == "wrong-noise" {
+            if mode == "disconnect" {
+                let err = result.unwrap_err();
+                println!("HOST_NOT_ACKNOWLEDGED {:?}", err.kind());
+            } else if mode == "wrong-noise" {
                 let err = result.unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
                 assert_eq!(err.to_string(), "DHPF Noise peer differs from local pin");
@@ -208,6 +211,36 @@ mod physical_lan {
             let mut go = String::new();
             println!("CLIENT_WAIT");
             std::io::stdin().read_line(&mut go).unwrap();
+            if mode == "disconnect" {
+                use futures::{AsyncReadExt, AsyncWriteExt};
+                let request = query(route.routed(context(&scope, &authority, c).unwrap())).unwrap();
+                let result = bounded(EXCHANGE, async {
+                    dial_at(&key, route.host_ip, route.port, h)
+                        .await?
+                        .exchange_protocol(PROTOCOL, |mut stream, _, _| async move {
+                            stream.write_all(&request).await?;
+                            stream.flush().await?;
+                            let mut echo = [0; 64];
+                            stream.read_exact(&mut echo).await?;
+                            assert_eq!(echo, request);
+                            let mut bytes = vec![0; RESPONSE.len()];
+                            stream.read_exact(&mut bytes).await?;
+                            assert_eq!(bytes, RESPONSE);
+                            let mut nonce = [0; 32];
+                            stream.read_exact(&mut nonce).await?;
+                            assert_ne!(nonce, [0; 32]);
+                            println!("CLIENT_DISCONNECT_BEFORE_ACK");
+                            Err::<(), _>(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "intentional test disconnect",
+                            ))
+                        })
+                        .await
+                })
+                .await;
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+                return;
+            }
             if mode == "wrong-source" {
                 let result = route.fetch(&key, &scope, &authority).await;
                 assert!(result.is_err());
