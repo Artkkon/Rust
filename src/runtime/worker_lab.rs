@@ -153,6 +153,17 @@ pub(super) fn supervise(
     budget: Duration,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Outcome> {
+    supervise_with_reply(root, mode, budget, cancelled).map(|(status, _)| status)
+}
+
+// Transfer the exact buffer that passed the supervisor checks. A reply on disk
+// by itself is never sufficient, including after cancellation or a late exit.
+pub(super) fn supervise_with_reply(
+    root: &Path,
+    mode: &str,
+    budget: Duration,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<(Outcome, Option<Vec<u8>>)> {
     let deadline = Instant::now()
         .checked_add(budget)
         .ok_or_else(|| io::Error::other("invalid budget"))?;
@@ -167,18 +178,18 @@ pub(super) fn supervise(
     };
     let cmd = command(root, mode)?;
     if let Some(reason) = interrupted() {
-        return Ok(reason);
+        return Ok((reason, None));
     }
     let (mut running, _limits) = start(cmd)?;
     let pid = running.0.id();
     loop {
         if let Some(reason) = interrupted() {
             running.stop()?;
-            return Ok(reason);
+            return Ok((reason, None));
         }
         if let Some(status) = running.0.try_wait()? {
             if !status.success() {
-                return Ok(Outcome::Failed);
+                return Ok((Outcome::Failed, None));
             }
             break;
         }
@@ -187,7 +198,7 @@ pub(super) fn supervise(
     // A killed job can report exit code zero on Windows. Require a final
     // event from the trusted harness even when its reply looks complete.
     if !completed(root, pid)? {
-        return Ok(Outcome::Failed);
+        return Ok((Outcome::Failed, None));
     }
     // A test filter matching zero tests can also exit successfully.
     let mut reply = Vec::new();
@@ -195,16 +206,19 @@ pub(super) fn supervise(
         .take(RESPONSE.len() as u64 + 1)
         .read_to_end(&mut reply)?;
     if let Some(reason) = interrupted() {
-        return Ok(reason);
+        return Ok((reason, None));
     }
     let mut ready = Vec::new();
     File::open(root.join("ready"))?
         .take(5)
         .read_to_end(&mut ready)?;
     if ready != pid.to_be_bytes() || reply != RESPONSE {
-        return Ok(Outcome::Failed);
+        return Ok((Outcome::Failed, None));
     }
-    Ok(interrupted().unwrap_or(Outcome::Completed))
+    match interrupted() {
+        Some(reason) => Ok((reason, None)),
+        None => Ok((Outcome::Completed, Some(reply))),
+    }
 }
 
 #[test]

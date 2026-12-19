@@ -47,7 +47,7 @@ fn encode(bound: &[u8; 32], outcome: &Outcome) -> Vec<u8> {
 }
 
 pub(super) struct Pending {
-    path: PathBuf,
+    dir: PathBuf,
     bound: [u8; 32],
 }
 
@@ -62,14 +62,26 @@ impl Pending {
         let bound = binding(scope, authority)?;
         let dir = directory(root, consumption_id(scope, authority));
         init_private_directory(&dir)?;
-        Ok(Self {
-            path: dir.join("report"),
-            bound,
-        })
+        Ok(Self { dir, bound })
     }
 
-    pub(super) fn publish(self, outcome: &Outcome) -> Result<(), &'static str> {
-        publish_new_private(&self.path, &encode(&self.bound, outcome))
+    pub(super) fn publish(
+        self,
+        outcome: &Outcome,
+        reply: Option<&[u8]>,
+    ) -> Result<(), &'static str> {
+        match (outcome, reply) {
+            (Outcome::Completed, Some(bytes)) if bytes == RESPONSE => {
+                publish_new_private(&self.dir.join("response"), bytes)
+                    .map_err(|_| "response publication uncertain")?;
+            }
+            (Outcome::Completed, _) | (_, Some(_)) => {
+                return Err("inconsistent supervisor response");
+            }
+            (_, None) => {}
+        }
+        // Publish the report last. Never expose an orphan response as a result.
+        publish_new_private(&self.dir.join("report"), &encode(&self.bound, outcome))
             .map_err(|_| "outcome publication uncertain")
     }
 }
@@ -96,4 +108,24 @@ pub(super) fn lookup(root: &Path, expected: &Scope, authority: &VerifyingKey) ->
     ]
     .into_iter()
     .find(|candidate| encode(&bound, candidate) == bytes)
+}
+
+// Status-only reports remain readable via lookup. Never synthesize missing
+// output from the demo constant, even when a legacy report says Completed.
+pub(super) fn lookup_reply(
+    root: &Path,
+    expected: &Scope,
+    authority: &VerifyingKey,
+) -> Option<Vec<u8>> {
+    if lookup(root, expected, authority)? != Outcome::Completed {
+        return None;
+    }
+    let path = directory(root, consumption_id(expected, authority)).join("response");
+    let file = open_regular(&path, true).ok()?;
+    let mut bytes = Vec::with_capacity(RESPONSE.len() + 1);
+    file.take((RESPONSE.len() + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    // lookup matched the canonical Completed digest of exactly RESPONSE.
+    (bytes == RESPONSE).then_some(bytes)
 }

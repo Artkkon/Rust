@@ -677,13 +677,22 @@ fn run_fixed_demo(
         return Err("lab clock moved backwards");
     }
     scope.verify_expected(expected, authority, signature, after)?;
-    let observed =
-        super::worker_lab::supervise(worker, "demo", std::time::Duration::from_secs(15), || false)
-            .map_err(|_| "worker outcome unknown")?;
-    pending.publish(&observed)?;
-    outcome::lookup(root, expected, authority)
-        .filter(|recorded| recorded == &observed)
-        .ok_or("outcome readback uncertain")
+    let (observed, reply) = super::worker_lab::supervise_with_reply(
+        worker,
+        "demo",
+        std::time::Duration::from_secs(15),
+        || false,
+    )
+    .map_err(|_| "worker outcome unknown")?;
+    pending.publish(&observed, reply.as_deref())?;
+    if let Some(bytes) = reply {
+        if outcome::lookup_reply(root, expected, authority) != Some(bytes) {
+            return Err("response readback uncertain");
+        }
+    } else if outcome::lookup(root, expected, authority).as_ref() != Some(&observed) {
+        return Err("outcome readback uncertain");
+    }
+    Ok(observed)
 }
 
 #[cfg(any(windows, target_os = "linux"))]

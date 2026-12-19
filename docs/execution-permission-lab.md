@@ -128,3 +128,24 @@ may have made the file visible, so a subsequent read can still find a report.
 This is a local observation for a trusted test directory, with no remote proof,
 authenticated status protocol, atomic multi-file snapshot or power-loss
 guarantee. The checksum cannot detect deliberate rewriting by the same user.
+
+### Recovering the fixed demo response
+
+The supervisor moves its validated buffer to the publisher only on Completed.
+The publisher creates a private `response` in the reserved outcome directory
+before the existing DHOR v1 `report`. Both files use exclusive publication.
+The normal path reads back the result before reporting success. Failed,
+Timeout and Cancelled accept no payload.
+
+A local caller can use `outcome::lookup_reply` with the retained scope and
+pinned authority. It requires a matching Completed report, both consumption
+markers and the exact fixed demo bytes. The read limit is the fixed response
+length plus one byte. Missing, truncated, altered or oversized data yields
+None. The response never comes from a reconstructed constant or a second
+read of the worker's scratch file.
+
+After a crash between publications the response alone cannot be retrieved
+through this interface. Historic status-only reports still support lookup.
+A missing payload does not erase a recorded status or authorize a retry.
+This experiment stores only the public fixture. It introduces no network
+endpoint, arbitrary workload retention policy or remote authentication.
