@@ -121,3 +121,98 @@ impl Inbox {
         .map_err(io::Error::other)?
     }
 }
+
+#[cfg(test)]
+mod independent_inbox {
+    use super::*;
+    fn session(context: [u8; 32], n: u8) -> ([u8; QUERY_SIZE], [u8; 32], [u8; 32]) {
+        let mut q = [n; QUERY_SIZE];
+        q[..32].copy_from_slice(&context);
+        let nonce = [n + 1; 32];
+        (q, nonce, confirmation(&receipt(&q, RESPONSE, &nonce)))
+    }
+
+    #[tokio::test]
+    async fn recovery_and_first_confirmation_are_immutable() {
+        let root = crate::owner_file_access::private_test_dir();
+        let ctx = [7; 32];
+        let slot = || Inbox::new(root.path(), ctx);
+        assert_eq!(slot().recover(), Recovery::Unknown);
+        assert!(slot().save(b"wrong").await.is_err());
+        assert_eq!(slot().recover(), Recovery::Unknown);
+        slot().save(RESPONSE).await.unwrap();
+        assert_eq!(slot().recover(), Recovery::Saved(RESPONSE.to_vec()));
+        let (q, n, f) = session(ctx, 1);
+        slot().confirm(q, n, f).await.unwrap();
+        let snapshot = |p: &Path| {
+            (
+                std::fs::read(p).unwrap(),
+                std::fs::metadata(p).unwrap().modified().unwrap(),
+            )
+        };
+        let data = snapshot(&slot().data);
+        let proof = snapshot(&slot().proof);
+        let (q2, n2, f2) = session(ctx, 3);
+        assert!(slot().confirm(q2, n2, f).await.is_err());
+        slot()
+            .save(RESPONSE)
+            .await
+            .unwrap()
+            .confirm(q2, n2, f2)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                slot().recover(),
+                Recovery::ConfirmedAtLeastOnce(RESPONSE.to_vec())
+            );
+            assert_eq!(snapshot(&slot().data), data);
+            assert_eq!(snapshot(&slot().proof), proof);
+        }
+        let foreign = Inbox::new(root.path(), [8; 32]);
+        publish_new_private(&foreign.data, &data.0).unwrap();
+        publish_new_private(&foreign.proof, &proof.0).unwrap();
+        assert_eq!(foreign.recover(), Recovery::Unknown);
+        std::fs::remove_file(&slot().data).unwrap();
+        assert_eq!(slot().recover(), Recovery::Unknown);
+    }
+
+    #[tokio::test]
+    async fn corrupt_occupied_files_are_not_replaced() {
+        let ctx = [7; 32];
+        let (q, n, f) = session(ctx, 1);
+        let data = [DATA, &ctx[..], RESPONSE].concat();
+        let proof = [FINAL, &q[..], &n[..], &f[..]].concat();
+        for is_proof in [false, true] {
+            let raw = if is_proof { &proof } else { &data };
+            let mut variants = vec![
+                raw[..raw.len() - 1].to_vec(),
+                [raw.as_slice(), &[0]].concat(),
+            ];
+            for i in [0, 5, 6, raw.len() - 1] {
+                let mut changed = raw.clone();
+                changed[i] ^= 1;
+                variants.push(changed);
+            }
+            for bad in variants {
+                let root = crate::owner_file_access::private_test_dir();
+                let slot = || Inbox::new(root.path(), ctx);
+                let path = if is_proof {
+                    slot().save(RESPONSE).await.unwrap();
+                    slot().proof
+                } else {
+                    slot().data
+                };
+                publish_new_private(&path, &bad).unwrap();
+                if is_proof {
+                    assert_eq!(slot().recover(), Recovery::Saved(RESPONSE.to_vec()));
+                    assert!(slot().confirm(q, n, f).await.is_err());
+                } else {
+                    assert_eq!(slot().recover(), Recovery::Unknown);
+                    assert!(slot().save(RESPONSE).await.is_err());
+                }
+                assert_eq!(std::fs::read(path).unwrap(), bad);
+            }
+        }
+    }
+}

@@ -297,3 +297,308 @@ async fn fetch_into(
     })
     .await
 }
+
+#[cfg(test)]
+mod independent_client_storage {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    struct Stream<'a> {
+        input: futures::io::Cursor<Vec<u8>>,
+        written: Vec<u8>,
+        root: &'a Path,
+        context: [u8; 32],
+        saved: bool,
+        stall: bool,
+        fail_ack: bool,
+    }
+    impl AsyncRead for Stream<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            match Pin::new(&mut self.input).poll_read(cx, buf) {
+                Poll::Ready(Ok(0)) if self.stall => Poll::Pending,
+                other => other,
+            }
+        }
+    }
+    impl AsyncWrite for Stream<'_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.written.len() == QUERY_SIZE {
+                if self.saved {
+                    assert!(matches!(
+                        Inbox::new(self.root, self.context).recover(),
+                        Recovery::Saved(_) | Recovery::ConfirmedAtLeastOnce(_)
+                    ));
+                } else {
+                    assert_eq!(
+                        Inbox::new(self.root, self.context).recover(),
+                        Recovery::Unknown
+                    );
+                }
+                if self.fail_ack {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "test disconnect before ACK",
+                    )));
+                }
+            }
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn save_precedes_ack_and_final_requires_eof() {
+        let ctx = [7; 32];
+        let q = query(ctx).unwrap();
+        let n = [9; 32];
+        let ack = receipt(&q, RESPONSE, &n);
+        let f = confirmation(&ack);
+        for mode in 0..10 {
+            let root = crate::owner_file_access::private_test_dir();
+            let slot = || Inbox::new(root.path(), ctx);
+            let mut input = [q.as_slice(), RESPONSE, &n, &f].concat();
+            match mode {
+                1 => {
+                    input[0] ^= 1;
+                }
+                2 => {
+                    input[QUERY_SIZE] ^= 1;
+                }
+                3 => {
+                    input[QUERY_SIZE + RESPONSE.len()..QUERY_SIZE + RESPONSE.len() + 32].fill(0);
+                }
+                4 => {
+                    input.truncate(input.len() - 32);
+                }
+                5 => {
+                    input.push(1);
+                }
+                6 => {
+                    let last = input.len() - 1;
+                    input[last] ^= 1;
+                }
+                9 => {
+                    let path = root.path().join(format!("{}.dhreply", hex::encode(ctx)));
+                    crate::owner_file_access::publish_new_private(&path, b"occupied").unwrap();
+                }
+                _ => {}
+            }
+            let mut stream = Stream {
+                input: futures::io::Cursor::new(input),
+                written: vec![],
+                root: root.path(),
+                context: ctx,
+                saved: mode != 8,
+                stall: mode == 7,
+                fail_ack: false,
+            };
+            let result = bounded(
+                std::time::Duration::from_secs(2),
+                receive(&mut stream, q, if mode == 8 { None } else { Some(slot()) }),
+            )
+            .await;
+            if mode == 0 || mode == 8 {
+                assert_eq!(result.unwrap(), RESPONSE);
+            } else {
+                assert!(result.is_err(), "mode {mode}");
+            }
+            if matches!(mode, 1 | 2 | 3 | 9) {
+                assert_eq!(stream.written, q);
+                assert_eq!(slot().recover(), Recovery::Unknown);
+            } else {
+                assert_eq!(stream.written, [q.as_slice(), &ack].concat());
+                let expected = match mode {
+                    0 => Recovery::ConfirmedAtLeastOnce(RESPONSE.to_vec()),
+                    8 => Recovery::Unknown,
+                    _ => Recovery::Saved(RESPONSE.to_vec()),
+                };
+                assert_eq!(slot().recover(), expected, "mode {mode}");
+            }
+            if mode == 8 {
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+            }
+        }
+        let root = crate::owner_file_access::private_test_dir();
+        let mut stream = Stream {
+            input: futures::io::Cursor::new([q.as_slice(), RESPONSE, &n, &f].concat()),
+            written: vec![],
+            root: root.path(),
+            context: ctx,
+            saved: true,
+            stall: false,
+            fail_ack: true,
+        };
+        assert!(
+            receive(&mut stream, q, Some(Inbox::new(root.path(), ctx)))
+                .await
+                .is_err()
+        );
+        assert_eq!(stream.written, q);
+        assert_eq!(
+            Inbox::new(root.path(), ctx).recover(),
+            Recovery::Saved(RESPONSE.to_vec())
+        );
+    }
+}
+
+#[cfg(test)]
+mod independent_recovery_network {
+    use super::super::*;
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    #[ignore = "subprocess helper"]
+    fn read_recovery_child() {
+        let root = std::env::var_os("DH_RECOVERY_TEST_ROOT").unwrap();
+        let host = std::env::var("DH_RECOVERY_TEST_HOST")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let client = std::env::var("DH_RECOVERY_TEST_CLIENT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (mut scope, authority, _) = restart_fixture();
+        scope.peer = host;
+        scope.wasm = Sha256::digest(super::super::super::build_demo_wasm_app()).into();
+        scope.resources = [1000, 512, 0, 0];
+        let root = std::path::Path::new(&root);
+        for _ in 0..2 {
+            assert_eq!(
+                recover(root, client, &scope, &authority),
+                Recovery::ConfirmedAtLeastOnce(RESPONSE.to_vec())
+            );
+        }
+        println!("CHILD_RECOVERY_READ_OK");
+    }
+
+    #[tokio::test]
+    async fn recovery_survives_host_removal() {
+        let host = Keypair::generate_ed25519();
+        let client = Keypair::generate_ed25519();
+        let (mut scope, authority, _) = restart_fixture();
+        scope.peer = host.public().to_peer_id();
+        scope.wasm = Sha256::digest(super::super::super::build_demo_wasm_app()).into();
+        scope.resources = [1000, 512, 0, 0];
+        let sig = SigningKey::from_bytes(&[12; 32]).sign(&scope.transcript().unwrap());
+        let policy = LabHostPolicy {
+            approved: true,
+            backend_supported: true,
+            privacy_satisfied: true,
+            maximum_resources: scope.resources,
+        };
+        let root = replay_fixture();
+        let worker = crate::owner_file_access::private_test_dir();
+        let registry = LabRegistry::default();
+        assert_eq!(
+            run_fixed_demo(
+                root.path(),
+                worker.path(),
+                &scope,
+                &scope,
+                &authority,
+                &sig,
+                || Ok(100),
+                &policy,
+                |id| registry.claim(id)
+            ),
+            Ok(super::super::super::worker_lab::Outcome::Completed)
+        );
+
+        let peer = client.public().to_peer_id();
+        let inbox = crate::owner_file_access::private_test_dir();
+        assert_eq!(
+            recover(inbox.path(), peer, &scope, &authority),
+            Recovery::Unknown
+        );
+        let pending = Pending::bind(root.path(), &host, peer, &scope, &authority)
+            .await
+            .unwrap();
+        let port = pending.port();
+        let (served, fetched) =
+            tokio::join!(pending.serve(), fetch(&client, port, &scope, &authority));
+        served.unwrap();
+        assert_eq!(fetched.unwrap(), RESPONSE);
+        assert_eq!(std::fs::read_dir(inbox.path()).unwrap().count(), 0);
+        let snapshot = || {
+            let mut entries: Vec<_> = std::fs::read_dir(inbox.path())
+                .unwrap()
+                .map(|e| {
+                    let p = e.unwrap().path();
+                    (
+                        p.clone(),
+                        std::fs::read(&p).unwrap(),
+                        std::fs::metadata(&p).unwrap().modified().unwrap(),
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let mut first = None;
+        for _ in 0..2 {
+            let pending = Pending::bind(root.path(), &host, peer, &scope, &authority)
+                .await
+                .unwrap();
+            let port = pending.port();
+            let (served, fetched) = tokio::join!(
+                pending.serve(),
+                fetch_saved(inbox.path(), &client, port, &scope, &authority)
+            );
+            served.unwrap();
+            assert_eq!(fetched.unwrap(), RESPONSE);
+            assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+            assert_eq!(
+                recover(inbox.path(), peer, &scope, &authority),
+                Recovery::ConfirmedAtLeastOnce(RESPONSE.to_vec())
+            );
+            let current = snapshot();
+            assert_eq!(current.len(), 2);
+            if let Some(ref previous) = first {
+                assert_eq!(&current, previous);
+            } else {
+                first = Some(current);
+            }
+        }
+        let foreign = Keypair::generate_ed25519().public().to_peer_id();
+        assert_eq!(
+            recover(inbox.path(), foreign, &scope, &authority),
+            Recovery::Unknown
+        );
+        let mut changed = scope.clone();
+        changed.manifest[0] ^= 1;
+        assert_eq!(
+            recover(inbox.path(), peer, &changed, &authority),
+            Recovery::Unknown
+        );
+        assert_records(root.path(), 1);
+        drop(worker);
+        drop(root);
+        let child=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","runtime::execution_permission_lab::delivery::independent_recovery_network::read_recovery_child","--ignored","--nocapture"])
+            .env("DH_RECOVERY_TEST_ROOT",inbox.path())
+            .env("DH_RECOVERY_TEST_HOST",scope.peer.to_string())
+            .env("DH_RECOVERY_TEST_CLIENT",peer.to_string())
+            .output().unwrap();
+        assert!(child.status.success(), "{:?}", child);
+        assert!(String::from_utf8_lossy(&child.stdout).contains("CHILD_RECOVERY_READ_OK"));
+        assert_eq!(snapshot(), first.unwrap());
+    }
+}
