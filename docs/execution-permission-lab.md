@@ -149,3 +149,32 @@ through this interface. Historic status-only reports still support lookup.
 A missing payload does not erase a recorded status or authorize a retry.
 This experiment stores only the public fixture. It introduces no network
 endpoint, arbitrary workload retention policy or remote authentication.
+
+### One-shot loopback delivery
+
+The test-only delivery module uses the existing loopback TCP, Noise and
+Yamux transport on an ephemeral port. Its protocol ID is
+`/decentralhost/lab/fixed-outcome/1.0.0`. It has no CLI or production listener.
+The host key must match the independently retained DHEX target. The host
+operator separately pins the authorized client PeerId. The client uses its
+own retained scope and authority. DHEX does not grant general read access.
+
+Before binding, the host snapshots a verified public demo response through
+`lookup_reply`. Later disk changes do not revoke that one snapshot. The stream
+handler receives only the client pin, query context and response bytes.
+It has no path, signing callback, worker or consumption operation.
+
+The request is 64 bytes followed by a write half-close. The first 32 bytes
+are SHA-256 over the ASCII domain `DecentralHost/FixedOutcomeQuery/v1`,
+a NUL, the 32-byte local report binding and the client PeerId bytes. The last
+32 bytes are a fresh nonzero client challenge. The host accepts one matching
+request from the pinned peer, echoes all 64 bytes, writes the fixed response
+and closes its write half. The client checks the echo, exact response and
+EOF. Both operations use the existing bounded exchange deadline.
+
+The challenge correlates the current exchange. It says nothing about the age
+of the original execution. Noise authenticates the channel. This is neither
+a transferable execution proof nor evidence that the client received a reply.
+On disconnect the delivery outcome may remain unknown. A new delivery needs
+another explicit bind and never re-executes the guest. No LAN or Relay path
+is enabled.

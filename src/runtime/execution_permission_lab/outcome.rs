@@ -16,7 +16,7 @@ fn directory(root: &Path, id: [u8; 32]) -> PathBuf {
 
 // The replay ID deliberately omits some scope fields. Bind the report to
 // the entire canonical scope as well as the independently pinned authority.
-fn binding(scope: &Scope, authority: &VerifyingKey) -> Result<[u8; 32], &'static str> {
+pub(super) fn binding(scope: &Scope, authority: &VerifyingKey) -> Result<[u8; 32], &'static str> {
     let mut hash = Sha256::new();
     hash.update(b"DecentralHost/LocalOutcome/v1\0");
     hash.update(authority.as_bytes());

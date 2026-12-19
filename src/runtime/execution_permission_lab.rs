@@ -649,6 +649,9 @@ impl LabRegistry {
 #[cfg(any(windows, target_os = "linux"))]
 mod outcome;
 
+#[cfg(any(windows, target_os = "linux"))]
+mod delivery;
+
 // Fixed embedded demo only. CPU millicores are NOT enforced by the existing
 // CPU-time quota; this fixture is not a general resource contract.
 #[cfg(any(windows, target_os = "linux"))]
