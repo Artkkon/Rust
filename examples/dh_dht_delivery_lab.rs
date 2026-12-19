@@ -265,6 +265,7 @@ async fn run() {
                     connections.insert(connection_id,r);
                     println!("ENDPOINT_CONNECTED route={r}");
                     if role=="send" {
+                        if phase==2 && failed && retry_started && r=='B' {phase=3;println!("BACKUP_CONNECTED_DURING_RETRY");}
                         assert!((phase==0 && r=='A') || (phase==3 && r=='B'));
                         let id=if phase==0 {1}else{2};
                         pending=Some(swarm.behaviour_mut().data.send_request(&other,payload(id)));
@@ -273,6 +274,7 @@ async fn run() {
                 },
                 SwarmEvent::ConnectionClosed{connection_id,..}=>{connections.remove(&connection_id);},
                 SwarmEvent::OutgoingConnectionError{peer_id,error,..} if role=="send" && peer_id==Some(other)=>{
+                    if phase==3 {println!("LATE_PRIMARY_DIAL_ERROR {error}");continue;}
                     assert!(failed && retry_started && phase==2);
                     println!("PRIMARY_UNREACHABLE {error}");
                     phase=3;
