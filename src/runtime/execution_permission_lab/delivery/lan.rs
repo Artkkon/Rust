@@ -76,7 +76,22 @@ impl Route {
             Listener::bind_at(host, self.port, self.host_ip, self.client_ip),
         )
         .await?;
-        Ok(Pending(listener, saved, PROTOCOL))
+        Ok(Pending::prepared(root, listener, saved, PROTOCOL))
+    }
+
+    pub fn history(
+        &self,
+        root: &Path,
+        expected: &Scope,
+        authority: &VerifyingKey,
+    ) -> super::History {
+        let Ok(base) = self
+            .check_host(expected)
+            .and_then(|_| context(expected, authority, self.client))
+        else {
+            return super::History::Unknown;
+        };
+        super::history::Slot::new(root, self.routed(base)).inspect()
     }
 
     pub async fn fetch(

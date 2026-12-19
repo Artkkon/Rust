@@ -1,6 +1,7 @@
 /target
 *.key
 *.dhti
+*.dhack
 *.dhwe
 /vault_slots
 *.jsonl

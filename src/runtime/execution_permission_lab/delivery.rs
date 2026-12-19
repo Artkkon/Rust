@@ -13,13 +13,15 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::{io, path::Path};
 
+mod history;
+pub(super) use history::History;
 pub(super) mod lan;
 
 const PROTOCOL: &str = "/decentralhost/lab/fixed-outcome/2.0.0";
 const QUERY_SIZE: usize = 64;
 
 // The pinned peer acknowledged this frame in the current Noise session.
-// This carries no durable or transferable evidence.
+// The return value itself is neither a signed proof nor a delivery log.
 #[derive(Debug)]
 pub(super) struct Acknowledged(());
 
@@ -101,6 +103,7 @@ impl Saved {
         self,
         stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
         remote: PeerId,
+        slot: history::Slot,
     ) -> io::Result<Acknowledged> {
         if remote != self.client {
             return Err(invalid("unexpected result client"));
@@ -122,16 +125,38 @@ impl Saved {
             return Err(invalid("result acknowledgement mismatch"));
         }
         expect_eof(stream).await?;
+        // A disconnect here may leave evidence on the host even if the
+        // client never sees the final confirmation.
+        slot.record(request, nonce, ack).await?;
         stream.write_all(&confirmation(&ack)).await?;
         stream.close().await?;
         Ok(Acknowledged(()))
     }
 }
 
-pub(super) struct Pending(Listener, Saved, &'static str);
+// Read only the historical record for this retained context. The original
+// worker and payload need not still be available.
+pub(super) fn history(
+    root: &Path,
+    client: PeerId,
+    expected: &Scope,
+    authority: &VerifyingKey,
+) -> History {
+    let Ok(key) = context(expected, authority, client) else {
+        return History::Unknown;
+    };
+    history::Slot::new(root, key).inspect()
+}
+
+pub(super) struct Pending(Listener, Saved, &'static str, history::Slot);
 
 impl Pending {
-    // Read once before binding. The stream handler has no access to the store.
+    fn prepared(root: &Path, listener: Listener, saved: Saved, protocol: &'static str) -> Self {
+        let slot = history::Slot::new(root, saved.context);
+        Self(listener, saved, protocol, slot)
+    }
+
+    // Snapshot the payload once. Only a pre-bound receipt slot is writable.
     pub(super) async fn bind(
         root: &Path,
         host: &Keypair,
@@ -141,7 +166,7 @@ impl Pending {
     ) -> io::Result<Self> {
         let saved = Saved::snapshot(root, host, client, expected, authority)?;
         let listener = bounded(EXCHANGE, Listener::bind(host, 0)).await?;
-        Ok(Self(listener, saved, PROTOCOL))
+        Ok(Self::prepared(root, listener, saved, PROTOCOL))
     }
 
     pub(super) fn port(&self) -> u16 {
@@ -149,13 +174,13 @@ impl Pending {
     }
 
     pub(super) async fn serve(self) -> io::Result<Acknowledged> {
-        let Self(listener, saved, protocol) = self;
+        let Self(listener, saved, protocol, slot) = self;
         bounded(EXCHANGE, async {
             listener
                 .accept(saved.client)
                 .await?
                 .exchange_protocol(protocol, |mut stream, remote, _| async move {
-                    saved.reply(&mut stream, remote).await
+                    saved.reply(&mut stream, remote, slot).await
                 })
                 .await
         })

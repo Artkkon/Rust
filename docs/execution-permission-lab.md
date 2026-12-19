@@ -161,8 +161,9 @@ own retained scope and authority. DHEX does not grant general read access.
 
 Before binding, the host snapshots a verified public demo response through
 `lookup_reply`. Later disk changes do not revoke that one snapshot. The stream
-handler receives only the client pin, query context and response bytes.
-It has no path, signing callback, worker or consumption operation.
+handler receives the client pin, query context, response bytes and a
+single pre-bound local receipt slot. It has no peer-controlled path,
+signing callback, worker or consumption operation.
 
 The request is 64 bytes. The client flushes and keeps writing enabled. The first 32 bytes
 are SHA-256 over the ASCII domain `DecentralHost/FixedOutcomeQuery/v1`,
@@ -214,7 +215,8 @@ binding remain unchanged. All fields have fixed lengths.
 3. After checking Q, R and S, the client writes the 32-byte SHA-256 digest A
    of ASCII `DecentralHost/FixedOutcomeAck/v2`, NUL, Q, R and S. It closes
    its write half. The host requires the matching A and EOF.
-4. The host writes SHA-256 of ASCII `DecentralHost/FixedOutcomeConfirmed/v2`,
+4. The host checks or records local history as described below.
+5. The host writes SHA-256 of ASCII `DecentralHost/FixedOutcomeConfirmed/v2`,
    NUL and A, then closes its write half. The client requires this exact
    confirmation and EOF before returning the response.
 
@@ -223,4 +225,35 @@ authenticates these messages. The digests alone prove neither identity nor
 execution. The acknowledgement concerns the received frame, with no evidence
 of client persistence, display or use. A client can lose the final confirmation
 after the host has verified its acknowledgement. A timeout or close error on
-either side does not establish non-delivery. No receipt is persisted.
+either side does not establish non-delivery.
+
+### First recorded acknowledgement
+
+The wire protocol stays at v2. The host selects a single private file named
+`<hex query context>.dhack` under the local root before accepting a connection.
+The context includes the scope, authority and client. LAN also includes the
+ordered address pair and port. Loopback deliberately ignores ephemeral ports.
+No client-supplied name is used.
+
+After validating the current acknowledgement and EOF, the host checks for a
+valid historical record. If absent it publishes one with exclusive creation
+and verifies it by reading it back before sending the final confirmation.
+An existing valid record stays unchanged. It never substitutes for a fresh
+acknowledgement. A malformed occupied file blocks publication and is not
+repaired. Concurrent first writers may see a publication conflict. An I/O
+error withholds the final confirmation. Blocking file work can finish after
+the network deadline, so a failed exchange can still leave a record.
+
+The 134-byte record is ASCII DHAC, bytes 0 and 1, Q (64), S (32) and A (32).
+Both challenges must be nonzero. The reader checks exact size, context and
+the acknowledgement digest against the fixed public response. With a locally
+retained scope, authority and client, use `delivery::history` for loopback
+or `Route::history` for LAN. These queries perform no writes, network calls
+or execution and do not need the worker or saved output files.
+
+`AcknowledgedAtLeastOnce` means a matching local record was found. It says
+nothing about the latest attempt, count or time. Otherwise the answer is
+`Unknown`. The record assumes a protected, stable directory and the same
+demo version. It is unsigned and provides no protection against local
+fabrication, deletion, rollback or power loss. No automatic retention policy
+or remote status endpoint is introduced.
