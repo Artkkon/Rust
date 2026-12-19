@@ -8,7 +8,7 @@ use libp2p::{PeerId, identity::Keypair};
 use sha2::{Digest, Sha256};
 use std::{io, net::Ipv4Addr, path::Path};
 
-const PROTOCOL: &str = "/decentralhost/lab/fixed-outcome/lan/1.0.0";
+const PROTOCOL: &str = "/decentralhost/lab/fixed-outcome/lan/2.0.0";
 
 // Both operators provision the same ordered tuple locally. Constructing it
 // never binds, dials, resolves names or changes the loopback defaults.

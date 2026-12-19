@@ -154,7 +154,7 @@ endpoint, arbitrary workload retention policy or remote authentication.
 
 The test-only delivery module uses the existing loopback TCP, Noise and
 Yamux transport on an ephemeral port. Its protocol ID is
-`/decentralhost/lab/fixed-outcome/1.0.0`. It has no CLI or production listener.
+`/decentralhost/lab/fixed-outcome/2.0.0`. It has no CLI or production listener.
 The host key must match the independently retained DHEX target. The host
 operator separately pins the authorized client PeerId. The client uses its
 own retained scope and authority. DHEX does not grant general read access.
@@ -164,20 +164,13 @@ Before binding, the host snapshots a verified public demo response through
 handler receives only the client pin, query context and response bytes.
 It has no path, signing callback, worker or consumption operation.
 
-The request is 64 bytes followed by a write half-close. The first 32 bytes
+The request is 64 bytes. The client flushes and keeps writing enabled. The first 32 bytes
 are SHA-256 over the ASCII domain `DecentralHost/FixedOutcomeQuery/v1`,
 a NUL, the 32-byte local report binding and the client PeerId bytes. The last
 32 bytes are a fresh nonzero client challenge. The host accepts one matching
-request from the pinned peer, echoes all 64 bytes, writes the fixed response
-and closes its write half. The client checks the echo, exact response and
-EOF. Both operations use the existing bounded exchange deadline.
-
-The challenge correlates the current exchange. It says nothing about the age
-of the original execution. Noise authenticates the channel. This is neither
-a transferable execution proof nor evidence that the client received a reply.
-On disconnect the delivery outcome may remain unknown. A new delivery needs
-another explicit bind and never re-executes the guest. No LAN or Relay path
-is enabled.
+request from the pinned peer. Both sides use the acknowledgement exchange
+below within their existing deadlines. No automatic retry or guest restart
+is triggered by a transport error. The loopback API cannot select LAN or Relay.
 
 ### Explicit private IPv4 delivery
 
@@ -201,10 +194,33 @@ listener rejects a different observed source IPv4 address, including one
 caused by routing or address translation. Both sides still require the
 pinned Noise identity. No alternative interface or destination is retried.
 
-The LAN protocol ID is `/decentralhost/lab/fixed-outcome/lan/1.0.0`.
+The LAN protocol ID is `/decentralhost/lab/fixed-outcome/lan/2.0.0`.
 The first 32 request bytes are SHA-256 over the ASCII domain
 `DecentralHost/FixedOutcomeLan/v1`, NUL, the original 32-byte loopback
 query context, host IPv4 octets, client IPv4 octets and big-endian u16 port.
-The challenge, echo, response and half-close rules are unchanged. A broken
-connection can leave receipt unknown. A new delivery needs a fresh explicit
-bind. No permit is consumed by delivery and no guest is launched.
+Both modes use the same challenge, echo and acknowledgement rules. A new
+delivery needs a fresh explicit bind. No permit is consumed by delivery.
+
+### In-session acknowledgement
+
+Version 2 is incompatible with the v1 half-close order. Negotiation offers
+only v2. The v1 domain labels for the unchanged query context and LAN
+binding remain unchanged. All fields have fixed lengths.
+
+1. The client flushes its 64-byte query Q. The host checks its context and
+   nonzero client challenge. The next client bytes belong to the acknowledgement.
+2. The host flushes Q, the exact saved public response R and a fresh nonzero
+   32-byte server challenge S, in that order.
+3. After checking Q, R and S, the client writes the 32-byte SHA-256 digest A
+   of ASCII `DecentralHost/FixedOutcomeAck/v2`, NUL, Q, R and S. It closes
+   its write half. The host requires the matching A and EOF.
+4. The host writes SHA-256 of ASCII `DecentralHost/FixedOutcomeConfirmed/v2`,
+   NUL and A, then closes its write half. The client requires this exact
+   confirmation and EOF before returning the response.
+
+A successful serve returns Acknowledged. Only the pinned Noise session
+authenticates these messages. The digests alone prove neither identity nor
+execution. The acknowledgement concerns the received frame, with no evidence
+of client persistence, display or use. A client can lose the final confirmation
+after the host has verified its acknowledgement. A timeout or close error on
+either side does not establish non-delivery. No receipt is persisted.

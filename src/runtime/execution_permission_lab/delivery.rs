@@ -15,8 +15,43 @@ use std::{io, path::Path};
 
 pub(super) mod lan;
 
-const PROTOCOL: &str = "/decentralhost/lab/fixed-outcome/1.0.0";
+const PROTOCOL: &str = "/decentralhost/lab/fixed-outcome/2.0.0";
 const QUERY_SIZE: usize = 64;
+
+// The pinned peer acknowledged this frame in the current Noise session.
+// This carries no durable or transferable evidence.
+#[derive(Debug)]
+pub(super) struct Acknowledged(());
+
+fn challenge() -> io::Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| invalid("cannot generate result challenge"))?;
+    if bytes == [0; 32] {
+        return Err(invalid("empty result challenge"));
+    }
+    Ok(bytes)
+}
+
+// The query covers both peer pins, the scope and (for LAN) the route.
+// The fresh host challenge follows the public bytes so an old receipt or a
+// client that only knows the fixed fixture cannot pre-send the acknowledgement.
+fn receipt(request: &[u8; QUERY_SIZE], bytes: &[u8], nonce: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"DecentralHost/FixedOutcomeAck/v2\0");
+    hash.update(request);
+    hash.update(bytes);
+    hash.update(nonce);
+    hash.finalize().into()
+}
+
+fn confirmation(ack: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"DecentralHost/FixedOutcomeConfirmed/v2\0");
+    hash.update(ack);
+    hash.finalize().into()
+}
 
 fn context(scope: &Scope, authority: &VerifyingKey, client: PeerId) -> io::Result<[u8; 32]> {
     let demo: [u8; 32] = Sha256::digest(super::super::build_demo_wasm_app()).into();
@@ -66,19 +101,30 @@ impl Saved {
         self,
         stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
         remote: PeerId,
-    ) -> io::Result<()> {
+    ) -> io::Result<Acknowledged> {
         if remote != self.client {
             return Err(invalid("unexpected result client"));
         }
         let mut request = [0; QUERY_SIZE];
         stream.read_exact(&mut request).await?;
-        expect_eof(stream).await?;
         if request[..32] != self.context || request[32..] == [0; 32] {
             return Err(invalid("unexpected result query"));
         }
+        let nonce = challenge()?;
         stream.write_all(&request).await?;
         stream.write_all(&self.bytes).await?;
-        stream.close().await
+        stream.write_all(&nonce).await?;
+        stream.flush().await?;
+
+        let mut ack = [0; 32];
+        stream.read_exact(&mut ack).await?;
+        if ack != receipt(&request, &self.bytes, &nonce) {
+            return Err(invalid("result acknowledgement mismatch"));
+        }
+        expect_eof(stream).await?;
+        stream.write_all(&confirmation(&ack)).await?;
+        stream.close().await?;
+        Ok(Acknowledged(()))
     }
 }
 
@@ -102,7 +148,7 @@ impl Pending {
         self.0.port
     }
 
-    pub(super) async fn serve(self) -> io::Result<()> {
+    pub(super) async fn serve(self) -> io::Result<Acknowledged> {
         let Self(listener, saved, protocol) = self;
         bounded(EXCHANGE, async {
             listener
@@ -122,7 +168,7 @@ async fn receive(
     request: [u8; QUERY_SIZE],
 ) -> io::Result<Vec<u8>> {
     stream.write_all(&request).await?;
-    stream.close().await?;
+    stream.flush().await?;
     let mut echo = [0; QUERY_SIZE];
     stream.read_exact(&mut echo).await?;
     if echo != request {
@@ -130,10 +176,25 @@ async fn receive(
     }
     let mut bytes = vec![0; RESPONSE.len()];
     stream.read_exact(&mut bytes).await?;
-    expect_eof(stream).await?;
     if bytes != RESPONSE {
         return Err(invalid("unexpected fixed response"));
     }
+    let mut nonce = [0; 32];
+    stream.read_exact(&mut nonce).await?;
+    if nonce == [0; 32] {
+        return Err(invalid("missing host challenge"));
+    }
+    let ack = receipt(&request, &bytes, &nonce);
+    stream.write_all(&ack).await?;
+    stream.close().await?;
+
+    // Keep driving the mux until the host has consumed the acknowledgement.
+    let mut confirmed = [0; 32];
+    stream.read_exact(&mut confirmed).await?;
+    if confirmed != confirmation(&ack) {
+        return Err(invalid("result confirmation mismatch"));
+    }
+    expect_eof(stream).await?;
     Ok(bytes)
 }
 
@@ -142,12 +203,7 @@ async fn receive(
 fn query(context: [u8; 32]) -> io::Result<[u8; QUERY_SIZE]> {
     let mut request = [0; QUERY_SIZE];
     request[..32].copy_from_slice(&context);
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut request[32..])
-        .map_err(|_| invalid("cannot generate result challenge"))?;
-    if request[32..] == [0; 32] {
-        return Err(invalid("invalid result request"));
-    }
+    request[32..].copy_from_slice(&challenge()?);
     Ok(request)
 }
 
