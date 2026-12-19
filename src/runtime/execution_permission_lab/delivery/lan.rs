@@ -241,6 +241,7 @@ mod independent_lan_admission {
 #[cfg(test)]
 mod physical_lan {
     use super::super::super::*;
+    use super::super::RESPONSE;
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     #[tokio::test]
