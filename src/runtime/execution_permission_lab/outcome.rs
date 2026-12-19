@@ -97,3 +97,286 @@ pub(super) fn lookup(root: &Path, expected: &Scope, authority: &VerifyingKey) ->
     .into_iter()
     .find(|candidate| encode(&bound, candidate) == bytes)
 }
+
+#[cfg(test)]
+mod independent_outcome {
+    use super::super::{LabHostPolicy, consume, replay_fixture, restart_fixture, run_fixed_demo};
+    use super::*;
+    use crate::owner_file_access::private_test_dir;
+    use ed25519_dalek::{Signature, Signer, SigningKey};
+    use std::{fs, process::Command, time::Duration};
+
+    fn fixture() -> (Scope, VerifyingKey, Signature, LabHostPolicy) {
+        let (mut scope, authority, _) = restart_fixture();
+        scope.wasm = Sha256::digest(crate::runtime::build_demo_wasm_app()).into();
+        scope.resources = [1000, 512, 0, 0];
+        let sig = SigningKey::from_bytes(&[12; 32]).sign(&scope.transcript().unwrap());
+        let policy = LabHostPolicy {
+            approved: true,
+            backend_supported: true,
+            privacy_satisfied: true,
+            maximum_resources: scope.resources,
+        };
+        (scope, authority, sig, policy)
+    }
+
+    fn demo(
+        root: &Path,
+        worker: &Path,
+        clock: impl Fn() -> Result<u64, &'static str>,
+        claim: impl FnOnce([u8; 32]) -> Result<(), &'static str>,
+    ) -> Result<Outcome, &'static str> {
+        let (scope, authority, sig, policy) = fixture();
+        run_fixed_demo(
+            root, worker, &scope, &scope, &authority, &sig, clock, &policy, claim,
+        )
+    }
+
+    #[test]
+    #[ignore = "independent subprocess helper"]
+    fn child() {
+        let root = PathBuf::from(std::env::var_os("DH_OUTCOME_FIXTURE").unwrap());
+        let worker = PathBuf::from(std::env::var_os("DH_OUTCOME_WORKER").unwrap());
+        let (s, a, sig, _) = fixture();
+        match std::env::var("DH_OUTCOME_CASE").unwrap().as_str() {
+            "completed" => {
+                assert_eq!(
+                    demo(&root, &worker, || Ok(100), |_| Ok(())).unwrap(),
+                    Outcome::Completed
+                );
+            }
+            "read" => {
+                for _ in 0..2 {
+                    assert_eq!(lookup(&root, &s, &a), Some(Outcome::Completed));
+                }
+            }
+            "before" | "after" => {
+                consume(&root, &s, &s, &a, &sig, 100).unwrap();
+                let _pending = Pending::reserve(&root, &s, &a).unwrap();
+                if std::env::var("DH_OUTCOME_CASE").unwrap() == "after" {
+                    assert_eq!(
+                        crate::runtime::worker_lab::supervise(
+                            &worker,
+                            "demo",
+                            Duration::from_secs(15),
+                            || false
+                        )
+                        .unwrap(),
+                        Outcome::Completed
+                    );
+                }
+            }
+            _ => panic!("unknown fixture mode"),
+        }
+        std::process::exit(73);
+    }
+
+    #[test]
+    fn subprocess_recovery_and_interruption() {
+        for case in ["completed", "before", "after"] {
+            let root = replay_fixture();
+            let worker = private_test_dir();
+            let invoke = |mode: &str| {
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "runtime::execution_permission_lab::outcome::independent_outcome::child",
+                        "--ignored",
+                    ])
+                    .env("DH_OUTCOME_FIXTURE", root.path())
+                    .env("DH_OUTCOME_WORKER", worker.path())
+                    .env("DH_OUTCOME_CASE", mode)
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(73));
+            };
+            invoke(case);
+            let (s, a, _, _) = fixture();
+            let id = consumption_id(&s, &a);
+            assert_eq!(
+                inspect_local(root.path(), id),
+                LocalEvidence::BothMarkersPresent
+            );
+            let report = directory(root.path(), id).join("report");
+            if case == "completed" {
+                let before = fs::read(&report).unwrap();
+                let mtime = fs::metadata(&report).unwrap().modified().unwrap();
+                invoke("read");
+                assert_eq!(fs::read(&report).unwrap(), before);
+                assert_eq!(fs::metadata(&report).unwrap().modified().unwrap(), mtime);
+                assert_eq!(lookup(root.path(), &s, &a), Some(Outcome::Completed));
+            } else {
+                assert_eq!(lookup(root.path(), &s, &a), None);
+                assert!(!report.exists());
+            }
+            assert_eq!(worker.path().join("ready").exists(), case != "before");
+            let second = private_test_dir();
+            assert!(
+                demo(
+                    root.path(),
+                    second.path(),
+                    || Ok(100),
+                    |_| panic!("repeat claim")
+                )
+                .is_err()
+            );
+            assert!(
+                demo(
+                    root.path(),
+                    second.path(),
+                    || Ok(s.expiry),
+                    |_| panic!("expired claim")
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_dir(second.path()).unwrap().count(), 0);
+            assert_eq!(
+                lookup(root.path(), &s, &a),
+                if case == "completed" {
+                    Some(Outcome::Completed)
+                } else {
+                    None
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn codec_and_corruption() {
+        for outcome in [
+            Outcome::Completed,
+            Outcome::Failed,
+            Outcome::Timeout,
+            Outcome::Cancelled,
+        ] {
+            let root = replay_fixture();
+            let (s, a, sig, _) = fixture();
+            let id = consume(root.path(), &s, &s, &a, &sig, 100).unwrap();
+            Pending::reserve(root.path(), &s, &a)
+                .unwrap()
+                .publish(&outcome)
+                .unwrap();
+            assert_eq!(lookup(root.path(), &s, &a).as_ref(), Some(&outcome));
+            let report = directory(root.path(), id).join("report");
+            let good = fs::read(&report).unwrap();
+            if outcome != Outcome::Completed {
+                assert_eq!(&good[MAGIC.len() + 33..SIZE - 32], &[0; 32]);
+            }
+            let mut cases = vec![good[..SIZE - 1].to_vec(), [good.as_slice(), &[0]].concat()];
+            for pos in [
+                MAGIC.len() - 1,
+                MAGIC.len() + 32,
+                MAGIC.len() + 33,
+                MAGIC.len(),
+                SIZE - 1,
+            ] {
+                let mut bad = good.clone();
+                bad[pos] ^= 0x80;
+                if pos != SIZE - 1 {
+                    let sum = Sha256::digest(&bad[..SIZE - 32]);
+                    bad[SIZE - 32..].copy_from_slice(&sum);
+                }
+                cases.push(bad);
+            }
+            for bad in cases {
+                fs::write(&report, &bad).unwrap();
+                assert_eq!(lookup(root.path(), &s, &a), None);
+                assert_eq!(fs::read(&report).unwrap(), bad);
+            }
+            fs::write(&report, &good).unwrap();
+            let mut other = s.clone();
+            other.manifest[0] ^= 1;
+            assert_eq!(consumption_id(&other, &a), id);
+            assert_eq!(lookup(root.path(), &other, &a), None);
+            other = s.clone();
+            other.peer = libp2p::PeerId::random();
+            assert_eq!(consumption_id(&other, &a), id);
+            assert_eq!(lookup(root.path(), &other, &a), None);
+            for role in ["witness", "primary"] {
+                let path = root.path().join(role).join(hex::encode(id));
+                let marker = fs::read(&path).unwrap();
+                fs::remove_file(&path).unwrap();
+                assert_eq!(lookup(root.path(), &s, &a), None);
+                publish_new_private(&path, &marker).unwrap();
+            }
+            assert_eq!(lookup(root.path(), &s, &a).as_ref(), Some(&outcome));
+        }
+    }
+
+    #[test]
+    fn reserve_conflict_and_no_outcome_on_early_error() {
+        let (s, a, sig, _) = fixture();
+        for case in 0..3 {
+            let root = replay_fixture();
+            let worker = private_test_dir();
+            let dir = directory(root.path(), consumption_id(&s, &a));
+            let calls = std::cell::Cell::new(0);
+            if case == 0 {
+                let _pending = Pending::reserve(root.path(), &s, &a).unwrap();
+            }
+            assert!(
+                demo(
+                    root.path(),
+                    worker.path(),
+                    || {
+                        let n = calls.get();
+                        calls.set(n + 1);
+                        if case == 2 && n > 0 {
+                            Err("clock")
+                        } else {
+                            Ok(100)
+                        }
+                    },
+                    |_| if case == 1 { Err("lost ack") } else { Ok(()) }
+                )
+                .is_err()
+            );
+            assert_eq!(lookup(root.path(), &s, &a), None);
+            assert!(!dir.join("report").exists());
+            assert_eq!(fs::read_dir(worker.path()).unwrap().count(), 0);
+            assert!(
+                demo(
+                    root.path(),
+                    worker.path(),
+                    || Ok(100),
+                    |_| panic!("repeat claim")
+                )
+                .is_err()
+            );
+        }
+        let root = replay_fixture();
+        let id = consume(root.path(), &s, &s, &a, &sig, 100).unwrap();
+        let pending = Pending::reserve(root.path(), &s, &a).unwrap();
+        let report = directory(root.path(), id).join("report");
+        publish_new_private(&report, b"occupied").unwrap();
+        assert!(pending.publish(&Outcome::Completed).is_err());
+        assert_eq!(fs::read(&report).unwrap(), b"occupied");
+        assert_eq!(lookup(root.path(), &s, &a), None);
+    }
+
+    #[test]
+    fn concurrent_lookup_never_returns_partial_outcome() {
+        let root = replay_fixture();
+        let (s, a, sig, _) = fixture();
+        consume(root.path(), &s, &s, &a, &sig, 100).unwrap();
+        let pending = Pending::reserve(root.path(), &s, &a).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|t| {
+            let reader = t.spawn(|| {
+                assert_eq!(lookup(root.path(), &s, &a), None);
+                barrier.wait();
+                for _ in 0..40 {
+                    assert!(matches!(
+                        lookup(root.path(), &s, &a),
+                        None | Some(Outcome::Completed)
+                    ));
+                    std::thread::yield_now();
+                }
+            });
+            barrier.wait();
+            pending.publish(&Outcome::Completed).unwrap();
+            reader.join().unwrap();
+        });
+        assert_eq!(lookup(root.path(), &s, &a), Some(Outcome::Completed));
+    }
+}
