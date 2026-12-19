@@ -380,3 +380,38 @@ mod independent_outcome {
         assert_eq!(lookup(root.path(), &s, &a), Some(Outcome::Completed));
     }
 }
+
+#[cfg(test)]
+mod foreign_outcome_check {
+    use super::super::{consume, replay_fixture, restart_fixture};
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    #[test]
+    fn foreign_canonical_report_is_rejected_even_with_same_consumption_id() {
+        let local = replay_fixture();
+        let foreign = replay_fixture();
+        let (s, a, sig) = restart_fixture();
+        let mut other = s.clone();
+        other.manifest[0] ^= 1;
+        let other_sig = SigningKey::from_bytes(&[12; 32]).sign(&other.transcript().unwrap());
+        let id = consume(local.path(), &s, &s, &a, &sig, 100).unwrap();
+        assert_eq!(
+            consume(foreign.path(), &other, &other, &a, &other_sig, 100).unwrap(),
+            id
+        );
+        Pending::reserve(local.path(), &s, &a)
+            .unwrap()
+            .publish(&Outcome::Completed)
+            .unwrap();
+        Pending::reserve(foreign.path(), &other, &a)
+            .unwrap()
+            .publish(&Outcome::Completed)
+            .unwrap();
+        assert_eq!(lookup(foreign.path(), &other, &a), Some(Outcome::Completed));
+        let report = directory(local.path(), id).join("report");
+        let replacement = std::fs::read(directory(foreign.path(), id).join("report")).unwrap();
+        std::fs::write(&report, &replacement).unwrap();
+        assert_eq!(lookup(local.path(), &s, &a), None);
+        assert_eq!(std::fs::read(&report).unwrap(), replacement);
+    }
+}
