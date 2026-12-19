@@ -288,7 +288,7 @@ fn consume(
     authority: &VerifyingKey,
     signature: &Signature,
     now: u64,
-) -> Result<(), &'static str> {
+) -> Result<[u8; 32], &'static str> {
     use sha2::{Digest, Sha256};
     scope.verify_expected(expected, authority, signature, now)?;
     let mut hash = Sha256::new();
@@ -297,7 +297,8 @@ fn consume(
     hash.update(scope.workload);
     hash.update(scope.epoch.to_be_bytes());
     hash.update(scope.nonce);
-    let leaf = hex::encode(hash.finalize());
+    let id: [u8; 32] = hash.finalize().into();
+    let leaf = hex::encode(id);
     // Never undo a successful first publication on a second-write failure.
     // Either surviving name blocks replay. Both directories share a failure domain.
     for name in ["witness", "primary"] {
@@ -306,7 +307,7 @@ fn consume(
             b"DHEX consumed v1\n",
         )?;
     }
-    Ok(())
+    Ok(id)
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -477,7 +478,7 @@ fn consume_with_lab_policy(
     signature: &Signature,
     now: u64,
     policy: &LabHostPolicy,
-) -> Result<(), &'static str> {
+) -> Result<[u8; 32], &'static str> {
     scope.verify_expected(expected, authority, signature, now)?;
     if !policy.approved
         || !policy.backend_supported
@@ -571,6 +572,23 @@ fn host_policy_veto_precedes_consumption() {
     );
 }
 
+// A per-experiment model outside the local snapshot. Volatile, no network,
+// no production trust role. Sharing the same instance is an explicit assumption.
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Default)]
+struct LabRegistry(std::sync::Mutex<std::collections::HashSet<[u8; 32]>>);
+
+#[cfg(any(windows, target_os = "linux"))]
+impl LabRegistry {
+    fn claim(&self, id: [u8; 32]) -> Result<(), &'static str> {
+        let mut used = self.0.lock().map_err(|_| "registry unavailable")?;
+        if !used.insert(id) {
+            return Err("registry replay");
+        }
+        Ok(())
+    }
+}
+
 // Fixed embedded demo only. CPU millicores are NOT enforced by the existing
 // CPU-time quota; this fixture is not a general resource contract.
 #[cfg(any(windows, target_os = "linux"))]
@@ -583,6 +601,7 @@ fn run_fixed_demo(
     signature: &Signature,
     clock: impl Fn() -> Result<u64, &'static str>,
     policy: &LabHostPolicy,
+    claim: impl FnOnce([u8; 32]) -> Result<(), &'static str>,
 ) -> Result<super::worker_lab::Outcome, &'static str> {
     use sha2::{Digest, Sha256};
     let digest: [u8; 32] = Sha256::digest(super::build_demo_wasm_app()).into();
@@ -590,7 +609,8 @@ fn run_fixed_demo(
         return Err("unsupported fixed demo scope");
     }
     let now = clock()?;
-    consume_with_lab_policy(root, scope, expected, authority, signature, now, policy)?;
+    let id = consume_with_lab_policy(root, scope, expected, authority, signature, now, policy)?;
+    claim(id)?;
     let after = clock()?;
     if after < now {
         return Err("lab clock moved backwards");
@@ -603,6 +623,7 @@ fn run_fixed_demo(
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn fixed_demo_requires_one_use_permission() {
+    let registry = LabRegistry::default();
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
     let (mut scope, authority, _) = restart_fixture();
@@ -627,7 +648,8 @@ fn fixed_demo_requires_one_use_permission() {
             &authority,
             &sig,
             || Ok(100),
-            &policy
+            &policy,
+            |id| registry.claim(id),
         )
         .is_err()
     );
@@ -646,7 +668,8 @@ fn fixed_demo_requires_one_use_permission() {
             &authority,
             &wrong_sig,
             || Ok(100),
-            &policy
+            &policy,
+            |id| registry.claim(id),
         )
         .is_err()
     );
@@ -660,7 +683,8 @@ fn fixed_demo_requires_one_use_permission() {
             &authority,
             &sig,
             || Ok(100),
-            &policy
+            &policy,
+            |id| registry.claim(id),
         )
         .unwrap(),
         super::worker_lab::Outcome::Completed
@@ -684,7 +708,8 @@ fn fixed_demo_requires_one_use_permission() {
             &authority,
             &sig,
             || Ok(100),
-            &policy
+            &policy,
+            |id| registry.claim(id),
         )
         .is_err()
     );
@@ -708,6 +733,7 @@ fn fixed_demo_burns_permission_when_clock_fails_after_consumption() {
         maximum_resources: scope.resources,
     };
     for next in [Ok(scope.expiry), Ok(99), Err("clock unavailable")] {
+        let registry = LabRegistry::default();
         let root = replay_fixture();
         let worker = crate::owner_file_access::private_test_dir();
         let calls = std::cell::Cell::new(0);
@@ -725,7 +751,8 @@ fn fixed_demo_burns_permission_when_clock_fails_after_consumption() {
                 &authority,
                 &sig,
                 clock,
-                &policy
+                &policy,
+                |id| registry.claim(id),
             )
             .is_err()
         );
@@ -741,9 +768,96 @@ fn fixed_demo_burns_permission_when_clock_fails_after_consumption() {
                 &authority,
                 &sig,
                 || Ok(100),
-                &policy
+                &policy,
+                |id| registry.claim(id),
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+mod rollback {
+    use super::super::worker_lab::Outcome;
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
+    // Each call starts from the same empty local snapshot, with a new worker dir.
+    fn attempt(
+        nonce: u8,
+        claim: impl FnOnce([u8; 32]) -> Result<(), &'static str>,
+    ) -> Result<Outcome, &'static str> {
+        let (mut scope, authority, _) = restart_fixture();
+        scope.nonce = [nonce; 32];
+        scope.wasm = Sha256::digest(super::super::build_demo_wasm_app()).into();
+        scope.resources = [1000, 512, 0, 0];
+        let sig = SigningKey::from_bytes(&[12; 32]).sign(&scope.transcript().unwrap());
+        let policy = LabHostPolicy {
+            approved: true,
+            backend_supported: true,
+            privacy_satisfied: true,
+            maximum_resources: scope.resources,
+        };
+        let root = replay_fixture();
+        let worker = crate::owner_file_access::private_test_dir();
+        let result = run_fixed_demo(
+            root.path(),
+            worker.path(),
+            &scope,
+            &scope,
+            &authority,
+            &sig,
+            || Ok(100),
+            &policy,
+            claim,
+        );
+        assert_records(root.path(), 1);
+        if result.is_err() {
+            assert_eq!(std::fs::read_dir(worker.path()).unwrap().count(), 0);
+        }
+        result
+    }
+
+    #[test]
+    fn restored_copies_share_one_winner() {
+        let registry = LabRegistry::default();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let run = || {
+                barrier.wait();
+                attempt(4, |id| registry.claim(id))
+            };
+            let a = threads.spawn(run);
+            let b = threads.spawn(run);
+            let results = [a.join().unwrap(), b.join().unwrap()];
+            assert!(results.contains(&Ok(Outcome::Completed)), "{results:?}");
+            assert!(results.contains(&Err("registry replay")), "{results:?}");
+        });
+        assert_eq!(attempt(4, |id| registry.claim(id)), Err("registry replay"));
+        assert_eq!(attempt(5, |id| registry.claim(id)), Ok(Outcome::Completed));
+    }
+
+    #[test]
+    fn losing_registry_and_local_history_allows_replay_in_this_model() {
+        // Negative control: the model cannot distinguish two fresh histories.
+        for _ in 0..2 {
+            let empty = LabRegistry::default();
+            assert_eq!(attempt(4, |id| empty.claim(id)), Ok(Outcome::Completed));
+        }
+    }
+
+    #[test]
+    fn missing_acknowledgement_never_starts_guest() {
+        let registry = LabRegistry::default();
+        assert_eq!(attempt(4, |_| Err("offline")), Err("offline"));
+        assert_eq!(
+            attempt(4, |id| {
+                registry.claim(id)?;
+                Err("reply lost")
+            }),
+            Err("reply lost")
+        );
+        assert_eq!(attempt(4, |id| registry.claim(id)), Err("registry replay"));
     }
 }

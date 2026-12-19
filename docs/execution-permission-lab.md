@@ -53,3 +53,25 @@ The experiment assumes stable protected directories during publication and
 does not establish power-loss durability or rollback protection. Before any
 production adoption, agree how to anchor state independently, recover safely
 and bound retention. No delivered bytes or production admission path use this lab.
+
+### Joint rollback experiment
+
+In the fixed-demo tests the two local publications return their exact 32-byte
+consumption ID. Before the second clock sample the harness requires an explicit
+successful claim of this ID. The model uses one mutex-protected set shared by
+the attempts in a test. It is outside the simulated disk snapshot but lives
+only in the test process. No service, new signing role or wire format is defined.
+
+Each attempt uses fresh empty local directories. Two concurrent copies can
+both publish locally, yet only one can claim the ID and run the embedded demo.
+A subsequent copy with the same ID is rejected. A different nonce can succeed.
+An unavailable registry or lost acknowledgement blocks the guest. Already
+published names remain in place. If the claim committed before the response
+was lost, a later clone also loses the claim. These are explicit test attempts,
+not an automatic retry protocol.
+
+The negative control discards the set along with both local records. Two
+fresh histories then accept the same permission. This documents the failure
+boundary. The experiment does not establish persistence across restart,
+multi-host consistency, recovery after partial writes or resistance to rollback
+of the registry itself. Choosing a real trust boundary requires separate review.
