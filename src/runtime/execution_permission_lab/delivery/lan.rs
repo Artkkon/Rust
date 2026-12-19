@@ -103,3 +103,138 @@ impl Route {
         .await
     }
 }
+
+#[cfg(test)]
+mod physical_lan {
+    use super::super::super::*;
+    use super::super::RESPONSE;
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    #[tokio::test]
+    #[ignore = "explicit operator-approved two-machine experiment"]
+    async fn physical_delivery() {
+        let role = std::env::var("DH_LAN_ROLE").unwrap();
+        let key = Keypair::generate_ed25519();
+        let local = key.public().to_peer_id();
+        println!("LOCAL_PUBLIC_PEER={local}");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        let remote: PeerId = line.trim().parse().unwrap();
+        let (h, c) = if role == "host" {
+            (local, remote)
+        } else {
+            (remote, local)
+        };
+        let mode = std::env::var("DH_LAN_MODE").unwrap_or_else(|_| "positive".into());
+        let host_ip = std::env::var("DH_LAN_HOST_IP").unwrap();
+        let client_ip = std::env::var("DH_LAN_CLIENT_IP").unwrap();
+        let port = std::env::var("DH_LAN_PORT").unwrap().parse().unwrap();
+        let route = Route::new(&host_ip, &client_ip, port, h, c).unwrap();
+        let (mut scope, authority, _) = restart_fixture();
+        scope.peer = h;
+        scope.wasm = Sha256::digest(super::super::super::super::build_demo_wasm_app()).into();
+        scope.resources = [1000, 512, 0, 0];
+        if role == "host" {
+            let sig = SigningKey::from_bytes(&[12; 32]).sign(&scope.transcript().unwrap());
+            let policy = LabHostPolicy {
+                approved: true,
+                backend_supported: true,
+                privacy_satisfied: true,
+                maximum_resources: scope.resources,
+            };
+            let root = replay_fixture();
+            let worker = crate::owner_file_access::private_test_dir();
+            let registry = LabRegistry::default();
+            assert_eq!(
+                run_fixed_demo(
+                    root.path(),
+                    worker.path(),
+                    &scope,
+                    &scope,
+                    &authority,
+                    &sig,
+                    || Ok(100),
+                    &policy,
+                    |id| registry.claim(id)
+                ),
+                Ok(super::super::super::super::worker_lab::Outcome::Completed)
+            );
+            fn snapshot(p: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::time::SystemTime)> {
+                let mut out = Vec::new();
+                for e in std::fs::read_dir(p).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        out.extend(snapshot(&p));
+                    } else {
+                        out.push((
+                            p.clone(),
+                            std::fs::read(&p).unwrap(),
+                            std::fs::metadata(&p).unwrap().modified().unwrap(),
+                        ));
+                    }
+                }
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                out
+            }
+            let before = snapshot(root.path());
+            let pending = route
+                .bind(root.path(), &key, &scope, &authority)
+                .await
+                .unwrap();
+            println!("READY");
+            let result = pending.serve().await;
+            if mode == "wrong-noise" {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), "DHPF Noise peer differs from local pin");
+                println!("HOST_REJECTED wrong Noise peer");
+            } else if mode == "wrong-source" {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(
+                    err.to_string(),
+                    "DHPF TCP source differs from local address pin"
+                );
+                println!("HOST_REJECTED wrong TCP source");
+            } else {
+                result.unwrap();
+                println!("HOST_ACKNOWLEDGED");
+            }
+            assert_eq!(snapshot(root.path()), before);
+            assert_records(root.path(), 1);
+            println!("HOST_PASS unchanged records");
+        } else {
+            assert_eq!(role, "client");
+            let mut go = String::new();
+            println!("CLIENT_WAIT");
+            std::io::stdin().read_line(&mut go).unwrap();
+            if mode == "wrong-source" {
+                let result = route.fetch(&key, &scope, &authority).await;
+                assert!(result.is_err());
+                println!("CLIENT_REJECTED no response");
+                return;
+            }
+            if mode == "wrong-noise" {
+                let wrong = Keypair::generate_ed25519();
+                let request = query(route.routed(context(&scope, &authority, c).unwrap())).unwrap();
+                let result = bounded(EXCHANGE, async {
+                    dial_at(&wrong, route.host_ip, route.port, h)
+                        .await?
+                        .exchange_protocol(PROTOCOL, |mut stream, _, _| async move {
+                            receive(&mut stream, request).await
+                        })
+                        .await
+                })
+                .await;
+                assert!(result.is_err());
+                println!("CLIENT_REJECTED no response");
+                return;
+            }
+            assert_eq!(
+                route.fetch(&key, &scope, &authority).await.unwrap(),
+                RESPONSE
+            );
+            println!("CLIENT_PASS exact bytes and final confirmation");
+        }
+    }
+}
