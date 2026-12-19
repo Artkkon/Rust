@@ -1,6 +1,6 @@
 //! Isolated DCUtR experiment; explicit private VPN addresses, ephemeral identities.
 use futures::StreamExt;
-use libp2p::{autonat, dcutr, identify, identity::Keypair, noise, relay, tcp, yamux, ping, Multiaddr, PeerId, SwarmBuilder, multiaddr::Protocol, swarm::{NetworkBehaviour, SwarmEvent}};
+use libp2p::{autonat, dcutr, identify, identity::Keypair, noise, relay, tcp, yamux, ping, Multiaddr, PeerId, SwarmBuilder, multiaddr::Protocol, swarm::{NetworkBehaviour, SwarmEvent, FromSwarm, NewExternalAddrCandidate}};
 use std::{env, time::Duration, collections::{HashMap, HashSet}};
 #[derive(NetworkBehaviour)]
 struct Behaviour {
@@ -85,7 +85,7 @@ async fn run(){
                 SwarmEvent::Behaviour(BehaviourEvent::Autonat(e))=>{
                     println!("AUTONAT {e:?}");
                     if let autonat::Event::StatusChanged{new:autonat::NatStatus::Public(a),..}=e{
-                        if role!="relay" && !nat_ok {nat_ok=true;println!("AUTONAT_REACHABLE {a}");if role=="receive"{swarm.listen_on(relay.clone().unwrap().with(Protocol::P2pCircuit)).unwrap();}}
+                        if role!="relay" && !nat_ok {assert_eq!(a.iter().next(),listen.iter().next()); swarm.behaviour_mut().dcutr.on_swarm_event(FromSwarm::NewExternalAddrCandidate(NewExternalAddrCandidate{addr:&a})); nat_ok=true;println!("AUTONAT_REACHABLE {a}");if role=="receive"{swarm.listen_on(relay.clone().unwrap().with(Protocol::P2pCircuit)).unwrap();}}
                     }
                 },
                 SwarmEvent::NewExternalAddrCandidate{address}=>println!("CANDIDATE {address}"),
