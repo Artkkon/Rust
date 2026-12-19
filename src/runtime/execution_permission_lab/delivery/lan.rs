@@ -259,7 +259,11 @@ mod physical_lan {
         } else {
             (remote, local)
         };
-        let route = Route::new("192.168.1.120", "192.168.1.167", 47190, h, c).unwrap();
+        let mode = std::env::var("DH_LAN_MODE").unwrap_or_else(|_| "positive".into());
+        let host_ip = std::env::var("DH_LAN_HOST_IP").unwrap();
+        let client_ip = std::env::var("DH_LAN_CLIENT_IP").unwrap();
+        let port = std::env::var("DH_LAN_PORT").unwrap().parse().unwrap();
+        let route = Route::new(&host_ip, &client_ip, port, h, c).unwrap();
         let (mut scope, authority, _) = restart_fixture();
         scope.peer = h;
         scope.wasm = Sha256::digest(super::super::super::super::build_demo_wasm_app()).into();
@@ -312,7 +316,15 @@ mod physical_lan {
                 .await
                 .unwrap();
             println!("READY");
-            pending.serve().await.unwrap();
+            let result = pending.serve().await;
+            if mode == "wrong-noise" {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), "DHPF Noise peer differs from local pin");
+                println!("HOST_REJECTED wrong Noise peer");
+            } else {
+                result.unwrap();
+            }
             assert_eq!(snapshot(root.path()), before);
             assert_records(root.path(), 1);
             println!("HOST_PASS unchanged records");
@@ -321,6 +333,22 @@ mod physical_lan {
             let mut go = String::new();
             println!("CLIENT_WAIT");
             std::io::stdin().read_line(&mut go).unwrap();
+            if mode == "wrong-noise" {
+                let wrong = Keypair::generate_ed25519();
+                let request = query(route.routed(context(&scope, &authority, c).unwrap())).unwrap();
+                let result = bounded(EXCHANGE, async {
+                    dial_at(&wrong, route.host_ip, route.port, h)
+                        .await?
+                        .exchange_protocol(PROTOCOL, |mut stream, _, _| async move {
+                            receive(&mut stream, request).await
+                        })
+                        .await
+                })
+                .await;
+                assert!(result.is_err());
+                println!("CLIENT_REJECTED no response");
+                return;
+            }
             assert_eq!(
                 route.fetch(&key, &scope, &authority).await.unwrap(),
                 RESPONSE
