@@ -97,3 +97,34 @@ completed demo all leave indistinguishable local evidence. Neither diagnostic
 reports the registry decision, guest start or completion. Keep the outcome
 unknown. A future recovery protocol would need independently retained evidence
 of outcomes and an approved trust model. No production authority is implied.
+
+### Local supervisor outcome
+
+The fixed-demo path reserves a fresh private `outcome-<hex consumption ID>`
+directory after the registry claim and before the final clock check. An
+existing directory stops the attempt before supervision. The supervisor
+publishes `report` exclusively after returning an observation. The caller
+requires a matching readback. No publication or read error triggers a retry.
+
+| Local observation | Meaning |
+| --- | --- |
+| Completed | The supervisor accepted the exit, PID markers, exact fixed reply and deadline checks. |
+| Failed | The supervisor rejected the worker exit or its evidence. |
+| Timeout | The supervisor observed its deadline. Guest side effects remain unknown. |
+| Cancelled | The supervisor observed cancellation. The current fixed-demo caller supplies no cancellation signal. |
+| Unknown (None) | Missing or inconsistent local evidence. No inference about whether execution started or finished. |
+
+A caller with the retained expected scope and pinned authority can query
+`outcome::lookup` after losing a response, without reissuing a permission.
+The query requires both v2 markers and an exact 103-byte report. The layout
+is DHOR plus bytes 0 and 1, SHA-256 binding of the domain, authority and
+canonical DHEX transcript (32), observation tag (1), SHA-256 of the checked
+fixed reply or zeros for other observations (32), and SHA-256 of the preceding
+bytes (32). The reader compares against the four canonical encodings. It
+reads at most 104 bytes. A historical lookup does not renew the start window.
+
+A crash before publication leaves the outcome unknown. A failed publication
+may have made the file visible, so a subsequent read can still find a report.
+This is a local observation for a trusted test directory, with no remote proof,
+authenticated status protocol, atomic multi-file snapshot or power-loss
+guarantee. The checksum cannot detect deliberate rewriting by the same user.

@@ -646,6 +646,9 @@ impl LabRegistry {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+mod outcome;
+
 // Fixed embedded demo only. CPU millicores are NOT enforced by the existing
 // CPU-time quota; this fixture is not a general resource contract.
 #[cfg(any(windows, target_os = "linux"))]
@@ -668,13 +671,19 @@ fn run_fixed_demo(
     let now = clock()?;
     let id = consume_with_lab_policy(root, scope, expected, authority, signature, now, policy)?;
     claim(id)?;
+    let pending = outcome::Pending::reserve(root, expected, authority)?;
     let after = clock()?;
     if after < now {
         return Err("lab clock moved backwards");
     }
     scope.verify_expected(expected, authority, signature, after)?;
-    super::worker_lab::supervise(worker, "demo", std::time::Duration::from_secs(15), || false)
-        .map_err(|_| "fixed worker failed")
+    let observed =
+        super::worker_lab::supervise(worker, "demo", std::time::Duration::from_secs(15), || false)
+            .map_err(|_| "worker outcome unknown")?;
+    pending.publish(&observed)?;
+    outcome::lookup(root, expected, authority)
+        .filter(|recorded| recorded == &observed)
+        .ok_or("outcome readback uncertain")
 }
 
 #[cfg(any(windows, target_os = "linux"))]

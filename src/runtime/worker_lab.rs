@@ -18,7 +18,7 @@ use std::{
 };
 
 const MODE: &str = "DH_RUNTIME_LAB_CASE";
-const RESPONSE: &[u8] = b"DecentralHost Wasm Microservice (Sandbox OK) | Route: /worker";
+pub(super) const RESPONSE: &[u8] = b"DecentralHost Wasm Microservice (Sandbox OK) | Route: /worker";
 const POLL: Duration = Duration::from_millis(5);
 
 #[test]
