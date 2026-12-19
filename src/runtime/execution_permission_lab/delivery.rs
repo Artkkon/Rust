@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use std::{io, path::Path};
 
 mod history;
+mod inbox;
 pub(super) use history::History;
+use inbox::Inbox;
+pub(super) use inbox::Recovery;
 pub(super) mod lan;
 
 const PROTOCOL: &str = "/decentralhost/lab/fixed-outcome/2.0.0";
@@ -191,6 +194,7 @@ impl Pending {
 async fn receive(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     request: [u8; QUERY_SIZE],
+    inbox: Option<Inbox>,
 ) -> io::Result<Vec<u8>> {
     stream.write_all(&request).await?;
     stream.flush().await?;
@@ -209,6 +213,10 @@ async fn receive(
     if nonce == [0; 32] {
         return Err(invalid("missing host challenge"));
     }
+    let inbox = match inbox {
+        Some(slot) => Some(slot.save(&bytes).await?),
+        None => None,
+    };
     let ack = receipt(&request, &bytes, &nonce);
     stream.write_all(&ack).await?;
     stream.close().await?;
@@ -220,6 +228,9 @@ async fn receive(
         return Err(invalid("result confirmation mismatch"));
     }
     expect_eof(stream).await?;
+    if let Some(slot) = inbox {
+        slot.confirm(request, nonce, confirmed).await?;
+    }
     Ok(bytes)
 }
 
@@ -238,15 +249,49 @@ pub(super) async fn fetch(
     expected: &Scope,
     authority: &VerifyingKey,
 ) -> io::Result<Vec<u8>> {
+    fetch_into(None, client, port, expected, authority).await
+}
+
+pub(super) async fn fetch_saved(
+    root: &Path,
+    client: &Keypair,
+    port: u16,
+    expected: &Scope,
+    authority: &VerifyingKey,
+) -> io::Result<Vec<u8>> {
+    fetch_into(Some(root), client, port, expected, authority).await
+}
+
+pub(super) fn recover(
+    root: &Path,
+    client: PeerId,
+    expected: &Scope,
+    authority: &VerifyingKey,
+) -> Recovery {
+    let Ok(key) = context(expected, authority, client) else {
+        return Recovery::Unknown;
+    };
+    Inbox::new(root, key).recover()
+}
+
+async fn fetch_into(
+    root: Option<&Path>,
+    client: &Keypair,
+    port: u16,
+    expected: &Scope,
+    authority: &VerifyingKey,
+) -> io::Result<Vec<u8>> {
     if port == 0 {
         return Err(invalid("invalid result port"));
     }
-    let request = query(context(expected, authority, client.public().to_peer_id())?)?;
+    let key = context(expected, authority, client.public().to_peer_id())?;
+    let inbox = root.map(|dir| Inbox::new(dir, key));
+    let request = query(key)?;
     bounded(EXCHANGE, async {
         dial(client, port, expected.peer)
             .await?
             .exchange_protocol(PROTOCOL, |mut stream, _, _| async move {
-                receive(&mut stream, request).await
+                receive(&mut stream, request, inbox).await
             })
             .await
     })

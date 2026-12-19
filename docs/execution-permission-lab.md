@@ -257,3 +257,37 @@ nothing about the latest attempt, count or time. Otherwise the answer is
 demo version. It is unsigned and provides no protection against local
 fabrication, deletion, rollback or power loss. No automatic retention policy
 or remote status endpoint is introduced.
+
+### Optional client recovery
+
+The v2 wire exchange and existing `fetch` calls are unchanged. To retain
+the public fixture locally, explicitly supply a pre-provisioned private client
+directory to `delivery::fetch_saved` or `Route::fetch_saved`. The client uses
+the locally computed query context as the file stem. A different scoped
+permission, authority, client or LAN route selects a different pair of files.
+
+After validating the echo, exact response and nonzero server challenge,
+the client creates or verifies `.dhreply` before sending its ACK. The record
+contains ASCII DHCR, bytes 0 and 1, the 32-byte context and received payload.
+A storage failure here prevents ACK. Only after checking the host confirmation
+and EOF does the client create or verify `.dhconfirm`. This record contains
+ASCII DHCF, bytes 0 and 1, Q (64), S (32) and the host confirmation (32).
+Both files use exclusive publication, bounded exact reads and readback.
+Occupied corrupt files are never overwritten. Publication may complete after
+a timeout. A failed fetch can therefore leave readable data.
+
+Use `delivery::recover(root, client_peer, expected, authority)` or
+`route.recover(root, expected, authority)` without reconnecting.
+
+| Local state | Meaning |
+| --- | --- |
+| Unknown | Missing, inaccessible or invalid response. A confirmation alone cannot supply bytes. |
+| Saved(bytes) | Exact stored bytes are available. No valid confirmation was found. |
+| ConfirmedAtLeastOnce(bytes) | The stored response and a matching historical confirmation are available. |
+
+The two records describe a context across attempts. The first valid
+confirmation can be older than the latest fetch. Each new exchange still
+requires fresh verification. Recovery never sends an ACK, repairs files,
+starts a worker or retries a request. These unsigned files assume stable,
+protected local storage. They do not establish persistence after power loss,
+resist local fabrication or authorize storage of arbitrary tenant data.

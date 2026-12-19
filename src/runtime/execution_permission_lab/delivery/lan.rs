@@ -100,18 +100,56 @@ impl Route {
         expected: &Scope,
         authority: &VerifyingKey,
     ) -> io::Result<Vec<u8>> {
+        self.fetch_into(None, client, expected, authority).await
+    }
+
+    pub async fn fetch_saved(
+        &self,
+        root: &Path,
+        client: &Keypair,
+        expected: &Scope,
+        authority: &VerifyingKey,
+    ) -> io::Result<Vec<u8>> {
+        self.fetch_into(Some(root), client, expected, authority)
+            .await
+    }
+
+    pub fn recover(
+        &self,
+        root: &Path,
+        expected: &Scope,
+        authority: &VerifyingKey,
+    ) -> super::Recovery {
+        let Ok(base) = self
+            .check_host(expected)
+            .and_then(|_| context(expected, authority, self.client))
+        else {
+            return super::Recovery::Unknown;
+        };
+        super::Inbox::new(root, self.routed(base)).recover()
+    }
+
+    async fn fetch_into(
+        &self,
+        root: Option<&Path>,
+        client: &Keypair,
+        expected: &Scope,
+        authority: &VerifyingKey,
+    ) -> io::Result<Vec<u8>> {
         self.check_host(expected)?;
         if client.public().to_peer_id() != self.client {
             return Err(invalid("private result client differs from pin"));
         }
-        let request = query(self.routed(context(expected, authority, self.client)?))?;
+        let key = self.routed(context(expected, authority, self.client)?);
+        let inbox = root.map(|dir| super::Inbox::new(dir, key));
+        let request = query(key)?;
         // The OS selects the outgoing interface. The listener checks the
         // observed source address before accepting the pinned Noise peer.
         bounded(EXCHANGE, async {
             dial_at(client, self.host_ip, self.port, self.host)
                 .await?
                 .exchange_protocol(PROTOCOL, |mut stream, _, _| async move {
-                    receive(&mut stream, request).await
+                    receive(&mut stream, request, inbox).await
                 })
                 .await
         })
