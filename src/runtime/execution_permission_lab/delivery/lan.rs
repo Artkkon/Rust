@@ -232,3 +232,144 @@ mod independent_route_recovery {
         assert_eq!(snapshot(), before);
     }
 }
+
+#[cfg(test)]
+mod physical_lan {
+    use super::super::super::*;
+    use super::super::RESPONSE;
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    #[tokio::test]
+    #[ignore = "explicit operator-approved two-machine experiment"]
+    async fn physical_delivery() {
+        let role = std::env::var("DH_LAN_ROLE").unwrap();
+        let key = Keypair::generate_ed25519();
+        let local = key.public().to_peer_id();
+        println!("LOCAL_PUBLIC_PEER={local}");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        let remote: PeerId = line.trim().parse().unwrap();
+        let (h, c) = if role == "host" {
+            (local, remote)
+        } else {
+            (remote, local)
+        };
+        let host_ip = std::env::var("DH_LAN_HOST_IP").unwrap();
+        let client_ip = std::env::var("DH_LAN_CLIENT_IP").unwrap();
+        let port = std::env::var("DH_LAN_PORT").unwrap().parse().unwrap();
+        let route = Route::new(&host_ip, &client_ip, port, h, c).unwrap();
+        let (mut scope, authority, _) = restart_fixture();
+        scope.peer = h;
+        scope.wasm = Sha256::digest(super::super::super::super::build_demo_wasm_app()).into();
+        scope.resources = [1000, 512, 0, 0];
+        if role == "host" {
+            let sig = SigningKey::from_bytes(&[12; 32]).sign(&scope.transcript().unwrap());
+            let policy = LabHostPolicy {
+                approved: true,
+                backend_supported: true,
+                privacy_satisfied: true,
+                maximum_resources: scope.resources,
+            };
+            let root = replay_fixture();
+            let worker = crate::owner_file_access::private_test_dir();
+            let registry = LabRegistry::default();
+            assert_eq!(
+                run_fixed_demo(
+                    root.path(),
+                    worker.path(),
+                    &scope,
+                    &scope,
+                    &authority,
+                    &sig,
+                    || Ok(100),
+                    &policy,
+                    |id| registry.claim(id)
+                ),
+                Ok(super::super::super::super::worker_lab::Outcome::Completed)
+            );
+            fn snapshot(p: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::time::SystemTime)> {
+                let mut out = Vec::new();
+                for e in std::fs::read_dir(p).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        out.extend(snapshot(&p));
+                    } else {
+                        out.push((
+                            p.clone(),
+                            std::fs::read(&p).unwrap(),
+                            std::fs::metadata(&p).unwrap().modified().unwrap(),
+                        ));
+                    }
+                }
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                out
+            }
+            let before = snapshot(root.path());
+            assert_eq!(
+                route.history(root.path(), &scope, &authority),
+                super::super::History::Unknown
+            );
+            let pending = route
+                .bind(root.path(), &key, &scope, &authority)
+                .await
+                .unwrap();
+            println!("READY");
+            let result = pending.serve().await;
+
+            result.unwrap();
+            let after = snapshot(root.path());
+            assert_eq!(after.len(), before.len() + 1);
+            assert!(before.iter().all(|e| after.contains(e)));
+            assert_records(root.path(), 1);
+            drop(worker);
+            drop(root);
+            println!("HOST_PASS original records unchanged; temporary host data removed");
+        } else {
+            assert_eq!(role, "client");
+            let inbox = crate::owner_file_access::private_test_dir();
+            assert_eq!(
+                route.recover(inbox.path(), &scope, &authority),
+                super::super::Recovery::Unknown
+            );
+            println!("CLIENT_WAIT");
+            let mut go = String::new();
+            std::io::stdin().read_line(&mut go).unwrap();
+            assert_eq!(
+                route
+                    .fetch_saved(inbox.path(), &key, &scope, &authority)
+                    .await
+                    .unwrap(),
+                RESPONSE
+            );
+            let snapshot = || {
+                let mut entries: Vec<_> = std::fs::read_dir(inbox.path())
+                    .unwrap()
+                    .map(|e| {
+                        let p = e.unwrap().path();
+                        (
+                            p.clone(),
+                            std::fs::read(&p).unwrap(),
+                            std::fs::metadata(&p).unwrap().modified().unwrap(),
+                        )
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                entries
+            };
+            let before = snapshot();
+            assert_eq!(before.len(), 2);
+            println!("CLIENT_SAVED_WAIT_HOST_EXIT");
+            go.clear();
+            std::io::stdin().read_line(&mut go).unwrap();
+            assert_eq!(go.trim(), "HOST_EXITED");
+            for _ in 0..2 {
+                assert_eq!(
+                    route.recover(inbox.path(), &scope, &authority),
+                    super::super::Recovery::ConfirmedAtLeastOnce(RESPONSE.to_vec())
+                );
+                assert_eq!(snapshot(), before);
+            }
+            println!("CLIENT_PASS offline recovery exact bytes unchanged files");
+        }
+    }
+}
