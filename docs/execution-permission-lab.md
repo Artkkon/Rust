@@ -75,3 +75,25 @@ fresh histories then accept the same permission. This documents the failure
 boundary. The experiment does not establish persistence across restart,
 multi-host consistency, recovery after partial writes or resistance to rollback
 of the registry itself. Choosing a real trust boundary requires separate review.
+
+### Read-only recovery after an interrupted attempt
+
+The test harness derives the same consumption ID from a locally known
+authority, workload, epoch and nonce. The file name and exclusive creation
+rules stay unchanged. The v2 lab marker contains the bytes of
+`DHEX consumed v2`, NUL, its ASCII role (`witness` or `primary`), NUL and
+the raw 32-byte ID. This catches accidental substitution. The contents
+are not authenticated and do not bind all ticket fields.
+
+The reader opens each private file through the existing platform helper and
+reads at most the expected length plus one byte. Both exact matches yield
+`BothMarkersPresent`. Anything else yields `Indeterminate`, including the
+old v1 contents. Occupied names still block exclusive publication. There
+is no migration, repair, claim, retry or worker start in this read path.
+
+The two reads assume stable local files and do not form an atomic snapshot.
+A process exiting before the claim, a lost response after insertion and a
+completed demo all leave indistinguishable local evidence. Neither diagnostic
+reports the registry decision, guest start or completion. Keep the outcome
+unknown. A future recovery protocol would need independently retained evidence
+of outcomes and an approved trust model. No production authority is implied.

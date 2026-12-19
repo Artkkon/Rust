@@ -278,6 +278,53 @@ fn assert_records(root: &std::path::Path, count: usize) {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn consumption_id(scope: &Scope, authority: &VerifyingKey) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"DecentralHost/ExecutionPermission/consumed/v1\0");
+    hash.update(authority.as_bytes());
+    hash.update(scope.workload);
+    hash.update(scope.epoch.to_be_bytes());
+    hash.update(scope.nonce);
+    hash.finalize().into()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn marker(role: &str, id: &[u8; 32]) -> Vec<u8> {
+    [b"DHEX consumed v2\0".as_slice(), role.as_bytes(), b"\0", id].concat()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Debug, PartialEq)]
+enum LocalEvidence {
+    BothMarkersPresent,
+    Indeterminate,
+}
+
+// Diagnostic only. Neither state authorizes execution or reports a worker outcome.
+#[cfg(any(windows, target_os = "linux"))]
+fn inspect_local(root: &std::path::Path, id: [u8; 32]) -> LocalEvidence {
+    use std::io::Read;
+    for role in ["witness", "primary"] {
+        let path = root.join(role).join(hex::encode(id));
+        let Ok(file) = crate::owner_file_access::open_regular(&path, true) else {
+            return LocalEvidence::Indeterminate;
+        };
+        let expected = marker(role, &id);
+        let mut bytes = Vec::new();
+        if file
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes != expected
+        {
+            return LocalEvidence::Indeterminate;
+        }
+    }
+    LocalEvidence::BothMarkersPresent
+}
+
 // Lab only: caller provisions and protects the state directory. No automatic
 // recreation, pruning or rollback recovery. Publication failure denies use.
 #[cfg(any(windows, target_os = "linux"))]
@@ -289,22 +336,15 @@ fn consume(
     signature: &Signature,
     now: u64,
 ) -> Result<[u8; 32], &'static str> {
-    use sha2::{Digest, Sha256};
     scope.verify_expected(expected, authority, signature, now)?;
-    let mut hash = Sha256::new();
-    hash.update(b"DecentralHost/ExecutionPermission/consumed/v1\0");
-    hash.update(authority.as_bytes());
-    hash.update(scope.workload);
-    hash.update(scope.epoch.to_be_bytes());
-    hash.update(scope.nonce);
-    let id: [u8; 32] = hash.finalize().into();
+    let id = consumption_id(scope, authority);
     let leaf = hex::encode(id);
     // Never undo a successful first publication on a second-write failure.
     // Either surviving name blocks replay. Both directories share a failure domain.
     for name in ["witness", "primary"] {
         crate::owner_file_access::publish_new_private(
             &root.join(name).join(&leaf),
-            b"DHEX consumed v1\n",
+            &marker(name, &id),
         )?;
     }
     Ok(id)
@@ -380,7 +420,7 @@ fn restart_fixture() -> (Scope, VerifyingKey, Signature) {
 fn consume_then_exit_child() {
     let root = std::env::var_os("DH_DHEX_RESTART_TEST_DIR").expect("test directory required");
     let (scope, authority, sig) = restart_fixture();
-    consume(
+    let id = consume(
         std::path::Path::new(&root),
         &scope,
         &scope,
@@ -389,6 +429,11 @@ fn consume_then_exit_child() {
         100,
     )
     .unwrap();
+    if std::env::var_os("DH_DHEX_LOST_ACK").is_some() {
+        LabRegistry::default().claim(id).unwrap();
+        // Process lost after insertion but before the caller receives a reply.
+        std::process::exit(74);
+    }
     // Exit without unwinding, after publication and before any worker spawn.
     std::process::exit(73);
 }
@@ -396,20 +441,32 @@ fn consume_then_exit_child() {
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn consumed_permission_survives_process_exit_before_spawn() {
-    let dir = replay_fixture();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "runtime::execution_permission_lab::consume_then_exit_child",
-            "--ignored",
-        ])
-        .env("DH_DHEX_RESTART_TEST_DIR", dir.path())
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(73));
-    let (scope, authority, sig) = restart_fixture();
-    assert!(consume(dir.path(), &scope, &scope, &authority, &sig, 100).is_err());
-    assert_records(dir.path(), 1);
+    for lost_ack in [false, true] {
+        let dir = replay_fixture();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env_remove("DH_DHEX_LOST_ACK");
+        if lost_ack {
+            cmd.env("DH_DHEX_LOST_ACK", "1");
+        }
+        let status = cmd
+            .args([
+                "--exact",
+                "runtime::execution_permission_lab::consume_then_exit_child",
+                "--ignored",
+            ])
+            .env("DH_DHEX_RESTART_TEST_DIR", dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(if lost_ack { 74 } else { 73 }));
+        let (scope, authority, sig) = restart_fixture();
+        let id = consumption_id(&scope, &authority);
+        assert_eq!(
+            inspect_local(dir.path(), id),
+            LocalEvidence::BothMarkersPresent
+        );
+        assert!(consume(dir.path(), &scope, &scope, &authority, &sig, 100).is_err());
+        assert_records(dir.path(), 1);
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -813,6 +870,11 @@ mod rollback {
             claim,
         );
         assert_records(root.path(), 1);
+        // Successful execution and lost responses leave identical local evidence.
+        assert_eq!(
+            inspect_local(root.path(), consumption_id(&scope, &authority)),
+            LocalEvidence::BothMarkersPresent
+        );
         if result.is_err() {
             assert_eq!(std::fs::read_dir(worker.path()).unwrap().count(), 0);
         }
@@ -859,5 +921,47 @@ mod rollback {
             Err("reply lost")
         );
         assert_eq!(attempt(4, |id| registry.claim(id)), Err("registry replay"));
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn recovery_is_read_only_and_rejects_ambiguous_evidence() {
+    use LocalEvidence::{BothMarkersPresent, Indeterminate};
+    let (scope, authority, sig) = restart_fixture();
+    let id = consumption_id(&scope, &authority);
+    let mut other = id;
+    other[0] ^= 1;
+    for (role, opposite) in [("primary", "witness"), ("witness", "primary")] {
+        let dir = replay_fixture();
+        let root = dir.path();
+        assert_eq!(inspect_local(root, id), Indeterminate);
+        assert_records(root, 0);
+        consume(root, &scope, &scope, &authority, &sig, 100).unwrap();
+        assert_eq!(inspect_local(root, id), BothMarkersPresent);
+        assert_eq!(inspect_local(root, other), Indeterminate);
+        assert_records(root, 1);
+        let path = root.join(role).join(hex::encode(id));
+        let good = marker(role, &id);
+        for bad in [
+            b"DHEX consumed v1\n".to_vec(),
+            marker(opposite, &id),
+            marker(role, &other),
+            good[..good.len() - 1].to_vec(),
+            [good.as_slice(), &[0]].concat(),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            for _ in 0..2 {
+                assert_eq!(inspect_local(root, id), Indeterminate);
+                assert_eq!(std::fs::read(&path).unwrap(), bad);
+            }
+            assert!(consume(root, &scope, &scope, &authority, &sig, 100).is_err());
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(inspect_local(root, id), Indeterminate);
+        assert!(!path.exists());
+        std::fs::remove_dir(root.join(role)).unwrap();
+        assert_eq!(inspect_local(root, id), Indeterminate);
+        assert!(!root.join(role).exists());
     }
 }
