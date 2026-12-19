@@ -496,3 +496,40 @@ mod independent_outcome {
         assert_eq!(fs::read(worker.path().join("reply")).unwrap(), RESPONSE);
     }
 }
+
+#[cfg(test)]
+mod cross_revision_check {
+    use super::super::{replay_fixture, restart_fixture};
+    use super::*;
+    #[test]
+    #[ignore = "requires separately built OUTCOME-01 test executable"]
+    fn actual_previous_binary_report_has_status_but_no_reply() {
+        let old = std::env::var_os("DH_GPT_OUTCOME01_EXE").expect("old test executable");
+        let root = replay_fixture();
+        let worker = crate::owner_file_access::private_test_dir();
+        let status = std::process::Command::new(old)
+            .args([
+                "--exact",
+                "runtime::execution_permission_lab::outcome::independent_outcome::child",
+                "--ignored",
+            ])
+            .env("DH_OUTCOME_FIXTURE", root.path())
+            .env("DH_OUTCOME_WORKER", worker.path())
+            .env("DH_OUTCOME_CASE", "completed")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        let (mut s, a, _) = restart_fixture();
+        s.wasm = Sha256::digest(crate::runtime::build_demo_wasm_app()).into();
+        s.resources = [1000, 512, 0, 0];
+        let dir = directory(root.path(), consumption_id(&s, &a));
+        let before = std::fs::read(dir.join("report")).unwrap();
+        assert!(!dir.join("response").exists());
+        for _ in 0..2 {
+            assert_eq!(lookup(root.path(), &s, &a), Some(Outcome::Completed));
+            assert_eq!(lookup_reply(root.path(), &s, &a), None);
+        }
+        assert_eq!(std::fs::read(dir.join("report")).unwrap(), before);
+        assert!(!dir.join("response").exists());
+    }
+}
