@@ -118,3 +118,65 @@ impl Route {
         .await
     }
 }
+
+#[cfg(test)]
+mod independent_route_history {
+    use super::super::super::restart_fixture;
+    use super::super::{History, RESPONSE, history::Slot, receipt};
+    use super::*;
+
+    #[tokio::test]
+    async fn history_is_bound_to_ordered_route() {
+        let root = crate::owner_file_access::private_test_dir();
+        let (mut scope, authority, _) = restart_fixture();
+        scope.wasm = Sha256::digest(crate::runtime::build_demo_wasm_app()).into();
+        scope.resources = [1000, 512, 0, 0];
+        let host = scope.peer;
+        let client = Keypair::generate_ed25519().public().to_peer_id();
+        let route = Route::new("10.20.30.1", "10.20.30.2", 47190, host, client).unwrap();
+        let base = context(&scope, &authority, client).unwrap();
+        let key = route.routed(base);
+        assert_eq!(
+            route.history(root.path(), &scope, &authority),
+            History::Unknown
+        );
+        let q = query(key).unwrap();
+        let nonce = [9; 32];
+        Slot::new(root.path(), key)
+            .record(q, nonce, receipt(&q, RESPONSE, &nonce))
+            .await
+            .unwrap();
+        assert_eq!(
+            route.history(root.path(), &scope, &authority),
+            History::AcknowledgedAtLeastOnce
+        );
+        for (h, c, p) in [
+            ("10.20.30.3", "10.20.30.2", 47190),
+            ("10.20.30.1", "10.20.30.3", 47190),
+            ("10.20.30.2", "10.20.30.1", 47190),
+            ("10.20.30.1", "10.20.30.2", 47191),
+        ] {
+            let other = Route::new(h, c, p, host, client).unwrap();
+            assert_eq!(
+                other.history(root.path(), &scope, &authority),
+                History::Unknown
+            );
+        }
+        assert_eq!(
+            super::super::history(root.path(), client, &scope, &authority),
+            History::Unknown
+        );
+        let path = root.path().join(format!("{}.dhack", hex::encode(key)));
+        let bytes = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            route.history(root.path(), &scope, &authority),
+            History::AcknowledgedAtLeastOnce
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+}
