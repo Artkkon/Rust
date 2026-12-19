@@ -1,6 +1,6 @@
 //! Isolated DCUtR experiment; explicit private VPN addresses, ephemeral identities.
 use futures::StreamExt;
-use libp2p::{dcutr, identify, identity::Keypair, noise, relay, tcp, yamux, ping, Multiaddr, PeerId, SwarmBuilder, multiaddr::Protocol, swarm::{NetworkBehaviour, SwarmEvent}};
+use libp2p::{dcutr, identify, identity::Keypair, noise, relay, tcp, yamux, ping, Multiaddr, PeerId, SwarmBuilder, multiaddr::Protocol, swarm::{NetworkBehaviour, SwarmEvent, FromSwarm, NewExternalAddrCandidate}};
 use std::{env, time::Duration, collections::{HashMap, HashSet}};
 #[derive(NetworkBehaviour)]
 struct Behaviour {
@@ -73,6 +73,8 @@ async fn run(){
                 SwarmEvent::NewListenAddr{address,..}=>{
                     if address==listen{
                         swarm.add_external_address(address.clone());
+                        // Explicit lab-only VPN candidate, not an AutoNAT observation.
+                        swarm.behaviour_mut().dcutr.on_swarm_event(FromSwarm::NewExternalAddrCandidate(NewExternalAddrCandidate{addr:&address}));
                         println!("DIRECT_LISTEN {address}");
                         if role=="receive"{swarm.listen_on(relay.clone().unwrap().with(Protocol::P2pCircuit)).unwrap();}
                     }else{println!("CIRCUIT_LISTEN {address}");}
