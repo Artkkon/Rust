@@ -52,17 +52,36 @@ The parent starts one monotonic budget before spawn, clears the child environmen
 except for the test selector and Windows SystemRoot, and uses an empty private
 working directory. It checks cancellation and elapsed time while polling for
 exit. It kills and waits for the direct child on interruption. Only a clean exit,
-matching child PID, exact bounded reply and an unexpired budget permit success.
+matching ready and completion records for the child PID, exact bounded reply
+and an unexpired budget permit success. The completion record matters even
+when the OS reports exit code zero. These files belong to the trusted test
+harness and are not an authenticated IPC protocol.
 
 A simulated stall before compilation and a pause after output exercise the
 deadline and cancellation paths. These are not hard real-time bounds on OS
 spawn, scheduling, filesystem I/O or cleanup. The child runs with the same OS
-privileges. This experiment does not limit process-wide RAM, isolate descendants
-or survive supervisor failure. The gateway still calls the in-process runtime.
-Neither a staged package nor a signed review invokes this test helper.
+privileges. The gateway still calls the in-process runtime. Neither a staged
+package nor a signed review invokes this test helper.
 
-Before considering a delivered package, define a separate one-use execution
-permission and host approval. A proposed scope includes the workload and epoch,
+The test harness waits for a one-byte start signal before compiling the guest.
+Failure to configure the limits or a closed pipe prevents guest startup.
+Only the test engine changes its initial virtual reservation to 1 MiB with
+no extra growth reservation. The Wasm guest memory quota remains separate.
+
+| Platform | Process limits | Supervisor lifetime |
+| --- | --- | --- |
+| Windows | [Job Object](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information) with 512 MiB committed memory, 3 s user CPU and one active process. Read back the configured limits before assignment. | The trusted child starts before job assignment. Closing the last job handle terminates the assigned worker. |
+| Linux | [rlimits](https://man7.org/linux/man-pages/man2/getrlimit.2.html) before exec with at most 512 MiB virtual address space, 3 s CPU and zero core limit. Keep stricter inherited limits and set no_new_privs. | [Parent death signal](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html) requests SIGKILL on loss of the spawning thread. The thread must stay alive while supervising. |
+
+Tests check a small allocation, refusal above the cap without touching the
+large range, a busy native loop, a closed start pipe and loss of the supervisor
+after output while the worker still owns its lock. Windows closes the job
+handle and Linux ends the spawning thread. Neither test crashes the entire
+parent process. These mechanisms do not enforce filesystem or network isolation,
+a Linux process-tree limit, equal resident memory budgets or TEE admission.
+
+The [DHEX laboratory](execution-permission-lab.md) models a one-use permission
+and simulated host approval. Its proposed scope includes the workload and epoch,
 target PeerId, both package digests, privacy profile, resource budget, expiry
 and nonce. Keep the caller's signing material outside the worker. This proposal
 does not grant execution authority or change admission policy.

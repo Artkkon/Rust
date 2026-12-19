@@ -23,4 +23,33 @@ Reject malformed, noncanonical, oversized or unknown-version input before use. V
 - Simulate crash after durable consumption but before spawn; retry must fail closed.
 - Verify no production runtime, payment, STORE or admission path is enabled by this lab.
 
-Implementation order: canonical codec and signature tests; independent scope checks; durable replay lab; fixed-demo integration only after review. No production changes in this proposal.
+## Implemented laboratory boundary
+
+Only the embedded standard-profile demo is connected to the test supervisor.
+The host policy, expected scope and clock are fixtures. The lab samples time
+before consumption and again before calling the supervisor. Expiry, a backward
+step or a failed second reading leaves the permission spent. This does not
+establish trusted time or an atomic check at the instant of guest startup.
+
+### Loss of a single consumption record
+
+The fixture provisions two private subdirectories, `witness` and `primary`.
+For a verified permission, publish the same consumed name exclusively in that
+order using the existing platform file helpers. Both publications must succeed
+in this attempt. Never remove the first record to compensate for a failed second
+write. A partial attempt can therefore spend a permission without running it.
+An unavailable first directory denies execution without guaranteeing a burn.
+
+The check uses name occupancy. A corrupt file still blocks reuse. If the witness
+is lost after success, a retry can recreate it but collides with the primary.
+If the primary is lost, the witness prevents the retry before any second write.
+There is no general consistency scan, repair protocol or automatic directory
+initialization. Switching an old single-record store to empty directories would
+discard history. Use fresh test fixtures only.
+
+Both names share one filesystem and trust boundary. Removing both records,
+restoring an older snapshot or replacing both directories can allow replay.
+The experiment assumes stable protected directories during publication and
+does not establish power-loss durability or rollback protection. Before any
+production adoption, agree how to anchor state independently, recover safely
+and bound retention. No delivered bytes or production admission path use this lab.

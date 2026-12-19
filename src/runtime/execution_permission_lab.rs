@@ -262,6 +262,22 @@ fn valid_signature_cannot_override_local_scope() {
     );
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn replay_fixture() -> crate::owner_file_access::PrivateTestDir {
+    let dir = crate::owner_file_access::private_test_dir();
+    for name in ["witness", "primary"] {
+        crate::owner_file_access::init_private_directory(&dir.path().join(name)).unwrap();
+    }
+    dir
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn assert_records(root: &std::path::Path, count: usize) {
+    for name in ["witness", "primary"] {
+        assert_eq!(std::fs::read_dir(root.join(name)).unwrap().count(), count);
+    }
+}
+
 // Lab only: caller provisions and protects the state directory. No automatic
 // recreation, pruning or rollback recovery. Publication failure denies use.
 #[cfg(any(windows, target_os = "linux"))]
@@ -282,7 +298,15 @@ fn consume(
     hash.update(scope.epoch.to_be_bytes());
     hash.update(scope.nonce);
     let leaf = hex::encode(hash.finalize());
-    crate::owner_file_access::publish_new_private(&root.join(leaf), b"DHEX consumed v1\n")
+    // Never undo a successful first publication on a second-write failure.
+    // Either surviving name blocks replay. Both directories share a failure domain.
+    for name in ["witness", "primary"] {
+        crate::owner_file_access::publish_new_private(
+            &root.join(name).join(&leaf),
+            b"DHEX consumed v1\n",
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -304,7 +328,7 @@ fn consumption_is_exclusive_and_persists_on_reopen() {
     };
     let sig = key.sign(&scope.transcript().unwrap());
     let authority = key.verifying_key();
-    let dir = crate::owner_file_access::private_test_dir();
+    let dir = replay_fixture();
     let root = dir.path();
     assert!(consume(&root.join("missing"), &scope, &scope, &authority, &sig, 100).is_err());
     let barrier = std::sync::Barrier::new(2);
@@ -319,7 +343,7 @@ fn consumption_is_exclusive_and_persists_on_reopen() {
     });
     assert_eq!(wins, 1);
     assert!(consume(root, &scope, &scope, &authority, &sig, 100).is_err());
-    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    assert_records(root, 1);
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -371,7 +395,7 @@ fn consume_then_exit_child() {
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn consumed_permission_survives_process_exit_before_spawn() {
-    let dir = crate::owner_file_access::private_test_dir();
+    let dir = replay_fixture();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -384,7 +408,55 @@ fn consumed_permission_survives_process_exit_before_spawn() {
     assert_eq!(status.code(), Some(73));
     let (scope, authority, sig) = restart_fixture();
     assert!(consume(dir.path(), &scope, &scope, &authority, &sig, 100).is_err());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_records(dir.path(), 1);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn single_record_loss_or_corruption_cannot_reopen_permission() {
+    let (scope, authority, sig) = restart_fixture();
+    for name in ["primary", "witness"] {
+        for remove in [true, false] {
+            let dir = replay_fixture();
+            let attempt = || consume(dir.path(), &scope, &scope, &authority, &sig, 100);
+            attempt().unwrap();
+            assert_records(dir.path(), 1);
+            let record = std::fs::read_dir(dir.path().join(name))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            if remove {
+                std::fs::remove_file(record).unwrap();
+            } else {
+                std::fs::write(record, b"invalid").unwrap();
+            }
+            assert!(attempt().is_err());
+            assert!(attempt().is_err());
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn failure_between_publications_burns_permission() {
+    let (scope, authority, sig) = restart_fixture();
+    let dir = replay_fixture();
+    let primary = dir.path().join("primary");
+    std::fs::remove_dir(&primary).unwrap();
+    let attempt = || consume(dir.path(), &scope, &scope, &authority, &sig, 100);
+    assert!(attempt().is_err());
+    assert!(!primary.exists());
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("witness"))
+            .unwrap()
+            .count(),
+        1
+    );
+    crate::owner_file_access::init_private_directory(&primary).unwrap();
+    assert!(attempt().is_err());
+    assert_eq!(std::fs::read_dir(primary).unwrap().count(), 0);
 }
 
 // Simulated independent host policy inputs; never evidence of real admission.
@@ -425,7 +497,7 @@ fn consume_with_lab_policy(
 #[test]
 fn host_policy_veto_precedes_consumption() {
     let (scope, authority, sig) = restart_fixture();
-    let dir = crate::owner_file_access::private_test_dir();
+    let dir = replay_fixture();
     for veto in 0..7 {
         let mut policy = LabHostPolicy {
             approved: true,
@@ -483,7 +555,7 @@ fn host_policy_veto_precedes_consumption() {
                 .is_err()
         );
     }
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_records(dir.path(), 0);
     let policy = LabHostPolicy {
         approved: true,
         backend_supported: true,
@@ -538,7 +610,7 @@ fn fixed_demo_requires_one_use_permission() {
     scope.resources = [1000, 512, 0, 0];
     let key = SigningKey::from_bytes(&[12; 32]);
     let sig = key.sign(&scope.transcript().unwrap());
-    let root = crate::owner_file_access::private_test_dir();
+    let root = replay_fixture();
     let worker = crate::owner_file_access::private_test_dir();
     let mut policy = LabHostPolicy {
         approved: false,
@@ -560,7 +632,7 @@ fn fixed_demo_requires_one_use_permission() {
         .is_err()
     );
     assert_eq!(std::fs::read_dir(worker.path()).unwrap().count(), 0);
-    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    assert_records(root.path(), 0);
     policy.approved = true;
     let mut wrong = scope.clone();
     wrong.wasm[0] ^= 1;
@@ -578,7 +650,7 @@ fn fixed_demo_requires_one_use_permission() {
         )
         .is_err()
     );
-    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    assert_records(root.path(), 0);
     assert_eq!(
         run_fixed_demo(
             root.path(),
@@ -593,6 +665,15 @@ fn fixed_demo_requires_one_use_permission() {
         .unwrap(),
         super::worker_lab::Outcome::Completed
     );
+    // Lose the witness after a real demo. The primary must still veto a new worker.
+    let witness = root.path().join("witness");
+    let record = std::fs::read_dir(witness)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(record).unwrap();
     let second = crate::owner_file_access::private_test_dir();
     assert!(
         run_fixed_demo(
@@ -608,6 +689,7 @@ fn fixed_demo_requires_one_use_permission() {
         .is_err()
     );
     assert_eq!(std::fs::read_dir(second.path()).unwrap().count(), 0);
+    assert_records(root.path(), 1);
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -626,7 +708,7 @@ fn fixed_demo_burns_permission_when_clock_fails_after_consumption() {
         maximum_resources: scope.resources,
     };
     for next in [Ok(scope.expiry), Ok(99), Err("clock unavailable")] {
-        let root = crate::owner_file_access::private_test_dir();
+        let root = replay_fixture();
         let worker = crate::owner_file_access::private_test_dir();
         let calls = std::cell::Cell::new(0);
         let clock = || {
@@ -648,7 +730,7 @@ fn fixed_demo_burns_permission_when_clock_fails_after_consumption() {
             .is_err()
         );
         assert_eq!(calls.get(), 2);
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_records(root.path(), 1);
         assert_eq!(std::fs::read_dir(worker.path()).unwrap().count(), 0);
         assert!(
             run_fixed_demo(
