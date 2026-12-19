@@ -322,6 +322,14 @@ mod physical_lan {
                 assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
                 assert_eq!(err.to_string(), "DHPF Noise peer differs from local pin");
                 println!("HOST_REJECTED wrong Noise peer");
+            } else if mode == "wrong-source" {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(
+                    err.to_string(),
+                    "DHPF TCP source differs from local address pin"
+                );
+                println!("HOST_REJECTED wrong TCP source");
             } else {
                 result.unwrap();
             }
@@ -333,6 +341,12 @@ mod physical_lan {
             let mut go = String::new();
             println!("CLIENT_WAIT");
             std::io::stdin().read_line(&mut go).unwrap();
+            if mode == "wrong-source" {
+                let result = route.fetch(&key, &scope, &authority).await;
+                assert!(result.is_err());
+                println!("CLIENT_REJECTED no response");
+                return;
+            }
             if mode == "wrong-noise" {
                 let wrong = Keypair::generate_ed25519();
                 let request = query(route.routed(context(&scope, &authority, c).unwrap())).unwrap();
