@@ -178,3 +178,33 @@ a transferable execution proof nor evidence that the client received a reply.
 On disconnect the delivery outcome may remain unknown. A new delivery needs
 another explicit bind and never re-executes the guest. No LAN or Relay path
 is enabled.
+
+### Explicit private IPv4 delivery
+
+The opt-in test API is `delivery::lan::Route`. The existing `Pending::bind`
+and `delivery::fetch` remain loopback-only. There is no environment switch,
+automatic address discovery, CLI, Relay fallback or production listener.
+
+Both operators independently provision the ordered arguments to
+`Route::new(host_ip, client_ip, port, host_peer, client_peer)`. The two
+literal RFC1918 IPv4 addresses must differ, the port must be nonzero and
+the two pinned PeerIds must differ. Both sides retain the same expected
+scope and authority locally. The signed scope's target must match the host
+pin. A route alone grants no execution authority.
+
+On the host, `route.bind(root, host_key, expected, authority)` checks the
+local identity and snapshots the public fixture before binding only the
+specified address. The caller drives the returned one-shot `serve()`.
+On the client, `route.fetch(client_key, expected, authority)` checks the
+local client pin before dialing. The OS chooses the source interface. The
+listener rejects a different observed source IPv4 address, including one
+caused by routing or address translation. Both sides still require the
+pinned Noise identity. No alternative interface or destination is retried.
+
+The LAN protocol ID is `/decentralhost/lab/fixed-outcome/lan/1.0.0`.
+The first 32 request bytes are SHA-256 over the ASCII domain
+`DecentralHost/FixedOutcomeLan/v1`, NUL, the original 32-byte loopback
+query context, host IPv4 octets, client IPv4 octets and big-endian u16 port.
+The challenge, echo, response and half-close rules are unchanged. A broken
+connection can leave receipt unknown. A new delivery needs a fresh explicit
+bind. No permit is consumed by delivery and no guest is launched.

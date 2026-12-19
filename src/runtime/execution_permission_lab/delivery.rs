@@ -1,4 +1,4 @@
-//! One-shot loopback recovery of the public fixed demo. Both sides supply
+//! One-shot loopback or explicit private IPv4 recovery of the public fixed demo. Both sides supply
 //! independently retained scope and pins. No ticket, path or execution request
 //! is accepted from the network.
 use super::super::worker_lab::RESPONSE;
@@ -12,6 +12,8 @@ use libp2p::{PeerId, identity::Keypair};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::{io, path::Path};
+
+pub(super) mod lan;
 
 const PROTOCOL: &str = "/decentralhost/lab/fixed-outcome/1.0.0";
 const QUERY_SIZE: usize = 64;
@@ -40,6 +42,26 @@ struct Saved {
 }
 
 impl Saved {
+    fn snapshot(
+        root: &Path,
+        host: &Keypair,
+        client: PeerId,
+        expected: &Scope,
+        authority: &VerifyingKey,
+    ) -> io::Result<Self> {
+        if host.public().to_peer_id() != expected.peer {
+            return Err(invalid("result host differs from scope"));
+        }
+        let context = context(expected, authority, client)?;
+        let bytes = outcome::lookup_reply(root, expected, authority)
+            .ok_or_else(|| invalid("no verified local response"))?;
+        Ok(Self {
+            client,
+            context,
+            bytes,
+        })
+    }
+
     async fn reply(
         self,
         stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -60,7 +82,7 @@ impl Saved {
     }
 }
 
-pub(super) struct Pending(Listener, Saved);
+pub(super) struct Pending(Listener, Saved, &'static str);
 
 impl Pending {
     // Read once before binding. The stream handler has no access to the store.
@@ -71,21 +93,9 @@ impl Pending {
         expected: &Scope,
         authority: &VerifyingKey,
     ) -> io::Result<Self> {
-        if host.public().to_peer_id() != expected.peer {
-            return Err(invalid("result host differs from scope"));
-        }
-        let context = context(expected, authority, client)?;
-        let bytes = outcome::lookup_reply(root, expected, authority)
-            .ok_or_else(|| invalid("no verified local response"))?;
+        let saved = Saved::snapshot(root, host, client, expected, authority)?;
         let listener = bounded(EXCHANGE, Listener::bind(host, 0)).await?;
-        Ok(Self(
-            listener,
-            Saved {
-                client,
-                context,
-                bytes,
-            },
-        ))
+        Ok(Self(listener, saved, PROTOCOL))
     }
 
     pub(super) fn port(&self) -> u16 {
@@ -93,12 +103,12 @@ impl Pending {
     }
 
     pub(super) async fn serve(self) -> io::Result<()> {
-        let Self(listener, saved) = self;
+        let Self(listener, saved, protocol) = self;
         bounded(EXCHANGE, async {
             listener
                 .accept(saved.client)
                 .await?
-                .exchange_protocol(PROTOCOL, |mut stream, remote, _| async move {
+                .exchange_protocol(protocol, |mut stream, remote, _| async move {
                     saved.reply(&mut stream, remote).await
                 })
                 .await
@@ -129,20 +139,28 @@ async fn receive(
 
 // A fresh challenge correlates this exchange only. It cannot establish when
 // the original demo ran, or whether the client received a previous delivery.
+fn query(context: [u8; 32]) -> io::Result<[u8; QUERY_SIZE]> {
+    let mut request = [0; QUERY_SIZE];
+    request[..32].copy_from_slice(&context);
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut request[32..])
+        .map_err(|_| invalid("cannot generate result challenge"))?;
+    if request[32..] == [0; 32] {
+        return Err(invalid("invalid result request"));
+    }
+    Ok(request)
+}
+
 pub(super) async fn fetch(
     client: &Keypair,
     port: u16,
     expected: &Scope,
     authority: &VerifyingKey,
 ) -> io::Result<Vec<u8>> {
-    let mut request = [0; QUERY_SIZE];
-    request[..32].copy_from_slice(&context(expected, authority, client.public().to_peer_id())?);
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut request[32..])
-        .map_err(|_| invalid("cannot generate result challenge"))?;
-    if request[32..] == [0; 32] || port == 0 {
-        return Err(invalid("invalid result request"));
+    if port == 0 {
+        return Err(invalid("invalid result port"));
     }
+    let request = query(context(expected, authority, client.public().to_peer_id())?)?;
     bounded(EXCHANGE, async {
         dial(client, port, expected.peer)
             .await?
