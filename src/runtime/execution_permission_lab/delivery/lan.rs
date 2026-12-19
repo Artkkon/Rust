@@ -183,7 +183,12 @@ mod physical_lan {
                 .unwrap();
             println!("READY");
             let result = pending.serve().await;
-            if mode == "disconnect" {
+            if mode == "after-ack" {
+                match result {
+                    Ok(_) => println!("HOST_ACKNOWLEDGED"),
+                    Err(err) => println!("HOST_NOT_ACKNOWLEDGED {:?}", err.kind()),
+                }
+            } else if mode == "disconnect" {
                 let err = result.unwrap_err();
                 println!("HOST_NOT_ACKNOWLEDGED {:?}", err.kind());
             } else if mode == "wrong-noise" {
@@ -211,7 +216,8 @@ mod physical_lan {
             let mut go = String::new();
             println!("CLIENT_WAIT");
             std::io::stdin().read_line(&mut go).unwrap();
-            if mode == "disconnect" {
+            if mode == "disconnect" || mode == "after-ack" {
+                let after_ack = mode == "after-ack";
                 use futures::{AsyncReadExt, AsyncWriteExt};
                 let request = query(route.routed(context(&scope, &authority, c).unwrap())).unwrap();
                 let result = bounded(EXCHANGE, async {
@@ -229,7 +235,14 @@ mod physical_lan {
                             let mut nonce = [0; 32];
                             stream.read_exact(&mut nonce).await?;
                             assert_ne!(nonce, [0; 32]);
-                            println!("CLIENT_DISCONNECT_BEFORE_ACK");
+                            if after_ack {
+                                let ack = super::super::receipt(&request, &bytes, &nonce);
+                                stream.write_all(&ack).await?;
+                                stream.close().await?;
+                                println!("CLIENT_ACK_SENT_NO_CONFIRMATION_READ");
+                            } else {
+                                println!("CLIENT_DISCONNECT_BEFORE_ACK");
+                            }
                             Err::<(), _>(io::Error::new(
                                 io::ErrorKind::ConnectionAborted,
                                 "intentional test disconnect",
