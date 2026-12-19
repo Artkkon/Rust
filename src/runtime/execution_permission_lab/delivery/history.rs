@@ -93,7 +93,7 @@ mod independent_history {
     use super::*;
     use crate::owner_file_access::init_private_directory;
 
-    fn fixture() -> (tempfile::TempDir, PathBuf) {
+    fn fixture() -> (crate::owner_file_access::PrivateTestDir, PathBuf) {
         let temp = crate::owner_file_access::private_test_dir();
         let root = temp.path().join("private");
         init_private_directory(&root).unwrap();
