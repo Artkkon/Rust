@@ -914,3 +914,6 @@ Pinned source `4f196a8459d1c705c987251586a56246e5e8696e`, detached clean worktre
 
 ### Independent payload QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust demo_payload -- --nocapture`: Iron Windows and Ubuntu each 35 passed, 0 failed, 0 ignored, exit 0. Covers authenticated demo payload storage, transport, quotas and negative cases; not network-delivered WASM execution. Earlier `delivery` filter selected zero tests on both and is NOT a pass. No production changes.
+
+### Independent readiness QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust replica_readiness -- --nocapture`: Iron Windows and Ubuntu each 11 passed, 0 failed, 0 ignored, exit 0. Iron exit confirmed by process result; log footer append failed due to concurrent viewer file access. Covers exact context, capacity probe, reservation and staging replay/corruption. No production changes or external network evidence.
