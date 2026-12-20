@@ -944,3 +944,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent workload crypto QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner workload_envelope -- --nocapture` and same with `workload_keys`: Ryzen Windows, Iron Windows, Ubuntu each 5+6 passed, zero failed/ignored, all six exit codes 0. Envelope filter includes one previously exercised tenant recovery test. Wrong owner, context/ciphertext tampering, DEK independence, entropy failure and rotation/epoch failure covered. No live execution confidentiality or hardware attestation evidence. No production changes.
+
+### Independent TEE policy QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust tee:: -- --nocapture` and same with `tee_provider::`: Ryzen Windows, Iron Windows, Ubuntu each 19+3 passed, zero failed/ignored, all six exit codes 0. Confidential policy overrides weaker host policy, missing/unverifiable evidence rejection, challenge expiry and single use, peer binding and unavailable provider/verifier covered. No real hardware attestation or confidential execution evidence. No production changes.
