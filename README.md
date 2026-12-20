@@ -152,8 +152,49 @@ signatures and replay rejection only. It grants no right to deploy.
 cargo run -- p2p 9001
 ```
 
-A bootstrap multiaddress can be supplied as the next argument, or through
-`DECENTRALHOST_BOOTSTRAP`.
+With explicit `p2p` arguments, pass the bootstrap multiaddress immediately
+after the port. Use a reachable peer with an independently verified PeerId,
+for example `/ip4/<ip>/tcp/<port>/p2p/<peer-id>`. The argument-free launch
+and Desktop read `DECENTRALHOST_BOOTSTRAP` at startup. With no bootstrap,
+a fresh node can listen without discovering any peers.
+
+### Experimental Circuit Relay v2 tools
+
+The standalone [relay lab](tools/relay-lab) has its own lockfile. It uses
+temporary identities and does not start the hosting node, Desktop or WASM.
+Build both binaries and run the local measurement from the repository root.
+
+```sh
+cargo build --manifest-path tools/relay-lab/Cargo.toml --release --locked --bins
+cargo run --manifest-path tools/relay-lab/Cargo.toml --release --locked --bin dh-relay-lab
+```
+
+The default lab binds a child relay to IPv4 loopback on a system-assigned
+port. Only two pinned clients can use it. It allows one reservation and one
+circuit, with libp2p limits set to 10 seconds and 64 KiB per circuit. The
+child stops on control pipe closure or after 25 seconds. The parent samples
+child process memory and CPU in three windows. `TRAFFIC` counts both relay
+TCP streams including protocol setup, excluding IP and VPN overhead.
+`DELIVERED` requires a matching 32-byte echo on the pinned circuit and
+confirmation from the child. These figures describe a short local session.
+
+`dh-relay-pair` is a separate, opt-in client for an approved, reachable
+Circuit Relay v2 endpoint. It never binds a direct TCP listener. The local
+lab cannot serve other machines. Both peers need the same verified relay
+address in the exact IPv4/TCP form shown above. The relay must advertise
+that address for reservations.
+
+1. Run `dh-relay-pair receive` and `dh-relay-pair send` on separate machines.
+   Each prints a temporary public PeerId. Exchange the IDs privately and
+   verify them. Enter the approved relay address on both machines.
+2. Enter the sender ID on the receiver. Wait for `RESERVED`, then enter
+   the receiver ID on the sender within 90 seconds.
+3. Check for `ECHO_SENT` on the receiver and `DELIVERED` on the sender.
+   Only the sender verifies the returned challenge. Record the last stage
+   and exit status on failure. Keep addresses and IDs out of reports.
+
+The pair exchanges a single random challenge. It provides no file transfer,
+automatic discovery, direct fallback or evidence of workload acceptance.
 
 ## CPU TEE admission policy
 

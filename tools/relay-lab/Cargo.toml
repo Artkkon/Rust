@@ -1,0 +1,23 @@
+[package]
+name = "dh-relay-lab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "dh-relay-lab"
+
+# Standalone to keep the hosting engine and desktop out of the build.
+[dependencies]
+futures = "0.3"
+libp2p = { version = "=0.57.1", default-features = false, features = [
+    "tokio", "tcp", "noise", "yamux", "relay", "ed25519", "macros",
+    "request-response", "cbor",
+] }
+rand = "0.8"
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "time", "sync"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
