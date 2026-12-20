@@ -1,4 +1,4 @@
-//! Local Circuit Relay v2 instrument. No DH node state or external endpoints.
+//! Loopback by default. A one-shot operator relay requires separate opt-in.
 mod meter;
 mod probe;
 mod worker;
@@ -23,7 +23,8 @@ async fn main() -> ExitCode {
         [arg] if arg == "--worker" => tokio::time::timeout(Duration::from_secs(25), worker::run())
             .await
             .unwrap_or(Err("relay deadline")),
-        _ => Err("usage: dh-relay-lab (no parameters)"),
+        [arg] if arg == "--serve-once" => worker::serve_once().await,
+        _ => Err("usage: dh-relay-lab [--serve-once]"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

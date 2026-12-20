@@ -196,6 +196,27 @@ that address for reservations.
 The pair exchanges a single random challenge. It provides no file transfer,
 automatic discovery, direct fallback or evidence of workload acceptance.
 
+#### Optional one-session relay
+
+For a three-process exercise, an operator can run `dh-relay-lab --serve-once`
+on a separate authorized host. Start the pair clients first so each can show
+its temporary ID. Use a single local IPv4 interface and TCP port that are
+already reachable by both clients. This tool cannot publish a host behind
+NAT, open a firewall, or turn a VPN server into a relay automatically.
+
+- Enter `/ip4/<local-interface>/tcp/<port>`, then the verified sender ID
+  and receiver ID, in that order. Wildcards are rejected. Port zero requests
+  a system-assigned port on loopback only. Other ports must be at least 1024.
+- Type `SERVE` to open the listener. Give the printed `LOCAL_RELAY` address
+  privately to both clients and continue from step 2 above. Leave stdin open.
+  Press Enter to cancel. The listener exits after one circuit or 120 seconds.
+- The allowlist is applied after Noise. Other hosts with network access can
+  still attempt TCP handshakes. Use this experiment only in an authorized
+  environment. `RELAY_ENDED` reports closure. Verify `DELIVERED` at the sender.
+
+Run `cargo test --manifest-path tools/relay-lab/Cargo.toml --release --locked`
+for isolated checks. Network tests use ephemeral IDs and loopback only.
+
 ## CPU TEE admission policy
 
 Configure the node with `DECENTRALHOST_TEE_POLICY`:

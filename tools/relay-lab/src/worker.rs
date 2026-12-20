@@ -1,4 +1,5 @@
-//! Child process. Only the two authenticated probe peers can use the relay.
+//! A default child and an explicitly requested operator session share the same limits.
+mod once;
 mod traffic;
 use crate::loopback;
 use dh_relay_lab::{allow, Result};
@@ -10,7 +11,7 @@ use libp2p::{
     multiaddr::Protocol,
     noise, relay,
     swarm::SwarmEvent,
-    tcp, yamux, PeerId, SwarmBuilder, Transport,
+    tcp, yamux, Multiaddr, PeerId, SwarmBuilder, Transport,
 };
 use std::{
     io::{self, BufRead, Read, Write},
@@ -48,7 +49,8 @@ impl Server {
         let config = relay::Config {
             max_reservations: 1,
             max_reservations_per_peer: 1,
-            reservation_duration: Duration::from_secs(30),
+            // Both the 25s child and 120s manual session end before renewal.
+            reservation_duration: Duration::from_secs(240),
             max_circuits: 1,
             max_circuits_per_peer: 1,
             max_circuit_duration: Duration::from_secs(MAX_SECONDS),
@@ -80,7 +82,7 @@ fn pins(line: &str) -> Result<(PeerId, PeerId)> {
 // Closing the private pipe also stops the worker if the parent disappears.
 pub async fn run() -> Result<()> {
     let (init, start) = oneshot::channel();
-    let (stop, mut end) = oneshot::channel();
+    let (stop, end) = oneshot::channel();
     std::thread::Builder::new()
         .spawn(move || {
             let mut input = io::stdin().lock();
@@ -92,6 +94,40 @@ pub async fn run() -> Result<()> {
         })
         .map_err(|_| "control thread")?;
     let (sender, receiver) = start.await.map_err(|_| "control pipe")??;
+    session(sender, receiver, Mode::Child, end).await
+}
+
+pub async fn serve_once() -> Result<()> {
+    let (setup, end) = once::operator().await?;
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        session(
+            setup.sender,
+            setup.receiver,
+            Mode::Operator(setup.bind),
+            end,
+        ),
+    )
+    .await
+    .unwrap_or(Err("operator deadline"))
+}
+
+enum Mode {
+    Child,
+    Operator(Multiaddr),
+}
+
+async fn session(
+    sender: PeerId,
+    receiver: PeerId,
+    mode: Mode,
+    mut end: oneshot::Receiver<bool>,
+) -> Result<()> {
+    let manual = matches!(mode, Mode::Operator(_));
+    let bind = match mode {
+        Mode::Child => loopback(0),
+        Mode::Operator(addr) => addr,
+    };
     let key = Keypair::generate_ed25519();
     let me = key.public().to_peer_id();
     let totals = Arc::new(traffic::Traffic::default());
@@ -112,13 +148,16 @@ pub async fn run() -> Result<()> {
                 .with_max_negotiating_inbound_streams(4)
         })
         .build();
-    let listener = swarm.listen_on(loopback(0)).map_err(|_| "relay bind")?;
+    let listener = swarm.listen_on(bind.clone()).map_err(|_| "relay bind")?;
+    let mut interface = bind;
+    let requested = interface.pop().ok_or("missing TCP port")?;
     let mut reserved = false;
     let mut routed = false;
     loop {
         tokio::select! {
             result = &mut end => {
                 return match result {
+                    _ if manual => Err("operator stopped"),
                     Ok(true) if reserved && routed => {
                         let (rx, tx) = totals.totals();
                         let mut pipe = io::stdout().lock();
@@ -132,29 +171,56 @@ pub async fn run() -> Result<()> {
                     let Some(Protocol::Tcp(port)) = address.iter().last() else {
                         return Err("relay port");
                     };
-                    if listener_id != listener || port == 0 || address != loopback(port) {
+                    if listener_id != listener || port == 0
+                        || (requested != Protocol::Tcp(0) && requested != Protocol::Tcp(port))
+                        || address != interface.clone().with(Protocol::Tcp(port))
+                    {
                         return Err("unexpected relay listener");
                     }
-                    // Make the exact bound loopback endpoint available in the reservation.
-                    swarm.add_external_address(address);
+                    // Only advertise the actual socket, with no external address override.
+                    swarm.add_external_address(address.clone());
                     let mut pipe = io::stdout().lock();
-                    writeln!(pipe, "{port} {me}").and_then(|_| pipe.flush()).map_err(|_| "ready pipe")?;
+                    if manual {
+                        writeln!(pipe, "LOCAL_RELAY {address}/p2p/{me} (temporary, share privately)")
+                            .map_err(|_| "relay output")?;
+                        writeln!(pipe, "Press Enter to stop; limit 120 seconds").map_err(|_| "relay output")?;
+                    } else {
+                        writeln!(pipe, "{port} {me}").map_err(|_| "ready pipe")?;
+                    }
+                    pipe.flush().map_err(|_| "ready pipe")?;
                 }
                 SwarmEvent::Behaviour(ServerEvent::Relay(event)) => match event {
                     relay::Event::ReservationReqAccepted { src_peer_id, renewed: false }
-                        if !reserved && src_peer_id == receiver => reserved = true,
+                        if !reserved && src_peer_id == receiver => {
+                            reserved = true;
+                            if manual { println!("RELAY_RESERVED"); }
+                        }
                     relay::Event::CircuitReqAccepted { src_peer_id, dst_peer_id }
-                        if reserved && !routed && src_peer_id == sender && dst_peer_id == receiver => routed = true,
+                        if reserved && !routed && src_peer_id == sender && dst_peer_id == receiver => {
+                            routed = true;
+                            if manual { println!("RELAY_CIRCUIT"); }
+                        }
+                    relay::Event::CircuitClosed { .. } if manual && routed => break,
+                    relay::Event::ReservationClosed { .. } | relay::Event::ReservationTimedOut { .. }
+                        if manual && reserved && !routed => return Err("reservation ended"),
                     relay::Event::ReservationReqAccepted { .. } | relay::Event::CircuitReqAccepted { .. }
                         => return Err("unexpected relay participants"),
                     relay::Event::CircuitReqDenied { .. } | relay::Event::ReservationReqDenied { .. }
                         => return Err("relay refused request"),
                     _ => {}
                 },
+                SwarmEvent::ConnectionClosed { .. } if manual && routed => break,
                 SwarmEvent::ListenerClosed { .. } | SwarmEvent::ListenerError { .. }
                     => return Err("relay listener stopped"),
                 _ => {}
             }
         }
     }
+    // A closed channel alone cannot prove delivery. Only the sender verifies the echo.
+    let (rx, tx) = totals.totals();
+    println!("RELAY_ENDED relay_tcp_rx_bytes={rx} relay_tcp_tx_bytes={tx}");
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests;

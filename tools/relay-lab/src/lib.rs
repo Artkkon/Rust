@@ -12,6 +12,9 @@ use libp2p::{
 };
 use std::time::Duration;
 
+#[cfg(test)]
+mod tests;
+
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub type Allow = allow_block_list::Behaviour<allow_block_list::AllowedPeers>;
 
@@ -41,6 +44,10 @@ mod behaviours {
 }
 use behaviours::{Client, ClientEvent};
 
+pub fn supported_ip(ip: std::net::Ipv4Addr) -> bool {
+    (1..224).contains(&ip.octets()[0]) && !ip.is_link_local()
+}
+
 #[derive(Clone)]
 pub struct Relay {
     addr: Multiaddr,
@@ -53,7 +60,7 @@ impl Relay {
         let [Protocol::Ip4(ip), Protocol::Tcp(port), Protocol::P2p(peer)] = parts.as_slice() else {
             return Err("expected one pinned IPv4/TCP relay");
         };
-        if *port == 0 || ip.octets()[0] == 0 || ip.octets()[0] >= 224 || ip.is_link_local() {
+        if *port == 0 || !supported_ip(*ip) {
             return Err("unsupported relay endpoint");
         }
         let peer = *peer;
