@@ -82,6 +82,12 @@ Opening `ui/index.html` directly provides navigation without telemetry.
 Run `node --test desktop/tests/preview.test.cjs` from the repository root
 for the frontend checks with a simulated bridge.
 
+## Responsive layout
+
+The resizable window requests 1440×940 logical pixels, with a 640×400 minimum and a work-area margin for window decorations. On narrow screens the navigation moves above the workspace. Large monitors have additional columns for resources and tenant tools. Scrollable logs and disk lists can receive keyboard focus.
+
+From the repository root, `node desktop/tests/layout.cjs "<absolute-browser-executable>"` measures the browser preview using an isolated headless Chromium, Chrome or Edge profile. No npm installation is required. The matrix covers 11 viewport sizes, both languages, eight host views and the tenant workspace. The runner reports widths in CSS pixels and exits unsuccessfully for incomplete runs or layout errors. Native window and DPI verification is tracked in the [shared handoff](../DecentralHost-Handoff.md#desktop-layout-26).
+
 ## Development
 
 Prerequisites are documented in the official [Tauri v2 setup guide](https://v2.tauri.app/start/prerequisites/). Install the Tauri CLI:
