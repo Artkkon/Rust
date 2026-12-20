@@ -49,9 +49,7 @@ async fn read_ticket<S: AsyncRead + AsyncWrite + Unpin>(
     let mut ticket = [0; LEN];
     s.read_exact(&mut ticket).await?;
     expect_eof(s).await?;
-    // Locked Yamux may report RST as EOF. Check the write half before any decision.
-    // Same check as demo_payload_server::expect_request_end.
-    s.write(&[]).await?;
+    crate::demo_payload_session::check_write_half(s).await?;
     Ok(ticket)
 }
 

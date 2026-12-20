@@ -43,7 +43,9 @@ pub(super) async fn serve<S:AsyncRead+AsyncWrite+Unpin>(
         s.read_exact(&mut record).await?;
         a.check_record(&record)?;
         expect_eof(s).await?;
-        s.write(&[]).await.map_err(|_|invalid("replica request stream reset before completion"))?;
+        crate::demo_payload_session::check_write_half(s)
+            .await
+            .map_err(|_| invalid("replica request stream reset before completion"))?;
         let next=tokio::task::spawn_blocking(move||{
             let _permit=permit;
             let input=Transfer{sender:&remote,permission:a.permission,grant:&grant,record:&record};

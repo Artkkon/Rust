@@ -41,9 +41,9 @@ async fn serve_until<S:AsyncRead+AsyncWrite+Unpin>(s:&mut S,p:Policy,remote:Peer
         let mut signature=[0;64];s.read_exact(&mut signature).await?;
         let token=pending.authorize(&remote,&local,&signature).map_err(invalid)?;
         expect_eof(s).await?;
-        // Locked Yamux may report RST as EOF. A real FIN leaves the
-        // response half writable; probe without adding transcript bytes.
-        s.write(&[]).await.map_err(|_|invalid("DHRF request reset before completion"))?;
+        crate::demo_payload_session::check_write_half(s)
+            .await
+            .map_err(|_| invalid("DHRF request reset before completion"))?;
         wire::live(end)?;
         let (bytes,_permit)=read_job(permit,end,move||{
             replica_journal::fetch_authorized(&p.root,&p.genesis,&p.membership,&p.current,token).map_err(invalid)

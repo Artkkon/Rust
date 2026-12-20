@@ -90,7 +90,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     s.read_exact(&mut record).await?;
     magic(s, END).await?;
     eof(s).await?;
-    s.write(&[]).await?;
+    crate::demo_payload_session::check_write_half(s).await?;
     scope.peers(remote, local)?;
     // Synchronous bounded local publication under the existing locks.
     // Timeouts cannot interrupt a blocking filesystem operation.
@@ -215,8 +215,26 @@ mod tests {
         data
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Attempt {
+        WrongPin,
+        Truncated,
+        Trailing,
+        Reset,
+        Valid,
+    }
+
     #[tokio::test]
     async fn loopback_repair_rejects_wrong_pin_truncation_and_trailing_bytes_then_retries() {
+        exercise(&[Attempt::WrongPin, Attempt::Truncated, Attempt::Trailing]).await;
+    }
+
+    #[tokio::test]
+    async fn complete_repair_reset_before_fin_preserves_reservation_for_retry() {
+        exercise(&[Attempt::Reset]).await;
+    }
+
+    async fn exercise(faults: &[Attempt]) {
         let base = crate::owner_file_access::private_test_dir();
         let dir = base.path().join("reservation");
         reservation::initialize(&dir).unwrap();
@@ -235,7 +253,7 @@ mod tests {
         let scope = Scope::new(ticket, source, [2;32], pin).unwrap();
         assert!(scope.peers(candidate, source).is_err());
         let mut first = None;
-        for mode in [0u8, 1, 2, 3, 3] {
+        for mode in faults.iter().copied().chain([Attempt::Valid; 2]) {
             let listener = Listener::bind(&candidate_key, 0).await.unwrap();
             let port = listener.port;
             let scope_ref = &scope;
@@ -249,31 +267,46 @@ mod tests {
             };
             let client = async {
                 transport::dial(&source_key, port, candidate).await?.exchange_protocol(PROTOCOL, |mut s, remote, local| async move {
-                    if mode < 3 {
-                        s.write_all(BEGIN).await?;
-                        let mut pin = scope_ref.pin;
-                        if mode == 0 { pin[0] ^= 1; }
-                        s.write_all(&pin).await?;
-                        s.flush().await?;
-                        if mode != 0 {
-                            magic(&mut s, READY).await?;
-                            if mode == 1 {
-                                s.write_all(&data_ref[..data_ref.len()-1]).await?;
-                            } else {
-                                s.write_all(data_ref).await?;
-                                s.write_all(END).await?;
-                                s.write_all(&[1]).await?;
-                            }
-                        }
-                        s.close().await?;
-                        return Ok([0;staging::RECEIPT_LEN]);
+                    if mode == Attempt::Valid {
+                        return send(&mut s, scope_ref, remote, local, data_ref).await;
                     }
-                    send(&mut s, scope_ref, remote, local, data_ref).await
+                    s.write_all(BEGIN).await?;
+                    let mut pin = scope_ref.pin;
+                    if mode == Attempt::WrongPin {
+                        pin[0] ^= 1;
+                    }
+                    s.write_all(&pin).await?;
+                    s.flush().await?;
+                    if mode != Attempt::WrongPin {
+                        magic(&mut s, READY).await?;
+                        if mode == Attempt::Truncated {
+                            s.write_all(&data_ref[..data_ref.len() - 1]).await?;
+                        } else {
+                            s.write_all(data_ref).await?;
+                            s.write_all(END).await?;
+                            if mode == Attempt::Reset {
+                                // Keep Noise alive so Yamux sends RST instead of FIN.
+                                s.flush().await?;
+                                drop(s);
+                                return futures::future::pending().await;
+                            }
+                            s.write_all(&[1]).await?;
+                        }
+                    }
+                    s.close().await?;
+                    Ok([0; staging::RECEIPT_LEN])
                 }).await
             };
             let (a,b) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server,client) }).await.unwrap();
-            if mode < 3 {
-                assert!(a.is_err());
+            if mode != Attempt::Valid {
+                if mode == Attempt::Reset {
+                    // The pinned Yamux has delivered the full record and END.
+                    // Its empty write reports the closed response half.
+                    assert_eq!(a.unwrap_err().kind(), io::ErrorKind::WriteZero);
+                    assert_ne!(b.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                } else {
+                    assert!(a.is_err());
+                }
                 assert!(dir.join("reservation.dhps").exists());
                 assert!(!dir.join("staged.dhpt").exists());
             } else {

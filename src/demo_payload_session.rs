@@ -30,6 +30,17 @@ pub(super) async fn expect_eof<S: AsyncRead + Unpin>(stream: &mut S) -> io::Resu
     Ok(())
 }
 
+/// Probe the return path after reading the exact request and EOF. The pinned
+/// Yamux can report a reset as EOF, then fail poll_write. An empty write
+/// checks that state without adding application bytes. write_all(&[]) skips
+/// poll_write entirely. This probe cannot guarantee delivery of a later reply.
+pub(super) async fn check_write_half<S: AsyncWrite + Unpin>(stream: &mut S) -> io::Result<()> {
+    match stream.write(&[]).await? {
+        0 => Ok(()),
+        _ => Err(invalid("unexpected byte count for empty write")),
+    }
+}
+
 /// One client operation. The local scope must be independently approved
 /// before connecting. The signing callback belongs to the owner boundary,
 /// not the node daemon. It must not block on user input in the session.
@@ -100,6 +111,53 @@ pub(super) mod test_io {
     use futures::io::{AsyncRead, AsyncWrite};
     use std::{io, pin::Pin, task::{Context, Poll}};
     use tokio::io::{AsyncRead as TokioRead, AsyncWrite as TokioWrite, DuplexStream, ReadBuf};
+
+    #[tokio::test]
+    async fn write_half_probe_polls_and_checks_the_result_without_payload() {
+        struct Probe {
+            polls: usize,
+            result: Option<io::Result<usize>>,
+        }
+
+        impl AsyncWrite for Probe {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                assert!(buf.is_empty());
+                self.polls += 1;
+                if self.polls == 1 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(self.result.take().expect("repeated write"))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                panic!("unexpected flush")
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                panic!("unexpected close")
+            }
+        }
+
+        use io::ErrorKind::{ConnectionReset, InvalidData};
+        for (result, expected) in [
+            (Ok(0), None),
+            (Err(io::Error::from(ConnectionReset)), Some(ConnectionReset)),
+            (Ok(1), Some(InvalidData)),
+        ] {
+            let mut probe = Probe {
+                polls: 0,
+                result: Some(result),
+            };
+            let actual = super::check_write_half(&mut probe).await;
+            assert_eq!(actual.err().map(|e| e.kind()), expected);
+            assert_eq!(probe.polls, 2);
+        }
+    }
 
     pub(crate) struct Duplex(pub DuplexStream);
 

@@ -49,8 +49,7 @@ async fn read_body<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> io::Result<B
     let mut body = [0; WEB + WASM];
     s.read_exact(&mut body).await?;
     expect_eof(s).await?;
-    // Check the Yamux write half after EOF, as for the review ticket.
-    s.write(&[]).await?;
+    crate::demo_payload_session::check_write_half(s).await?;
     Ok(body)
 }
 

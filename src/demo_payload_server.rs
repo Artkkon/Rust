@@ -98,11 +98,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn expect_request_end<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<()> {
     expect_eof(stream).await?;
-    // In the locked Yamux implementation a remote RST can also read as EOF.
-    // A real remote FIN leaves our write half usable. poll_write checks that
-    // state even for an empty slice; this adds no bytes to the DHPF transcript.
-    stream.write(&[]).await.map_err(|_| invalid("demo request stream reset before completion"))?;
-    Ok(())
+    crate::demo_payload_session::check_write_half(stream)
+        .await
+        .map_err(|_| invalid("demo request stream reset before completion"))
 }
 
 static FILE_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
