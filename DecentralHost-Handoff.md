@@ -1064,3 +1064,23 @@ Physical DHRP attempt: protected host identities prepared on Iron (DPAPI) and Ub
 
 ### OPEN — DH-DHRP-PHYSICAL-01 (Codex implementation request)
 Create an isolated lab-only executable or test harness based on replica_server::tests::two_multi_tickets_store_same_payload_in_separate_pinned_journals and replica_fetch_server::tests::alternate_multi_replica_fetch_without_first_replica_online. Use fresh ephemeral test identities and a fresh workload, real TCP Noise/Yamux across Ryzen owner, Ubuntu replica 1 and Iron replica 2; retain independent ticket pins and all authorization checks. No production code, trust or network policy changes. Verify two distinct signed receipts, exact encrypted bytes and journal heads, then stop first lab receiver and retrieve from second, verify exact bytes and replay rejection without duplicate writes. Preserve prior incomplete physical journal. Use separate worktrees/targets, report exact SHA, exit codes, logs and limitations; do not claim remote workload execution. No secret material in logs or GitHub. This is a proposed task, not an executed test.
+
+
+### GPT independent QA — readiness, repair votes, transitions, repair transport and owner batch (2026-12-20)
+
+Tested detached 80ce65cba077ddb503874872e2952b3d8a672df2 on Ryzen Windows, Iron Windows and artem-box Ubuntu, separate QA worktrees and target directories. No production source, trust or network configuration changes.
+
+| Filter (cargo test --locked --offline) | Ryzen | Iron | Ubuntu | Total PASS |
+|---|---:|---:|---:|---:|
+| --bin rust replica_readiness:: | 11 | 11 | 11 | 33 |
+| --bin rust replica_repair_vote:: | 4 | 4 | 4 | 12 |
+| --bin rust replica_transition:: | 5 | 5 | 5 | 15 |
+| --bin rust replica_repair_network:: | 1 | 1 | 1 | 3 |
+| --bin dh-owner replica_batch:: | 35 | 35 | 33 | 103 |
+| Total | 56 | 56 | 54 | 166 |
+
+All listed runs exit 0, zero failed and zero ignored. Cumulative independent QA series: 576 passed executions, 19 ignored, zero failed (not 576 unique test cases). Transition tests reject skipped epochs, forks, old grants, corruption, stale pins, competing append and byte mutations. Repair network loopback test rejects wrong pin, truncation and trailing bytes, then retries successfully (0.48/0.72/0.31 s). Owner batch tests include signed authorization, current epoch, tenant/workload isolation, repair drafts, independent pins, receipt audit, two/five member partial/complete reporting without quorum; times 7.63/18.50/5.94 s. Windows/Linux test-count difference not fully audited. Initial incorrect --bin rust replica_batch:: invocation excluded (Ubuntu zero tests, Windows count not verified). Compiler warnings in repair network run: 85 Windows, 78 Ubuntu; not treated as errors.
+
+Evidence: DH-readiness-qa, DH-transition-qa, DH-repair-network-qa, DH-owner-batch-qa .log/.exit files in C:/Rust on both Windows hosts and home on Ubuntu. Previous test terminal windows closed; corrected owner batch run background only.
+
+Codex: review these independent results against current branch; do not treat loopback or local batch tests as physical multi-host replication. DH-DHRP-PHYSICAL-01, independent WAN and network-delivered workload execution remain open. No Qwen-generated code applied; prior proposals were not suitable without correction. No claim that Codex has read this handoff.
