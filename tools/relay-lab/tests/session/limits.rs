@@ -7,7 +7,7 @@ use libp2p::{
     noise, relay,
     request_response::{self as rr, ProtocolSupport},
     swarm::{ConnectionId, NetworkBehaviour, SwarmEvent},
-    tcp, yamux, Multiaddr, StreamProtocol, Swarm, SwarmBuilder,
+    tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
 };
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
@@ -53,29 +53,60 @@ struct Active {
     started: Instant,
 }
 
+async fn reserve(a: PeerId, rx: &mut Swarm<TestPeer>) -> (Proc, Multiaddr) {
+    let b = *rx.local_peer_id();
+    let mut relay = Proc::new(RELAY, &["--serve-once"]);
+    relay.input(&format!("{BIND}\n{a}\n{b}\nSERVE")).await;
+    let line = relay.until("LOCAL_RELAY ").await;
+    let direct: Multiaddr = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(matches!(direct.iter().collect::<Vec<_>>().as_slice(),
+            [Protocol::Ip4(ip), Protocol::Tcp(1..), Protocol::P2p(_)] if ip.is_loopback()));
+    let via = direct.with(Protocol::P2pCircuit);
+    let route = via.clone().with(Protocol::P2p(b));
+    let listener = rx.listen_on(via.clone()).unwrap();
+    loop {
+        if let SwarmEvent::NewListenAddr {
+            listener_id,
+            address,
+        } = rx.select_next_some().await
+        {
+            assert!(listener_id == listener && address == route);
+            break;
+        }
+    }
+    (relay, via)
+}
+
+// This receiver speaks only the test budget protocol. The sender must verify
+// the pinned circuit, then fail the actual echo exchange without claiming delivery.
+#[tokio::test]
+async fn verified_circuit_without_echo_protocol() {
+    timeout(Duration::from_secs(12), async {
+        let (mut tx, a) = Proc::client("send").await;
+        let mut rx = peer();
+        let (relay, mut direct) = reserve(a.parse().unwrap(), &mut rx).await;
+        assert_eq!(direct.pop(), Some(Protocol::P2pCircuit));
+        tx.input(&format!("{direct}\n{}", rx.local_peer_id())).await;
+        let finish = tx.failed_at("send", "connected", "circuit_verified");
+        tokio::pin!(finish);
+        loop {
+            tokio::select! {
+                _ = &mut finish => break,
+                _ = rx.select_next_some() => {}
+            }
+        }
+        relay.finish(true, "RELAY_ENDED").await;
+    })
+    .await
+    .unwrap();
+}
+
 impl Active {
     async fn start() -> Self {
         let (mut tx, mut rx) = (peer(), peer());
-        let (a, b) = (*tx.local_peer_id(), *rx.local_peer_id());
-        let mut relay = Proc::new(RELAY, &["--serve-once"]);
-        relay.input(&format!("{BIND}\n{a}\n{b}\nSERVE")).await;
-        let line = relay.until("LOCAL_RELAY ").await;
-        let direct: Multiaddr = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-        assert!(matches!(direct.iter().collect::<Vec<_>>().as_slice(),
-            [Protocol::Ip4(ip), Protocol::Tcp(1..), Protocol::P2p(_)] if ip.is_loopback()));
-        let via = direct.with(Protocol::P2pCircuit);
+        let b = *rx.local_peer_id();
+        let (relay, via) = reserve(*tx.local_peer_id(), &mut rx).await;
         let route = via.clone().with(Protocol::P2p(b));
-        let listener = rx.listen_on(via.clone()).unwrap();
-        loop {
-            if let SwarmEvent::NewListenAddr {
-                listener_id,
-                address,
-            } = rx.select_next_some().await
-            {
-                assert!(listener_id == listener && address == route);
-                break;
-            }
-        }
         let started = Instant::now();
         tx.dial(route).unwrap();
         let connection = loop {

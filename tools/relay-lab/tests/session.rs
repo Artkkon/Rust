@@ -44,6 +44,7 @@ impl Proc {
     async fn until(&mut self, prefix: &str) -> String {
         timeout(LIMIT, async {
             while let Some(line) = self.out.next_line().await.unwrap() {
+                assert!(!line.starts_with("DIAGNOSTIC "), "diagnostic on stdout");
                 if line.starts_with(prefix) {
                     return line;
                 }
@@ -54,7 +55,17 @@ impl Proc {
         .expect("stage timeout")
     }
 
-    async fn finish(mut self, success: bool, expected: &str) {
+    async fn finish(self, success: bool, expected: &str) {
+        self.check_exit(success, expected, None).await;
+    }
+
+    async fn failed_at(self, role: &str, tcp: &str, last: &str) {
+        let prefix =
+            format!("DIAGNOSTIC role={role} scope=loopback tcp={tcp} last={last} elapsed_ms=");
+        self.check_exit(false, "FAILED ", Some(&prefix)).await;
+    }
+
+    async fn check_exit(mut self, success: bool, expected: &str, diagnostic: Option<&str>) {
         let status = timeout(LIMIT, self.child.wait())
             .await
             .expect("shutdown timeout")
@@ -64,12 +75,26 @@ impl Proc {
             transcript.push_str(&line);
             transcript.push('\n');
         }
+        assert!(!transcript.contains("DIAGNOSTIC "));
         let mut err = BufReader::new(self.child.stderr.take().unwrap()).lines();
+        let mut seen = false;
         while let Some(line) = err.next_line().await.unwrap() {
+            if line.starts_with("DIAGNOSTIC ") {
+                assert!(!seen, "duplicate diagnostic");
+                let prefix = diagnostic.expect("unexpected diagnostic");
+                // Match the entire field list. Never echo a possibly sensitive line on failure.
+                let elapsed = line
+                    .strip_prefix(prefix)
+                    .expect("incorrect stage or fields");
+                assert!(!elapsed.is_empty() && elapsed.bytes().all(|b| b.is_ascii_digit()));
+                assert!(elapsed.parse::<u64>().is_ok());
+                seen = true;
+            }
             transcript.push_str(&line);
             transcript.push('\n');
         }
         assert_eq!(status.code(), Some(if success { 0 } else { 1 }));
+        assert_eq!(seen, diagnostic.is_some(), "missing diagnostic");
         assert!(
             transcript.lines().any(|line| line.starts_with(expected)),
             "missing {expected}"
@@ -171,7 +196,9 @@ async fn extra_peer_cannot_occupy_the_reservation() {
     extra
         .input(&format!("{}\n{}", session.route, session.a))
         .await;
-    extra.finish(false, "FAILED ").await;
+    extra
+        .failed_at("receive", "connected", "relay_verified")
+        .await;
     session.reserve().await;
     session.deliver().await;
 }
@@ -182,7 +209,8 @@ async fn relay_pin_mismatch() {
     let (base, _) = s.route.rsplit_once('/').unwrap();
     s.rx.input(&format!("{base}/{}\n{}", other(), s.a)).await;
     s.rx.until("CONNECTED transport=tcp").await;
-    s.rx.finish(false, "FAILED ").await;
+    s.rx.failed_at("receive", "connected", "tcp_connected")
+        .await;
     s.relay.input("").await;
     s.relay.finish(false, "FAILED operator stopped").await;
 }
@@ -192,8 +220,8 @@ async fn wrong_receiver_never_delivers() {
     let mut s = Session::new().await;
     s.reserve().await;
     s.tx.input(&format!("{}\n{}", s.route, other())).await;
-    s.tx.finish(false, "FAILED ").await;
-    s.rx.finish(false, "FAILED ").await;
+    s.tx.failed_at("send", "connected", "relay_verified").await;
+    s.rx.failed_at("receive", "connected", "reserved").await;
     s.relay.finish(false, "FAILED relay refused request").await;
 }
 
@@ -204,8 +232,8 @@ async fn relay_stopped_after_reservation() {
     s.relay.input("").await;
     s.relay.finish(false, "FAILED operator stopped").await;
     s.tx.input(&format!("{}\n{}", s.route, s.b)).await;
-    s.tx.finish(false, "FAILED ").await;
-    s.rx.finish(false, "FAILED ").await;
+    s.tx.failed_at("send", "refused", "pins_checked").await;
+    s.rx.failed_at("receive", "connected", "reserved").await;
 }
 
 #[tokio::test]

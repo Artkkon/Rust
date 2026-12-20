@@ -52,8 +52,21 @@ async fn run() -> Result<()> {
 
     // No transport exists until both pins have been supplied.
     let mut endpoint = Endpoint::new(key, relay, other, role)?;
+    let start = Instant::now();
+    let result = exchange(&mut endpoint, sending, start).await;
+    if result.is_err() {
+        let role = if sending { "send" } else { "receive" };
+        eprintln!(
+            "DIAGNOSTIC role={role} {} elapsed_ms={}",
+            endpoint.diagnostic(),
+            start.elapsed().as_millis()
+        );
+    }
+    result
+}
+
+async fn exchange(endpoint: &mut Endpoint, sending: bool, start: Instant) -> Result<()> {
     if sending {
-        let start = Instant::now();
         timeout(Duration::from_secs(25), endpoint.send())
             .await
             .map_err(|_| "exchange timeout")??;

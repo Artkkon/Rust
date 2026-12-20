@@ -193,6 +193,23 @@ that address for reservations.
    Only the sender verifies the returned challenge. Record the last stage
    and exit status on failure. Keep addresses and IDs out of reports.
 
+After local pin validation, a failed network attempt writes one `DIAGNOSTIC`
+line to stderr before `FAILED`. Share just those two lines and the exit code.
+The diagnostic contains the role, address category, first TCP outcome, last
+confirmed step and elapsed milliseconds. It observes the actual connection
+without an extra probe. The prompts contain temporary IDs and stay private.
+
+- `scope=loopback` is local to one machine. For `scope=private`, check that
+  both clients have a route to the same relay. Different VPNs can use the same
+  private address ranges. `scope=other` makes no reachability claim.
+- `last=pins_checked` means only the local inputs were checked. `tcp=pending`
+  means the transport reported no result before the attempt ended. Only an
+  actual socket timeout is labelled `tcp=timeout`. Other failures are grouped
+  as `refused`, `unreachable`, `denied` or `other_error`.
+- `last=tcp_connected` precedes relay verification. `relay_verified` confirms
+  the pinned relay. `reserved` confirms a receiver reservation. Even
+  `circuit_verified` still needs the matching echo for delivery.
+
 The pair exchanges a single random challenge. It provides no file transfer,
 automatic discovery, direct fallback or evidence of workload acceptance.
 

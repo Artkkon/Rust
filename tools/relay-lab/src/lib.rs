@@ -10,7 +10,11 @@ use libp2p::{
     swarm::{DialError, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, Transport,
 };
-use std::time::Duration;
+use std::{
+    io::ErrorKind,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 #[cfg(test)]
 mod tests;
@@ -52,6 +56,7 @@ pub fn supported_ip(ip: std::net::Ipv4Addr) -> bool {
 pub struct Relay {
     addr: Multiaddr,
     peer: PeerId,
+    scope: &'static str,
 }
 
 impl Relay {
@@ -63,8 +68,15 @@ impl Relay {
         if *port == 0 || !supported_ip(*ip) {
             return Err("unsupported relay endpoint");
         }
+        let scope = if ip.is_loopback() {
+            "loopback"
+        } else if ip.is_private() {
+            "private"
+        } else {
+            "other"
+        };
         let peer = *peer;
-        Ok(Self { addr, peer })
+        Ok(Self { addr, peer, scope })
     }
 
     fn via(&self) -> Multiaddr {
@@ -81,6 +93,19 @@ pub struct Endpoint {
     swarm: Swarm<Client>,
     relay: Relay,
     other: PeerId,
+    // Observations only. Authentication and routing use the swarm events below.
+    tcp_result: Arc<OnceLock<std::result::Result<(), ErrorKind>>>,
+    last_verified: Option<&'static str>,
+}
+
+fn tcp_failure(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::ConnectionRefused => "refused",
+        ErrorKind::TimedOut => "timeout",
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => "unreachable",
+        ErrorKind::PermissionDenied => "denied",
+        _ => "other_error",
+    }
 }
 
 fn dial_failure(error: DialError) -> &'static str {
@@ -112,8 +137,16 @@ impl Endpoint {
         );
         // Observe the actual TCP stream before Noise, without a second probe connection.
         let noise = noise::Config::new(&key).map_err(|_| "client Noise")?;
+        let tcp_result = Arc::new(OnceLock::new());
+        let failed = Arc::clone(&tcp_result);
+        let connected = Arc::clone(&tcp_result);
         let tcp = tcp::tokio::Transport::new(tcp::Config::default())
-            .map(|socket, _| {
+            .map_err(move |err| {
+                let _ = failed.set(Err(err.kind()));
+                err
+            })
+            .map(move |socket, _| {
+                let _ = connected.set(Ok(()));
                 println!("CONNECTED transport=tcp");
                 socket
             })
@@ -138,7 +171,21 @@ impl Endpoint {
             swarm,
             relay,
             other,
+            tcp_result,
+            last_verified: None,
         })
+    }
+
+    /// Safe to report after an attempt, including cancellation by an outer deadline.
+    /// No addresses, pins or transport error strings are copied into this output.
+    pub fn diagnostic(&self) -> String {
+        let (tcp, initial) = match self.tcp_result.get() {
+            Some(Ok(())) => ("connected", "tcp_connected"),
+            Some(Err(kind)) => (tcp_failure(*kind), "pins_checked"),
+            None => ("pending", "pins_checked"),
+        };
+        let last = self.last_verified.unwrap_or(initial);
+        format!("scope={} tcp={tcp} last={last}", self.relay.scope)
     }
 
     pub async fn reserve(&mut self) -> Result<()> {
@@ -152,12 +199,14 @@ impl Endpoint {
                     peer_id, endpoint, ..
                 } if peer_id == self.relay.peer && !endpoint.is_relayed() => {
                     connected = true;
+                    self.last_verified = Some("relay_verified");
                     println!("VERIFIED receiver_to_relay noise=verified");
                 }
                 SwarmEvent::NewListenAddr {
                     listener_id,
                     address,
                 } if connected && listener_id == listener && address == route => {
+                    self.last_verified = Some("reserved");
                     println!("RESERVED route=p2p-circuit");
                     return Ok(());
                 }
@@ -187,6 +236,7 @@ impl Endpoint {
                     peer_id, endpoint, ..
                 } if peer_id == self.relay.peer && !endpoint.is_relayed() => {
                     connected = true;
+                    self.last_verified = Some("relay_verified");
                     println!("VERIFIED sender_to_relay noise=verified");
                 }
                 SwarmEvent::ConnectionEstablished {
@@ -202,6 +252,7 @@ impl Endpoint {
                     {
                         return Err("unexpected outbound path");
                     }
+                    self.last_verified = Some("circuit_verified");
                     println!("VERIFIED sender_to_receiver route=p2p-circuit");
                     let id = self
                         .swarm
@@ -270,6 +321,7 @@ impl Endpoint {
                     {
                         return Err("unexpected inbound path");
                     }
+                    self.last_verified = Some("circuit_verified");
                     inbound = Some(connection_id);
                 }
                 SwarmEvent::Behaviour(ClientEvent::Echo(rr::Event::Message {
