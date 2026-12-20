@@ -935,3 +935,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent grant and operation QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner replica_grant::tests -- --nocapture` and same with `replica_operation::tests`: Ryzen Windows, Iron Windows, Ubuntu each 5+5 passed, zero failed/ignored, all six exit codes 0. Scope, expiry, signature mutations, authenticated peer binding, replay/competing operations and membership/policy veto covered. Automated tests only, not physical network evidence. No production changes.
+
+### Independent quorum and transition QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner <filter> -- --nocapture` for owner_readiness_quorum, replica_membership, replica_transition, replica_repair_vote: Ryzen Windows, Iron Windows, Ubuntu each 2+5+5+4 passed, zero failed/ignored, all twelve exit codes 0. 48 executions. Quorum distinct members, exact request binding, conflicting votes, successor signatures, stale grants and rollback against current pin covered. Automated tests only, not physical node failure or distributed consensus evidence. No production changes.
