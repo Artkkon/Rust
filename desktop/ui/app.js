@@ -254,8 +254,12 @@ async function toggleNode() {
 
 document.querySelectorAll(".nav-item[data-view]").forEach((button) => {
   button.addEventListener("click", () => {
-    document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("active"));
+    document.querySelectorAll(".nav-item").forEach((item) => {
+      item.classList.remove("active");
+      item.removeAttribute("aria-current");
+    });
     button.classList.add("active");
+    button.setAttribute("aria-current", "page");
     document.querySelectorAll(".view").forEach((view) => view.classList.remove("active"));
     $("view-" + button.dataset.view).classList.add("active");
     const labels = { overview:"Обзор узла",resources:"Ресурсы оборудования",workloads:"Размещённые приложения",earnings:"Доходы и начисления",security:"Безопасность и доверие",network:"Сеть и пиры",logs:"Журнал и диагностика",settings:"Настройки узла" };

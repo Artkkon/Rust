@@ -13,8 +13,9 @@
         "title": "DecentralHost Desktop",
         "width": 1440,
         "height": 940,
-        "minWidth": 1100,
-        "minHeight": 720,
+        "minWidth": 640,
+        "minHeight": 400,
+        "preventOverflow": { "width": 24, "height": 56 },
         "resizable": true
       }
     ],

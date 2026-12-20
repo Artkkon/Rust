@@ -20,16 +20,16 @@
       </label>
       <div class="workspace-label"><span data-msg="workspace">УПРАВЛЕНИЕ УЗЛОМ</span></div>
       <nav id="navigation">
-        <button class="nav-item active" data-view="overview"><span>◫</span> <span data-msg="navOverview">Обзор</span></button>
-        <button class="nav-item" data-view="resources"><span>▤</span> <span data-msg="navResources">Ресурсы</span></button>
-        <button class="nav-item" data-view="workloads"><span>▣</span> <span data-msg="navWorkloads">Приложения</span></button>
-        <button class="nav-item" data-view="earnings"><span>◈</span> <span data-msg="navEarnings">Доходы</span></button>
-        <button class="nav-item" data-view="security"><span>⬡</span> <span data-msg="navSecurity">Безопасность</span></button>
-        <button class="nav-item" data-view="network"><span>⌘</span> <span data-msg="navNetwork">Сеть и пиры</span></button>
-        <button class="nav-item" data-view="logs"><span>≡</span> <span data-msg="navLogs">Журнал и диагностика</span></button>
+        <button class="nav-item active" data-view="overview" aria-current="page"><span aria-hidden="true">◫</span> <span data-msg="navOverview">Обзор</span></button>
+        <button class="nav-item" data-view="resources"><span aria-hidden="true">▤</span> <span data-msg="navResources">Ресурсы</span></button>
+        <button class="nav-item" data-view="workloads"><span aria-hidden="true">▣</span> <span data-msg="navWorkloads">Приложения</span></button>
+        <button class="nav-item" data-view="earnings"><span aria-hidden="true">◈</span> <span data-msg="navEarnings">Доходы</span></button>
+        <button class="nav-item" data-view="security"><span aria-hidden="true">⬡</span> <span data-msg="navSecurity">Безопасность</span></button>
+        <button class="nav-item" data-view="network"><span aria-hidden="true">⌘</span> <span data-msg="navNetwork">Сеть и пиры</span></button>
+        <button class="nav-item" data-view="logs"><span aria-hidden="true">≡</span> <span data-msg="navLogs">Журнал и диагностика</span></button>
+        <button class="nav-item" data-view="settings"><span aria-hidden="true">⚙</span> <span data-msg="navSettings">Настройки</span></button>
       </nav>
       <div class="sidebar-bottom">
-        <button class="nav-item" data-view="settings"><span>⚙</span> <span data-msg="navSettings">Настройки</span></button>
         <div class="build-tag"><span class="live-dot"></span> <span data-msg="build">Desktop preview · 0.1.0</span></div>
       </div>
     </aside>
@@ -94,8 +94,8 @@
           <small><span data-msg="historyNote">Шкала 0–100 %. Пропуски означают отсутствие данных.</span></small>
         </article>
         <article class="panel monitor-box">
-          <h3><span data-msg="drives">Дисковые тома</span></h3>
-          <div id="volume-list">—</div>
+          <h3 id="drives-title"><span data-msg="drives">Дисковые тома</span></h3>
+          <div id="volume-list" role="region" aria-labelledby="drives-title" tabindex="0">—</div>
         </article>
         <article id="capacity-plan" class="panel monitor-box" hidden>
           <h3><span data-msg="budget">Оценка ресурсов для аренды</span></h3>
@@ -115,7 +115,7 @@
       <section class="view" id="view-earnings"><div class="section-intro"><h2><span data-msg="earnings">Доходы и начисления</span></h2><p><span data-msg="receipts">Прозрачный учёт услуг, тарифов и подписанных квитанций.</span></p></div><div class="empty-state"><div class="empty-icon">◈</div><h3><span data-msg="billing">Экономический модуль ожидает подключение</span></h3><p><span data-msg="payouts">Будут отображаться начисления, история выплат, комиссии, тарифы и проверяемые квитанции.</span></p></div></section>
       <section class="view" id="view-security"><div class="section-intro"><h2><span data-msg="security">Безопасность и доверие</span></h2><p><span data-msg="identity">Идентичность узла, аппаратная аттестация и политики допуска.</span></p></div><div class="panel"><div class="status-line"><span><span data-msg="os">Операционная система</span></span><strong id="security-os">—</strong></div><div class="status-line"><span><span data-msg="hardware">Аппаратная TEE аттестация</span></span><strong class="warning-text"><span data-msg="verifier">Проверяющий модуль не подключён</span></strong></div><div class="status-line"><span><span data-msg="admission">Политика допуска</span></span><strong><span data-msg="preferred">preferred (по умолчанию)</span></strong></div><div class="panel-note"><span data-msg="trust">TPM / Secure Boot, AMD SEV-SNP и Intel TDX — разные сигналы доверия. Наличие TPM не будет выдаваться за подтверждение CPU TEE.</span></div></div></section>
       <section class="view" id="view-network"><div class="section-intro"><h2><span data-msg="network">Сеть и пиры</span></h2><p><span data-msg="connections">Подключения P2P, bootstrap-узлы и качество связи.</span></p></div><div class="empty-state"><div class="empty-icon">⌘</div><h3><span data-msg="networkMonitor">Сетевой мониторинг подключается</span></h3><p><span data-msg="metrics">Список пиров и сетевые метрики появятся после подключения API узла.</span></p></div></section>
-      <section class="view" id="view-logs"><div class="section-intro"><h2><span data-msg="logs">Журнал и диагностика</span></h2><p><span data-msg="lines">Последние 250 строк stdout/stderr процесса узла.</span></p></div><div class="panel log-panel"><div class="panel-heading"><div><h3><span data-msg="journal">Журнал узла</span></h3><p><span data-msg="file">Локальный файл журнала DecentralHost</span></p></div><button class="icon-button" id="reload-logs" title="Обновить журнал">↻</button></div><pre id="node-logs" class="log-output">Загрузка журнала…</pre></div></section>
+      <section class="view" id="view-logs"><div class="section-intro"><h2><span data-msg="logs">Журнал и диагностика</span></h2><p><span data-msg="lines">Последние 250 строк stdout/stderr процесса узла.</span></p></div><div class="panel log-panel"><div class="panel-heading"><div><h3 id="journal-title"><span data-msg="journal">Журнал узла</span></h3><p><span data-msg="file">Локальный файл журнала DecentralHost</span></p></div><button class="icon-button" id="reload-logs" title="Обновить журнал">↻</button></div><pre id="node-logs" class="log-output" role="region" aria-labelledby="journal-title" tabindex="0">Загрузка журнала…</pre></div></section>
       <section class="view" id="view-settings">
         <div class="section-intro"><h2><span data-msg="settings">Настройки узла</span></h2><p><span data-msg="parameters">Параметры локального хоста и защищённое управление тарифами.</span></p></div>
         <div class="settings-grid">
