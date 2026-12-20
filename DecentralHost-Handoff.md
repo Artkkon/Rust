@@ -929,3 +929,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent identity QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust identity::tests -- --nocapture`: Iron Windows 10 passed, Ubuntu 12 passed, zero failed/ignored, exit 0 each. Filter includes replica_lab_identity. Windows DPAPI migration and peer pin checks, Linux private-file permissions and symlink rejection, corrupt identity rejection and no replacement verified. Linux legacy private-file backend explicitly does not encrypt seed; no claim of OS credential binding for that backend. No production changes.
+
+### Independent tenant QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner tenant -- --nocapture`: Ryzen Windows, Iron Windows and Ubuntu each 36 passed, zero failed/ignored, exit 0. 108 executions. Recovery vectors, scoped keys and grants, device authorization and foreign tenant rejection covered by automated tests; not physical network execution evidence. No production changes.
