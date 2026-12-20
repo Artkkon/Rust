@@ -920,3 +920,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent journal QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust replica_journal -- --nocapture`: Iron Windows and Ubuntu each 16 passed, 0 failed, 0 ignored, exit 0 verified in separate exit files. Includes abrupt process exit, competing operations, replay and exact ciphertext binding, fresh fetch and contradictory tickets. No production changes; not physical power-loss or distributed consensus evidence.
+
+### Independent membership QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. On Iron Windows and Ubuntu, `cargo test --locked --offline --bin rust replica_scheduler -- --nocapture` passed 9 each and the same command with `replica_set_store` passed 8 each; zero failures, zero ignored, all exit codes 0. Local scheduling and durable membership checks only, not distributed failover evidence. No production changes.
