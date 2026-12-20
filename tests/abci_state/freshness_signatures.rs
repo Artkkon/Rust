@@ -269,6 +269,57 @@ fn durable_observer_rejects_rewinds_forks_and_skips() {
     assert!(Observer::reopen(&root, &t, &key(12)).is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn observer_retained_descriptor_does_not_extend_writer_lifetime() {
+    use std::io::{ErrorKind, Read};
+    use std::process::{Command, Stdio};
+
+    const HELPER: &str = "DH_TEST_OBSERVER_INHERITED_FD";
+    if std::env::var_os(HELPER).is_some() {
+        // Keep the duplicate on an unused descriptor until the parent closes
+        // the control pipe. No sleeps, pre_exec hooks or scheduling assumptions.
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("observer");
+    let trust = trust(1);
+    let signer = key(11);
+    let reopen = || Observer::reopen(&root, &trust, &signer);
+    let observer = Observer::create(&root, &trust, &signer, head()).unwrap();
+    let bytes = std::fs::read(root.join("observation.bin")).unwrap();
+    // Deliberately retain the same open file description across exec, modelling
+    // the shorter fork-to-exec window without needing to win a race.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "freshness_signatures::observer_retained_descriptor_does_not_extend_writer_lifetime",
+        ])
+        .env(HELPER, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(observer.duplicate_writer_for_test().unwrap()))
+        .spawn()
+        .unwrap();
+    assert_eq!(reopen().err().unwrap().kind(), ErrorKind::WouldBlock);
+    // Invalid transitions consume the writer, exactly as in the intermittent failure.
+    assert!(observer
+        .advance(Observation {
+            height: 7,
+            ..next_head()
+        })
+        .is_err());
+    let reacquired = reopen();
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(child.wait().unwrap().success());
+    let next = reacquired.expect("writer retained after rejected advance");
+    assert_eq!(reopen().err().unwrap().kind(), ErrorKind::WouldBlock);
+    assert_eq!(std::fs::read(root.join("observation.bin")).unwrap(), bytes);
+    drop(next);
+    assert!(reopen().is_ok());
+}
+
 #[test]
 fn durable_observer_checks_disk_before_every_signature() {
     use std::fs;

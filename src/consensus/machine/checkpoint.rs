@@ -1,4 +1,5 @@
 // Single-writer synthetic lab in a trusted, private directory. No live activation.
+use super::super::writer_lock::WriterLock;
 use super::{Id, Labels, Machine, Pins, Status};
 use std::{
     fs::{self, File, OpenOptions},
@@ -30,7 +31,7 @@ impl Head {
 
 pub struct Store<'a> {
     root: PathBuf,
-    _lock: File,
+    _lock: WriterLock,
     machine: Machine<'a>,
     block: Id,
 }
@@ -73,7 +74,7 @@ impl<'a> Store<'a> {
             .write(true)
             .create_new(fresh)
             .open(path)?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = WriterLock::acquire(lock)?;
         Ok(Self {
             root: root.to_owned(),
             _lock: lock,

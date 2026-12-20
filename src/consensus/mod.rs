@@ -31,6 +31,7 @@ mod preview;
 mod roles;
 pub use preview::{preview_command, PREVIEW_USAGE};
 mod wire;
+mod writer_lock;
 
 use roles::{Pins, Roles};
 use std::{ffi::OsString, fs, io::Read, path::Path, process::ExitCode};

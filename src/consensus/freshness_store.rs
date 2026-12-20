@@ -1,4 +1,5 @@
 //! One local observer in a private, trusted directory. No secret key is stored.
+use super::super::writer_lock::WriterLock;
 use super::{seal, verify, Observation, SigningKey, Trust, HEAD};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,11 +26,17 @@ pub(crate) struct Observer<'a> {
     trust: &'a Trust,
     key: &'a SigningKey,
     slot: u8,
-    _lock: File,
+    _lock: WriterLock,
     current: Observation,
 }
 
 impl<'a> Observer<'a> {
+    #[cfg(all(test, target_os = "linux"))]
+    #[allow(dead_code)] // Used by the separately compiled abci_state harness.
+    pub(crate) fn duplicate_writer_for_test(&self) -> io::Result<File> {
+        self._lock.duplicate_for_test()
+    }
+
     // Bootstrap and advance accept only independently verified lab inputs.
     // The recovery query cannot initialize, repair or update this record.
     pub fn create(
@@ -74,7 +81,7 @@ impl<'a> Observer<'a> {
         trust: &Trust,
         key: &SigningKey,
         fresh: bool,
-    ) -> io::Result<(PathBuf, u8, File)> {
+    ) -> io::Result<(PathBuf, u8, WriterLock)> {
         let slot = trust
             .operators
             .iter()
@@ -96,8 +103,7 @@ impl<'a> Observer<'a> {
             .write(true)
             .create_new(fresh)
             .open(path)?;
-        lock.try_lock().map_err(io::Error::from)?;
-        Ok((root, slot, lock))
+        Ok((root, slot, WriterLock::acquire(lock)?))
     }
 
     fn read(root: &Path, trust: &Trust, slot: u8) -> io::Result<Observation> {

@@ -62,6 +62,32 @@ fn exclusive_writer_and_no_implicit_reset() {
     assert!(!root.join("state.dhac").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn checkpoint_retained_descriptor_does_not_extend_writer_lifetime() {
+    use std::io::ErrorKind;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lab");
+    let store = fresh(&root);
+    let head = store.head();
+    let bytes = fs::read(root.join("state.dhac")).unwrap();
+    let duplicate = store.duplicate_writer_for_test().unwrap();
+    assert_eq!(
+        open(&root, head).err().unwrap().kind(),
+        ErrorKind::WouldBlock
+    );
+    drop(store);
+    let next = open(&root, head).expect("writer retained after checkpoint drop");
+    drop(duplicate);
+    assert_eq!(
+        open(&root, head).err().unwrap().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(root.join("state.dhac")).unwrap(), bytes);
+    drop(next);
+    assert!(open(&root, head).is_ok());
+}
+
 #[test]
 fn reject_torn_overlong_or_modified_bytes() {
     let dir = tempfile::tempdir().unwrap();

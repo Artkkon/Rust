@@ -30,6 +30,8 @@ mod session_tests;
 mod transport;
 #[path = "../src/consensus/wire.rs"]
 mod wire;
+#[path = "../src/consensus/writer_lock.rs"]
+mod writer_lock;
 
 use ed25519_dalek::{Signer, SigningKey};
 use machine::{Error, Machine, Status};
