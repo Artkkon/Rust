@@ -35,6 +35,9 @@ mod replica_operation;
 mod replica_session;
 mod replica_receipt;
 mod replica_batch;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[path = "dhrp_physical/owner.rs"]
+mod dhrp_physical;
 mod replica_lab;
 mod replica_fetch_auth;
 mod replica_fetch_session;

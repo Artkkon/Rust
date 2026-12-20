@@ -36,6 +36,9 @@ mod replica_fetch_auth;
 mod replica_fetch_session;
 mod replica_fetch_server;
 mod replica_lab_node;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[path = "dhrp_physical/host.rs"]
+mod dhrp_physical;
 #[cfg(any(windows, target_os = "linux"))]
 mod replica_lab_identity;
 #[cfg(any(windows, target_os = "linux"))]
