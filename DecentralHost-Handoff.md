@@ -926,3 +926,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. On Iron Windows and Ubuntu, `
 
 ### Independent host offer QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust host_offer_store -- --nocapture`: Iron Windows and Ubuntu 8 passed each, zero failed/ignored, exit 0 confirmed (Ubuntu repeated after display script failed to capture exit). Includes P2P hard entry limit. Local persistence and bounds only. No production changes.
+
+### Independent identity QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust identity::tests -- --nocapture`: Iron Windows 10 passed, Ubuntu 12 passed, zero failed/ignored, exit 0 each. Filter includes replica_lab_identity. Windows DPAPI migration and peer pin checks, Linux private-file permissions and symlink rejection, corrupt identity rejection and no replacement verified. Linux legacy private-file backend explicitly does not encrypt seed; no claim of OS credential binding for that backend. No production changes.
