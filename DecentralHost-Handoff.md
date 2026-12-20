@@ -932,3 +932,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent tenant QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner tenant -- --nocapture`: Ryzen Windows, Iron Windows and Ubuntu each 36 passed, zero failed/ignored, exit 0. 108 executions. Recovery vectors, scoped keys and grants, device authorization and foreign tenant rejection covered by automated tests; not physical network execution evidence. No production changes.
+
+### Independent grant and operation QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner replica_grant::tests -- --nocapture` and same with `replica_operation::tests`: Ryzen Windows, Iron Windows, Ubuntu each 5+5 passed, zero failed/ignored, all six exit codes 0. Scope, expiry, signature mutations, authenticated peer binding, replay/competing operations and membership/policy veto covered. Automated tests only, not physical network evidence. No production changes.
