@@ -213,6 +213,10 @@ NAT, open a firewall, or turn a VPN server into a relay automatically.
 - The allowlist is applied after Noise. Other hosts with network access can
   still attempt TCP handshakes. Use this experiment only in an authorized
   environment. `RELAY_ENDED` reports closure. Verify `DELIVERED` at the sender.
+- A second reservation or circuit over quota emits `RELAY_REFUSED` and leaves
+  the existing channel intact. An active channel that reaches its duration
+  or data budget closes. The byte limit applies to relayed traffic including
+  protocol overhead and can be crossed by a buffered write.
 
 Run `cargo test --manifest-path tools/relay-lab/Cargo.toml --release --locked`
 for isolated checks. Network tests use ephemeral IDs and loopback only.

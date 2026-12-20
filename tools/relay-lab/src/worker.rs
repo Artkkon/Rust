@@ -200,11 +200,25 @@ async fn session(
                             routed = true;
                             if manual { println!("RELAY_CIRCUIT"); }
                         }
-                    relay::Event::CircuitClosed { .. } if manual && routed => break,
+                    relay::Event::CircuitClosed { error, .. } if manual && routed => {
+                        if let Some(reason) = error.as_ref().and_then(limit_reason) {
+                            return Err(reason);
+                        }
+                        break;
+                    }
                     relay::Event::ReservationClosed { .. } | relay::Event::ReservationTimedOut { .. }
                         if manual && reserved && !routed => return Err("reservation ended"),
                     relay::Event::ReservationReqAccepted { .. } | relay::Event::CircuitReqAccepted { .. }
                         => return Err("unexpected relay participants"),
+                    // Reject extra work without tearing down the admitted session.
+                    relay::Event::CircuitReqDenied { status: relay::StatusCode::ResourceLimitExceeded, .. }
+                        if routed => {
+                            if manual { println!("RELAY_REFUSED circuit_limit"); }
+                        }
+                    relay::Event::ReservationReqDenied { status: relay::StatusCode::ResourceLimitExceeded, .. }
+                        if reserved => {
+                            if manual { println!("RELAY_REFUSED reservation_limit"); }
+                        }
                     relay::Event::CircuitReqDenied { .. } | relay::Event::ReservationReqDenied { .. }
                         => return Err("relay refused request"),
                     _ => {}
@@ -220,6 +234,18 @@ async fn session(
     let (rx, tx) = totals.totals();
     println!("RELAY_ENDED relay_tcp_rx_bytes={rx} relay_tcp_tx_bytes={tx}");
     Ok(())
+}
+
+// libp2p-relay 0.22.0 reports the byte cap as an untyped I/O error.
+// This is diagnostic only. The relay library itself enforces both caps.
+fn limit_reason(error: &io::Error) -> Option<&'static str> {
+    match error.kind() {
+        io::ErrorKind::TimedOut => Some("relay circuit duration limit"),
+        io::ErrorKind::Other if error.to_string() == "Max circuit bytes reached." => {
+            Some("relay circuit byte limit")
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

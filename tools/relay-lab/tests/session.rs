@@ -283,3 +283,6 @@ async fn default_lab_reports_three_phases_and_tcp_counts() {
     }
     lab.finish(true, "DELIVERED route=p2p-circuit").await;
 }
+
+#[path = "session/limits.rs"]
+mod limits;
