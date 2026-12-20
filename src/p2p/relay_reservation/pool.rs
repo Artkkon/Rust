@@ -1,10 +1,14 @@
 //! Bounded operator-pinned relay candidates, one reservation at a time.
-use super::{super::BootstrapRetry, RelayReservation};
+use super::{super::BootstrapRetry, RelayReservation, INITIAL_RETRY, MAX_RETRY};
 use libp2p::{
-    swarm::{NetworkBehaviour, SwarmEvent},
+    swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent},
     Multiaddr, PeerId, Swarm,
 };
-use std::{collections::HashSet, time::Instant};
+use rand::Rng;
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 const MAX_RELAYS: usize = 8;
 const MAX_CONFIG_BYTES: usize = 4096;
@@ -12,6 +16,23 @@ const MAX_CONFIG_BYTES: usize = 4096;
 struct Candidate {
     bootstrap: BootstrapRetry,
     reservation: RelayReservation,
+    in_flight: Option<ConnectionId>,
+}
+
+impl Candidate {
+    // Measure cooldown from the actual failure, not from a timer tick during
+    // a slow handshake. Keep the first retry prompt and spread longer outages.
+    fn retry_after_failure(&mut self, now: Instant) {
+        let retry = &mut self.bootstrap;
+        let base = retry.delay.as_secs();
+        let seconds = match retry.delay {
+            INITIAL_RETRY => base,
+            MAX_RETRY => rand::thread_rng().gen_range(base - base / 10..=base),
+            _ => rand::thread_rng().gen_range(base..=base + base / 4),
+        };
+        retry.due = now + Duration::from_secs(seconds);
+        retry.delay = (retry.delay * 2).min(MAX_RETRY);
+    }
 }
 
 pub(in crate::p2p) struct RelayPool {
@@ -48,6 +69,7 @@ impl RelayPool {
             candidates.push(Candidate {
                 bootstrap,
                 reservation,
+                in_flight: None,
             });
         }
         Ok(Self {
@@ -77,7 +99,7 @@ impl RelayPool {
         for n in 0..len {
             let i = (self.cursor + n) % len;
             let r = &mut self.candidates[i].reservation;
-            if r.attempt(now, swarm.is_connected(&r.peer())).is_some() {
+            if r.eligible(now) && swarm.is_connected(&r.peer()) {
                 r.tick(swarm, now);
                 if r.listener_id().is_some() {
                     self.active = Some(i);
@@ -92,16 +114,28 @@ impl RelayPool {
         for n in 0..len {
             let i = (self.cursor + n) % len;
             let c = &mut self.candidates[i];
-            if c.reservation.attempt(now, true).is_none() {
+            if c.in_flight.is_some() || !c.reservation.eligible(now) {
                 continue;
             }
             if let Some(opts) = c
                 .bootstrap
-                .take_attempt(now, swarm.is_connected(&c.bootstrap.peer))
+                .ready_dial(now, swarm.is_connected(&c.bootstrap.peer))
             {
-                println!("[HOST-NAT] Dialing configured Relay {}", c.bootstrap.peer);
-                if let Err(e) = swarm.dial(opts) {
-                    eprintln!("[HOST-NAT] Relay dial deferred: {e}");
+                let id = opts.connection_id();
+                match swarm.dial(opts) {
+                    Ok(()) => {
+                        c.in_flight = Some(id);
+                        println!("[HOST-NAT] Dialing Relay candidate {}", i + 1);
+                    }
+                    // Another behaviour may already be dialing this peer.
+                    // No dial was started, so don't consume a backoff step.
+                    Err(DialError::DialPeerConditionFalse(_)) => {
+                        c.bootstrap.due = now + INITIAL_RETRY;
+                    }
+                    Err(_) => {
+                        c.retry_after_failure(now);
+                        eprintln!("[HOST-NAT] Relay candidate {} dial rejected", i + 1);
+                    }
                 }
                 self.cursor = (i + 1) % len;
                 return;
@@ -115,24 +149,52 @@ impl RelayPool {
         event: &SwarmEvent<B::ToSwarm>,
         now: Instant,
     ) {
-        if let SwarmEvent::ConnectionClosed {
-            peer_id,
-            num_established: 0,
-            ..
-        } = event
-        {
-            if let Some(c) = self
-                .candidates
-                .iter_mut()
-                .find(|c| c.bootstrap.peer == *peer_id)
-            {
-                c.bootstrap.connection_lost(now);
+        match event {
+            SwarmEvent::ConnectionEstablished { connection_id, .. }
+            | SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
+                // A different dial to the same peer cannot complete ours.
+                if let Some((i, c)) = self
+                    .candidates
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, c)| c.in_flight == Some(*connection_id))
+                {
+                    c.in_flight = None;
+                    if let SwarmEvent::OutgoingConnectionError { error, .. } = event {
+                        if !swarm.is_connected(&c.bootstrap.peer) {
+                            c.retry_after_failure(now);
+                        }
+                        let reason = match error {
+                            DialError::WrongPeerId { .. } => "peer_id_mismatch",
+                            _ => "connection_failed",
+                        };
+                        eprintln!("[HOST-NAT] Relay candidate {} {reason}", i + 1);
+                    }
+                }
             }
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established: 0,
+                ..
+            } => {
+                if let Some(c) = self
+                    .candidates
+                    .iter_mut()
+                    .find(|c| c.bootstrap.peer == *peer_id && c.in_flight.is_none())
+                {
+                    c.retry_after_failure(now);
+                }
+            }
+            _ => {}
         }
         if let Some(i) = self.active {
-            let r = &mut self.candidates[i].reservation;
-            r.observe(swarm, event, now);
-            if r.listener_id().is_none() {
+            let c = &mut self.candidates[i];
+            if c.reservation.observe(swarm, event, now) {
+                // A transport that repeatedly closes before reservation is
+                // still failing. Only a verified reservation resets its delay.
+                c.bootstrap.delay = INITIAL_RETRY;
+            }
+            if c.reservation.listener_id().is_none() {
                 self.advance(i);
             }
         }
@@ -146,7 +208,7 @@ mod tests {
     use futures::StreamExt;
     use libp2p::{identity::Keypair, relay};
 
-    fn route(peer: PeerId) -> String {
+    pub(super) fn route(peer: PeerId) -> String {
         format!("/ip4/127.0.0.1/tcp/12345/p2p/{peer}")
     }
 
@@ -177,7 +239,7 @@ mod tests {
         }
     }
 
-    async fn make_relay(deny: bool) -> (Swarm<HostingBehaviour>, Multiaddr) {
+    pub(super) async fn make_relay(deny: bool) -> (Swarm<HostingBehaviour>, Multiaddr) {
         let mut s = build_hosting_swarm(Keypair::generate_ed25519())
             .await
             .unwrap();
@@ -325,3 +387,5 @@ mod tests {
 
 #[cfg(test)]
 mod physical_lab;
+#[cfg(test)]
+mod retry_tests;

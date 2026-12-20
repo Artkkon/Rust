@@ -77,12 +77,13 @@ impl RelayReservation {
         }
     }
 
+    /// True only on the first confirmation of the current listener.
     pub(super) fn observe<B: NetworkBehaviour>(
         &mut self,
         swarm: &mut Swarm<B>,
         event: &SwarmEvent<B::ToSwarm>,
         now: Instant,
-    ) {
+    ) -> bool {
         match event {
             SwarmEvent::NewListenAddr {
                 listener_id,
@@ -90,6 +91,7 @@ impl RelayReservation {
             } => {
                 if self.confirmed(*listener_id, address, now) {
                     println!("[HOST-NAT] Relay reservation confirmed: {address}");
+                    return true;
                 }
             }
             SwarmEvent::ExpiredListenAddr {
@@ -129,14 +131,19 @@ impl RelayReservation {
             }
             _ => {}
         }
+        false
     }
 
     pub(super) fn peer(&self) -> PeerId {
         self.peer
     }
 
+    fn eligible(&self, now: Instant) -> bool {
+        self.listener.is_none() && now >= self.due
+    }
+
     pub(super) fn attempt(&self, now: Instant, connected: bool) -> Option<Multiaddr> {
-        (connected && self.listener.is_none() && now >= self.due).then(|| self.route.clone())
+        (connected && self.eligible(now)).then(|| self.route.clone())
     }
 
     pub(super) fn started(&mut self, id: ListenerId, now: Instant) {

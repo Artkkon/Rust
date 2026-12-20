@@ -94,9 +94,10 @@ async fn client_role(key: Keypair, listen: Multiaddr, stop: PathBuf) {
             _ = interval.tick() => {
                 if stop.exists() { break; }
                 let now = Instant::now();
-                let previous_due: Vec<_> = pool.candidates.iter().map(|c|c.bootstrap.due).collect();
+                let previous: Vec<_> = pool.candidates.iter().map(|c| c.in_flight).collect();
                 pool.tick(&mut swarm,now);
-                let attempts = pool.candidates.iter().zip(previous_due).filter(|(c,d)|c.bootstrap.due != *d).count();
+                let attempts = pool.candidates.iter().zip(previous)
+                    .filter(|(c, old)| old.is_none() && c.in_flight.is_some()).count();
                 assert!(attempts <= 1,"more than one dial per tick");
                 if phase==3 { outage_dials += attempts; }
             }

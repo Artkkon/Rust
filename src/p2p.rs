@@ -456,16 +456,23 @@ impl BootstrapRetry {
         }))
     }
 
-    fn take_attempt(&mut self, now: Instant, connected: bool) -> Option<DialOpts> {
+    fn ready_dial(&self, now: Instant, connected: bool) -> Option<DialOpts> {
         if connected || now < self.due {
             return None;
         }
+        Some(
+            DialOpts::peer_id(self.peer)
+                .condition(PeerCondition::DisconnectedAndNotDialing)
+                .addresses(vec![self.address.clone()])
+                .build(),
+        )
+    }
+
+    fn take_attempt(&mut self, now: Instant, connected: bool) -> Option<DialOpts> {
+        let opts = self.ready_dial(now, connected)?;
         self.due = now + self.delay;
         self.delay = (self.delay * 2).min(Duration::from_secs(60));
-        Some(DialOpts::peer_id(self.peer)
-            .condition(PeerCondition::DisconnectedAndNotDialing)
-            .addresses(vec![self.address.clone()])
-            .build())
+        Some(opts)
     }
 
     fn connection_lost(&mut self, now: Instant) {
