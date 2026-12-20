@@ -941,3 +941,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent key rotation QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner owner_key_registry -- --nocapture` and same with `owner_rotation`: Ryzen Windows, Iron Windows, Ubuntu each 7+3 passed, zero failed/ignored, all six exit codes 0. Registry immutability, stale pins, scoped signatures and inventory plaintext equivalence covered. No live distributed key activation evidence; successor activation remains outside these tests. No production changes.
+
+### Independent workload crypto QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner workload_envelope -- --nocapture` and same with `workload_keys`: Ryzen Windows, Iron Windows, Ubuntu each 5+6 passed, zero failed/ignored, all six exit codes 0. Envelope filter includes one previously exercised tenant recovery test. Wrong owner, context/ciphertext tampering, DEK independence, entropy failure and rotation/epoch failure covered. No live execution confidentiality or hardware attestation evidence. No production changes.
