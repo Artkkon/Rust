@@ -947,3 +947,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent TEE policy QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust tee:: -- --nocapture` and same with `tee_provider::`: Ryzen Windows, Iron Windows, Ubuntu each 19+3 passed, zero failed/ignored, all six exit codes 0. Confidential policy overrides weaker host policy, missing/unverifiable evidence rejection, challenge expiry and single use, peer binding and unavailable provider/verifier covered. No real hardware attestation or confidential execution evidence. No production changes.
+
+### Independent full binary regression QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust` and `cargo test --locked --offline --bin dh-owner`, unfiltered. Ryzen Windows: 302/0/4 (10.48s), 227/0/7 (7.99s); Iron Windows: 302/0/4 (13.10s), 227/0/7 (15.86s); Ubuntu: 307/0/4 (9.65s), 224/0/7 (10.62s), counts passed/failed/ignored. All six exit codes 0. Total 1589 passed, 0 failed, 33 ignored, 1622 registered executions. Counts overlap prior targeted tests; not additive unique coverage. Integration targets, ignored tests, physical networking and real hardware TEE not covered by this run. No production changes.
