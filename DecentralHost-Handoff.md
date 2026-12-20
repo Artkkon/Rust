@@ -938,3 +938,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent quorum and transition QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner <filter> -- --nocapture` for owner_readiness_quorum, replica_membership, replica_transition, replica_repair_vote: Ryzen Windows, Iron Windows, Ubuntu each 2+5+5+4 passed, zero failed/ignored, all twelve exit codes 0. 48 executions. Quorum distinct members, exact request binding, conflicting votes, successor signatures, stale grants and rollback against current pin covered. Automated tests only, not physical node failure or distributed consensus evidence. No production changes.
+
+### Independent key rotation QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin dh-owner owner_key_registry -- --nocapture` and same with `owner_rotation`: Ryzen Windows, Iron Windows, Ubuntu each 7+3 passed, zero failed/ignored, all six exit codes 0. Registry immutability, stale pins, scoped signatures and inventory plaintext equivalence covered. No live distributed key activation evidence; successor activation remains outside these tests. No production changes.
