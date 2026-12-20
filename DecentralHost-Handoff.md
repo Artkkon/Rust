@@ -917,3 +917,6 @@ Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offlin
 
 ### Independent readiness QA 2026-12-20
 Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust replica_readiness -- --nocapture`: Iron Windows and Ubuntu each 11 passed, 0 failed, 0 ignored, exit 0. Iron exit confirmed by process result; log footer append failed due to concurrent viewer file access. Covers exact context, capacity probe, reservation and staging replay/corruption. No production changes or external network evidence.
+
+### Independent journal QA 2026-12-20
+Pinned `4f196a8459d1c705c987251586a56246e5e8696e`. `cargo test --locked --offline --bin rust replica_journal -- --nocapture`: Iron Windows and Ubuntu each 16 passed, 0 failed, 0 ignored, exit 0 verified in separate exit files. Includes abrupt process exit, competing operations, replay and exact ciphertext binding, fresh fetch and contradictory tickets. No production changes; not physical power-loss or distributed consensus evidence.
