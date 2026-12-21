@@ -424,6 +424,12 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match args.get(4).map(String::as_str) {
             Some("demo-reprovide") => return p2p::demo_reprovide::run(&args[2..]).await,
             Some("demo-check-provider") => return p2p::demo_reprovide::check(&args[2..]).await,
+            Some("demo-quic-serve" | "demo-quic-check") => {
+                #[cfg(feature = "demo-quic")]
+                return p2p::demo_reprovide::quic::run(&args[2..]).await;
+                #[cfg(not(feature = "demo-quic"))]
+                return Err("direct demo QUIC requires --features demo-quic".into());
+            }
             _ => {}
         }
         let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(9000);
@@ -474,6 +480,8 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");
     #[cfg(any(windows, target_os = "linux"))]
     println!("{}", p2p::demo_reprovide::USAGE);
+    #[cfg(all(feature = "demo-quic", any(windows, target_os = "linux")))]
+    println!("{}", p2p::demo_reprovide::quic::USAGE);
     println!("{}", consensus::USAGE);
     println!("{}", consensus::PREVIEW_USAGE);
     println!("{}", consensus::CHECKPOINT_USAGE);

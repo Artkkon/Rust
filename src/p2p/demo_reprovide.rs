@@ -26,6 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "demo-quic")]
+pub(crate) mod quic;
 #[cfg(test)]
 mod tests;
 
@@ -204,13 +206,30 @@ impl Approval {
         if local != self.host {
             return Err("demo host identity mismatch");
         }
-        let path = SealedWorkload::stored_path(&self.slot, WorkloadNamespace::Demo)?;
+        Snapshot::load(base, &self.slot, self.digest, self.discovery, self.client)
+    }
+}
+
+struct Snapshot {
+    workload: SealedWorkload,
+    client: PeerId,
+}
+
+impl Snapshot {
+    fn load(
+        base: &Path,
+        slot: &str,
+        digest: [u8; 32],
+        discovery: Option<[u8; 32]>,
+        client: PeerId,
+    ) -> Result<Self, &'static str> {
+        let path = SealedWorkload::stored_path(slot, WorkloadNamespace::Demo)?;
         let mut bytes = Vec::new();
         owner_file_access::open_regular(&base.join(path), false)?
             .take((MAX_FILE + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| "cannot read demo snapshot")?;
-        if bytes.len() > MAX_FILE || <[u8; 32]>::from(Sha256::digest(&bytes)) != self.digest {
+        if bytes.len() > MAX_FILE || <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
             return Err("demo snapshot size or SHA-256 mismatch");
         }
         let w: SealedWorkload =
@@ -218,12 +237,12 @@ impl Approval {
         // Exact legacy encoding rejects ignored fields, omitted profile and other
         // rewrites. A digest is an operator pin, not a tenant authorization.
         if serde_json::to_vec(&w).map_err(|_| "invalid demo snapshot")? != bytes
-            || w.blind_slot_id != self.slot
-            || self.discovery.is_some_and(|expected| {
+            || w.blind_slot_id != slot
+            || discovery.is_some_and(|expected| {
                 workload_dht_record_key(&w, WorkloadNamespace::Demo) != expected
             })
             || w.rendezvous_key == [0; 32]
-            || hex::encode(blake3::hash(&w.rendezvous_key).as_bytes()) != self.slot
+            || hex::encode(blake3::hash(&w.rendezvous_key).as_bytes()) != slot
         {
             return Err("noncanonical or mismatched demo slot");
         }
@@ -244,17 +263,24 @@ impl Approval {
         }
         Ok(Snapshot {
             workload: w,
-            client: self.client,
+            client,
         })
     }
-}
 
-struct Snapshot {
-    workload: SealedWorkload,
-    client: PeerId,
-}
+    fn admit(&self) -> Result<(), Error> {
+        crate::tee::check_node_admission_for_workload(
+            self.workload
+                .privacy_profile
+                .requires_hardware_attestation(),
+        )?;
+        NodeResources::collect().can_host_workload(
+            self.workload.memory_limit_mb,
+            0,
+            self.workload.ciphertext.len(),
+        )?;
+        Ok(())
+    }
 
-impl Snapshot {
     fn key(&self) -> RecordKey {
         RecordKey::new(&workload_dht_record_key(
             &self.workload,
@@ -546,17 +572,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Error> {
     };
     let key = identity.to_libp2p_keypair()?;
     let snapshot = approval.load(key.public().to_peer_id(), Path::new("."))?;
-    crate::tee::check_node_admission_for_workload(
-        snapshot
-            .workload
-            .privacy_profile
-            .requires_hardware_attestation(),
-    )?;
-    NodeResources::collect().can_host_workload(
-        snapshot.workload.memory_limit_mb,
-        0,
-        snapshot.workload.ciphertext.len(),
-    )?;
+    snapshot.admit()?;
     let store = HostOfferStore::open_for_node(&instance)?;
     let policy = super::protocol_policy_from_env();
     let swarm = build(key, &approval)?;

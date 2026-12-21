@@ -9,6 +9,9 @@ default-run = "rust"
 name = "dh-owner"
 path = "src/owner.rs"
 
+[features]
+demo-quic = ["libp2p/quic"]
+
 [dependencies]
 prost = "=0.14.6"
 tempfile = "3"
