@@ -266,6 +266,26 @@ Use the executable from `target/debug`. Stop ordinary processes for these test i
 
 Count the pair only when both exit successfully, the client prints `DIRECT VERIFIED encrypted snapshot` and the server prints `DIRECT ACK RECEIVED`. The client checks the exact sealed JSON, size limit, SHA-256, slot and discovery key before acknowledging a fresh challenge. No plaintext, storage or service receipts, workload execution or DHT publication are involved. A successful run only describes this pair at that time. Keep endpoints and pins out of reports.
 
+### Signed QUIC demo read
+
+The v2 experiment negotiates one authorized read between two explicitly approved Ed25519 peers. Build both ends from the same revision with `cargo build --locked --offline --bin rust --features demo-quic-fixture`. The `demo-quic` feature supports the wire protocol on its own. Only the fixture can issue a test grant for a newly generated synthetic snapshot. It uses a dedicated ephemeral publisher key and never imports a tenant key.
+
+For a reproducible pair, use Node.js 24 and a trusted coordinator. Pick a fresh, random, nonzero 32-byte workload identifier encoded as 64 lowercase hex characters. Keep all pairing records private. Start the client first.
+
+```text
+node tools/demo_quic_pair.cjs <absolute-rust-executable> <client-local-ip> wan <workload-hex> client --check-replay
+node tools/demo_quic_pair.cjs <absolute-rust-executable> <host-local-ip> wan <workload-hex> publisher <approved-client-peer> --check-replay
+```
+
+- The coordinator approves the client PeerId from its local `PAIR` record before launching the publisher. Send each process the other approved JSON record on stdin, without the `PAIR ` prefix, within 75 seconds. Use an authenticated control channel. The publisher public key must come from an independently trusted source. In the physical lab the coordinator identifies the authorized fixture process through Desktop Commander. Never take the key from an untrusted peer or a directory entry.
+- Use `loopback` and 127.0.0.1 for two local processes, or `lan` and the two private IPv4 addresses for a routed private network. Only `wan` contacts Cloudflare STUN on UDP 3478. A public mapping may change when the helper releases the socket for DH. No relay fallback is attempted.
+- The coordinator exchanges only bootstrap metadata. The host keeps `read.dhqr` locally. The client starts without a reference file. The signed reference, encrypted snapshot and ACK travel over DH. No GitHub service participates in this exchange.
+- Expect authenticated sessions, `SIGNED REFERENCE VERIFIED` and `DIRECT VERIFIED encrypted snapshot` on the client, `DIRECT ACK RECEIVED` on the host and both first exits 0. With `--check-replay`, two fresh CLI processes must authenticate again, reject the same grant, report both replay exits 1 and print `REPLAY_REJECTED_WITH_MARKER` on the client. Require two final `CLEAN` events and successful helper exits. A timeout is inconclusive.
+
+For direct invocation, keep the same bind and peer arguments as v1. Replace `--pin <path>` on **both** ends with `--workload <id-hex> --issuer <trusted-ed25519-public-key-hex>`. Append `--grant <absolute-private-dhqr-file>` on the host only. The client and host authorize the same ordered pair, workload, slot, sealed JSON digest, discovery key, time window (at most 300 seconds) and random grant ID. The host signs the client's fresh challenge and the exact signed grant. Both sides enforce one-use markers in their local instance directories before requesting or releasing the snapshot. An interruption after a claim requires a new grant. Preserve the marker until expiry. The test assumes trustworthy local clocks and intact local state. Restoring an older copy of both state directories is outside this guarantee.
+
+The two protocol versions do not negotiate a downgrade. The v2 read grants no tenant, placement, execution, billing, or storage authority. Normal resource and TEE checks still apply. The experiment is for stateless Standard demo data only. The synthetic grant issuer and host share a machine in the lab. Production issuer enrollment, revocation, automatic peer rendezvous and DHON discovery remain separate work.
+
 ## CPU TEE admission policy
 
 Configure the node with `DECENTRALHOST_TEE_POLICY`:
