@@ -1,0 +1,15 @@
+# DecentralHost independent WAN QUIC transport lab
+
+Test-only standalone crate; it is not linked into the node or owner runtime and grants no production trust. Uses libp2p 0.57.1 and QUIC-only transport, ephemeral Ed25519 keys, pinned peer IDs and an explicit peer endpoint. No relay or TCP fallback. The synthetic 64 KiB messages, SHA-256 digest and ACK travel over the authenticated QUIC stream, not the remote test console.
+
+## Reproduce on two owned, authorized test hosts
+
+Use the committed lockfile and Rust 1.100.1, then `cargo build --locked --offline` with a separate target directory. If dependencies are not already cached, obtain them using the project's approved dependency workflow. No firewall, router, VPN or production configuration changes are required or performed by this lab.
+
+1. Choose a free UDP port and one local IPv4 interface on each device. The supplied `stun_probe.py` checks port 47484 using a public STUN discovery service, then closes the diagnostic socket. Start the QUIC lab immediately on the same local port. An unchanged mapping is an observed experimental property, not a guarantee.
+2. On each host set DH_BIND to the local IPv4 and run the Python diagnostic; record WAN_CANDIDATE. Set DH_LISTEN to the corresponding local QUIC multiaddr (/ip4/LOCAL_IPV4/udp/47484/quic-v1). Set DH_ROLE to puncher on one host and dialer on the other. Set DH_PEER_FILE to a new path not yet existing. Run the built executable; READY prints the ephemeral public PeerId. Never copy a private key.
+3. At approximately the same time, write each node a single line containing the opposite node's PeerId, a space, and the opposite observed public QUIC multiaddr (without the /p2p suffix). Only exchange these public rendezvous values over the authenticated test control channel. The puncher invokes override_role + allocate_new_port: in libp2p-quic 0.14.0 this selects the cloned listener socket and active hole-punch sender. The ordinary dialer uses the listener's port. No need to change permanent network settings.
+4. Both processes must report DIRECT_AUTHENTICATED, PAYLOAD_VERIFIED, ACK_VERIFIED, ACK_SENT, PASS, and exit 0. Verify the SHA-256 of each sent/received payload matches across the peer logs. Test fails on unexpected endpoint, peer, duplicate inbound request, digest or ACK failure. A 150-second global deadline prevents indefinite listening. Remove your peer rendezvous files afterwards.
+5. For wrong-pin negative, start both again with fresh identities, fresh peer files and a fresh port (adjust probe port accordingly). Pin an unrelated valid ephemeral PeerId on the dialer but keep the same actual endpoint. Require a wrong-peer failure and no successful application ACK. A nonzero exit is expected in this negative lab.
+
+No public addresses, logs, keys or specific peer IDs are included in this repository. This test does not implement automated authenticated rendezvous, NAT discovery on the QUIC socket, connection migration, relay fallback, DCUtR, delivery retries, durability or tenant authorization. It is not production-ready or a comprehensive NAT classification.

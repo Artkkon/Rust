@@ -1,0 +1,12 @@
+[package]
+name = "dh-wan-quic-lab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libp2p = { version = "=0.57.1", default-features = false, features = ["tokio", "quic", "request-response", "cbor", "macros", "ed25519"] }
+futures = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
