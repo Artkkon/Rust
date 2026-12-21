@@ -26,6 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "demo-quic-fixture")]
+pub(crate) mod fixture;
 #[cfg(feature = "demo-quic")]
 pub(crate) mod quic;
 #[cfg(test)]

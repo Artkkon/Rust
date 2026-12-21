@@ -82,6 +82,11 @@ use std::process::ExitCode;
 fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    #[cfg(all(feature = "demo-quic-fixture", any(windows, target_os = "linux")))]
+    if command.as_deref() == Some(OsStr::new("demo-quic-fixture")) {
+        p2p::demo_reprovide::fixture::run(args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if command.as_deref() == Some(OsStr::new("demo-dhax-checkpoint")) {
         return Ok(consensus::checkpoint_command(args));
     }

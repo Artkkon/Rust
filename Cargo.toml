@@ -11,6 +11,7 @@ path = "src/owner.rs"
 
 [features]
 demo-quic = ["libp2p/quic"]
+demo-quic-fixture = ["demo-quic"]
 
 [dependencies]
 prost = "=0.14.6"
