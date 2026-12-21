@@ -119,6 +119,16 @@ async function main() {
       '--workload', workload, '--issuer', publisher ? issuer : other.issuer]
     if (publisher) command.push('--grant', path.join(root, 'read.dhqr'))
     if (fs.existsSync(path.join(root, 'approved.pin'))) throw Error('unexpected manual pin')
+    // Optional rendezvous time supplied by the trusted coordinator to both
+    // endpoints. Keep the candidate alive until the simultaneous dial.
+    if (other.startAtMs !== undefined) {
+      const ms = other.startAtMs - Date.now()
+      if (!Number.isSafeInteger(other.startAtMs) || ms < 0 || ms > 30000) {
+        throw Error('invalid rendezvous window')
+      }
+      await delay(ms)
+      if (Date.now() - other.startAtMs > 1500) throw Error('missed rendezvous')
+    }
     if (reservation) {
       reservation.stdin.end('R')
       if (await released !== 0) throw Error('WAN mapping lost')
@@ -143,6 +153,7 @@ async function main() {
       if (fs.existsSync(path.join(root, 'approved.pin'))) throw Error('manual pin created')
       const events = out.split(/\r?\n/).filter(s => s.startsWith('[DEMO QUIC] '))
       for (const event of events) console.log(event)
+      if (rc !== 0 && !events.includes('[DEMO QUIC] DIRECT AUTHENTICATED')) console.log('DIRECT_UNCONFIRMED')
       if (err.includes('without verified TEE')) console.log('TEE_UNVERIFIED')
       const authenticated = events.includes('[DEMO QUIC] DIRECT AUTHENTICATED')
       const verified = events.includes('[DEMO QUIC] SIGNED REFERENCE VERIFIED')
