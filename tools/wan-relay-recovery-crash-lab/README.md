@@ -1,0 +1,13 @@
+# Physical interruptions inside staged recovery
+
+Standalone synthetic four-role test derived from wan-relay-repeat-lab. Use the same private fixture, fresh identity pins, network roles and marker protocol, build cargo build --locked --offline. Set LAB_WINDOW=partial. Never run on production state.
+
+After both reservations create sender LAB_GO. Require id1 ACK and id2 PARTIAL_WRITE_READY. Verify exact test PID, executable path, UDP ownership, 1024-byte stage and absence of op-2.bin. Force terminate only the lab receiver; confirm exit and port closure. Capture op1/stage hashes, stop A.
+
+Restart with same test state, pins, candidate, LAB_RECOVER=1, LAB_INSPECT=1, LAB_EXPECT_RECORDS=1 and LAB_RECOVERY_FAULT=link. Recovery validates both existing record1 and exact incomplete stage, publishes its quarantine name by hard link, then pauses before unlinking stage. On RECOVERY_PAUSED point=link, verify printed PID, exact test binary path, absence of receiver UDP listener and op2.bin, both 1024-byte aliases. Force terminate only this recovery process. Verify process exit and hashes of op1 and both names.
+
+Restart same identity with LAB_RECOVERY_FAULT=unlink (other inspection variables unchanged). Existing quarantine must match the exact known prefix; remove stage name without recreating quarantine. Pause at RECOVERY_PAUSED point=unlink before returning recovered map. Verify exact PID/path, no listener, no op2.bin, stage absent and quarantine length 1024, then force terminate only this recovery process. Confirm exit and hashes unchanged.
+
+Restart with LAB_RECOVER=1 but without LAB_INSPECT and without LAB_RECOVERY_FAULT. Require QUARANTINE_ALREADY_PRESENT, RECOVERED records=1; wait for B's old receiver close and coordinate LAB_RECONNECT. After RECOVERY_READY and observed ACK loss permit LAB_RETRY. Two B requests produce duplicate=false then true, exactly one new commit. Stop B and receiver with their LAB_STOP flags, require all expected exit codes. Verify op1 and quarantine hashes unchanged, both committed records full, stage absent. Remove receiver stop marker and run fresh offline inspection with LAB_EXPECT_RECORDS=2 and no fault flag, confirm same identity and hashes. Remove only generated fixtures after all ports close. Each injected pause must be cleaned up on error.
+
+Scope: this deliberately tests the exact two recovery boundaries, not arbitrary journals, interruptions during syscalls, full unpublished staged records, concurrent writers, OS/power failure, directory durability or external production effects. Both relays share one host and uplink. Manual bootstrap and readiness markers. No production trust or network changes.
