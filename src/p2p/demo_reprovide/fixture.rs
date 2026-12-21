@@ -44,7 +44,15 @@ fn prepare(role: Role, instance: &str) -> Result<Prepared, Error> {
             .tempdir_in(base)?
     };
     #[cfg(target_os = "linux")]
-    let tmp = tempfile::Builder::new().prefix("dh-quic-").tempdir()?;
+    let tmp = {
+        use std::os::unix::fs::PermissionsExt;
+        // Never depend on the launching shell's umask. The whole chain is
+        // audited before the private state directory can be created.
+        tempfile::Builder::new()
+            .prefix("dh-quic-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?
+    };
     let root = tmp.path().join("lab");
     init_private_directory(&root)?;
     #[cfg(windows)]
@@ -141,6 +149,16 @@ mod tests {
         for value in ["0", "443", "123456", "01111", "../node"] {
             assert!(prepare(Role::Client, value).is_err());
         }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn temporary_parent_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let item = prepare(Role::Client, "49327").unwrap();
+        assert_eq!(
+            item.tmp.path().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
     #[test]
     fn publisher_signs_only_the_synthetic_copy_and_does_not_create_a_manual_pin() {
