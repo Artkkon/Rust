@@ -4,9 +4,7 @@
 'use strict'
 const fs = require('node:fs')
 const path = require('node:path')
-const crypto = require('node:crypto')
 const udp = require('node:dgram')
-const dns = require('node:dns').promises
 const { isIPv4 } = require('node:net')
 const { createInterface } = require('node:readline')
 const { spawn } = require('node:child_process')
@@ -15,53 +13,23 @@ const { setTimeout: delay } = require('node:timers/promises')
 const args = process.argv.slice(2)
 const replay = args.at(-1) === '--check-replay'
 if (replay) args.pop()
-const [exe, bind, mode, workload, role, client] = args
+const [exe, requested, mode, workload, role, client] = args
+let bind = requested
 const publisher = role === 'publisher'
 const isKey = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) && !/^0+$/.test(value)
 const isPeer = value => typeof value === 'string' && /^12D3KooW[1-9A-HJ-NP-Za-km-z]{44}$/.test(value)
 const privateIP = ip => isIPv4(ip) && /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip)
 if (!exe || !path.isAbsolute(exe) || !isKey(workload) ||
     !['lan', 'wan', 'loopback'].includes(mode) ||
-    !(mode === 'loopback' ? bind === '127.0.0.1' : privateIP(bind)) ||
+    !(mode === 'loopback' ? bind === '127.0.0.1' : privateIP(bind) || (mode === 'wan' && bind === 'auto')) ||
     !(publisher ? args.length === 6 && isPeer(client) : role === 'client' && args.length === 5)) {
-  console.error('Usage: node demo_quic_pair.cjs <absolute-exe> <bind-ip> lan|wan|loopback <workload-hex> client|publisher [client-peer] [--check-replay]')
+  console.error('Usage: node demo_quic_pair.cjs <absolute-exe> <bind-ip|auto-for-wan> lan|wan|loopback <workload-hex> client|publisher [client-peer] [--check-replay]')
   process.exit(2)
 }
 
 function endpoint(ip, port) {
-  if (!isIPv4(ip) || port < 1024 || port > 65535) throw Error('invalid UDP candidate')
+  if (!isIPv4(ip) || !Number.isInteger(port) || port < 1024 || port > 65535) throw Error('invalid UDP candidate')
   return '/ip4/' + ip + '/udp/' + port + '/quic-v1'
-}
-
-async function candidate(socket, local) {
-  if (mode !== 'wan') return endpoint(bind, local)
-  const { address } = await dns.lookup('stun.cloudflare.com', { family: 4 })
-  const req = Buffer.concat([Buffer.from('000100002112a442', 'hex'), crypto.randomBytes(12)])
-  return new Promise((resolve, reject) => {
-    const fail = setTimeout(() => reject(Error('STUN timeout')), 9000)
-    socket.on('message', (data, source) => {
-      if (source.address !== address || source.port !== 3478 || data.length < 20 ||
-          data.readUInt16BE() !== 257 || data.readUInt16BE(2) !== data.length - 20 ||
-          !data.subarray(4, 20).equals(req.subarray(4))) return
-      for (let i = 20; i + 4 <= data.length;) {
-        const length = data.readUInt16BE(i + 2)
-        if (i + 4 + length > data.length) return
-        if (data.readUInt16BE(i) === 32 && length === 8 && data[i + 5] === 1) {
-          const ip = Array.from(data.subarray(i + 8, i + 12), (b, j) => b ^ req[4 + j]).join('.')
-          const port = data.readUInt16BE(i + 6) ^ 0x2112
-          if (port < 1024) return
-          clearTimeout(fail)
-          resolve(endpoint(ip, port))
-          return
-        }
-        i += 4 + Math.ceil(length / 4) * 4
-      }
-    })
-    socket.send(req, 3478, address)
-    // Keep this mapping while the independent coordinator starts the other peer.
-    const tick = setInterval(() => socket.send(req, 3478, address), 4000)
-    socket.once('close', () => clearInterval(tick))
-  })
 }
 
 function finished(child) {
@@ -76,17 +44,35 @@ function launch(argv, options) {
 }
 
 async function main() {
-  const socket = udp.createSocket('udp4')
+  let socket, reservation, released
   let fixture, closed, root
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity })
   const pair = input[Symbol.asyncIterator]()
   try {
-    await new Promise((resolve, reject) => {
-      socket.on('error', reject)
-      socket.bind(0, bind, resolve)
-    })
-    const port = socket.address().port
-    const address = await candidate(socket, port)
+    let port, address
+    if (mode === 'wan') {
+      reservation = launch(['demo-quic-candidate', requested], { stdio: ['pipe', 'pipe', 'inherit'] })
+      released = finished(reservation)
+      reservation.stdin.on('error', () => {}) // check process exit before starting QUIC
+      const stream = createInterface({ input: reservation.stdout })
+      const line = await stream[Symbol.asyncIterator]().next()
+      const fields = line.value?.split(' ')
+      if (!fields || fields.length !== 5 || fields[0] !== 'CANDIDATE' ||
+          !privateIP(fields[1]) || (requested !== 'auto' && fields[1] !== requested)) {
+        throw Error('no WAN candidate')
+      }
+      bind = fields[1]
+      port = Number(fields[2])
+      address = endpoint(fields[3], Number(fields[4]))
+    } else {
+      socket = udp.createSocket('udp4')
+      await new Promise((resolve, reject) => {
+        socket.on('error', reject)
+        socket.bind(0, bind, resolve)
+      })
+      port = socket.address().port
+      address = endpoint(bind, port)
+    }
     const setup = ['demo-quic-fixture', role, String(port)]
     if (publisher) setup.push('--client', client, '--workload', workload)
     fixture = launch(setup, { stdio: ['pipe', 'pipe', 'inherit'] })
@@ -133,7 +119,10 @@ async function main() {
       '--workload', workload, '--issuer', publisher ? issuer : other.issuer]
     if (publisher) command.push('--grant', path.join(root, 'read.dhqr'))
     if (fs.existsSync(path.join(root, 'approved.pin'))) throw Error('unexpected manual pin')
-    await new Promise(resolve => socket.close(resolve))
+    if (reservation) {
+      reservation.stdin.end('R')
+      if (await released !== 0) throw Error('WAN mapping lost')
+    } else await new Promise(resolve => socket.close(resolve))
     const state = path.join(root, ...(process.platform === 'win32' ?
       ['DecentralHost', 'node-state'] : ['decentralhost', 'node']), 'node-' + port)
     function marker() {
@@ -179,7 +168,11 @@ async function main() {
   } finally {
     input.close()
     process.stdin.pause()
-    try { socket.close() } catch {}
+    if (reservation) {
+      if (!reservation.stdin.writableEnded) reservation.stdin.end()
+      await released
+    }
+    try { socket?.close() } catch {}
     if (fixture) {
       fixture.stdin.end()
       const code = await closed

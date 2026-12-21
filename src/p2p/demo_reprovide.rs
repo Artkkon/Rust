@@ -29,6 +29,8 @@ use std::{
 #[cfg(feature = "demo-quic-fixture")]
 pub(crate) mod fixture;
 #[cfg(feature = "demo-quic")]
+pub(crate) mod stun;
+#[cfg(feature = "demo-quic")]
 mod grant;
 #[cfg(feature = "demo-quic")]
 pub(crate) mod quic;
