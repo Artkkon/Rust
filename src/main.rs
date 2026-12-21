@@ -420,11 +420,26 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     if args.get(1).map(|s| s.as_str()) == Some("p2p") {
+        #[cfg(any(windows, target_os = "linux"))]
+        match args.get(4).map(String::as_str) {
+            Some("demo-reprovide") => return p2p::demo_reprovide::run(&args[2..]).await,
+            Some("demo-check-provider") => return p2p::demo_reprovide::check(&args[2..]).await,
+            _ => {}
+        }
         let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(9000);
         let bootstrap = args.get(3).cloned();
         let action = match args.get(4).map(|s| s.as_str()) {
             Some("host-relay") => p2p::NodeAction::HostViaRelay,
-            Some("demo-deploy") => p2p::NodeAction::DemoDeployTestApp,
+            Some("demo-deploy") if args.len() == 5 => p2p::NodeAction::DemoDeployTestApp,
+            #[cfg(any(windows, target_os = "linux"))]
+            Some("demo-deploy") if args.len() == 7 && args[5] == "--save-recovery-pin" => {
+                let path = std::path::PathBuf::from(&args[6]);
+                if !path.is_absolute() || args[2].parse::<u16>().ok().filter(|n| (1..=64535).contains(n)).is_none() {
+                    return Err(p2p::demo_reprovide::USAGE.into());
+                }
+                p2p::NodeAction::DemoDeploySavingPin(path)
+            }
+            Some("demo-deploy") => return Err("unexpected demo-deploy arguments".into()),
             Some("demo-deploy-bot") => p2p::NodeAction::DemoDeployBotWithDb,
             Some("demo-deploy-ai") => p2p::NodeAction::DemoDeployAiJob,
             Some("demo-find") => p2p::NodeAction::DemoFindTestApp,
@@ -457,6 +472,8 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");
+    #[cfg(any(windows, target_os = "linux"))]
+    println!("{}", p2p::demo_reprovide::USAGE);
     println!("{}", consensus::USAGE);
     println!("{}", consensus::PREVIEW_USAGE);
     println!("{}", consensus::CHECKPOINT_USAGE);

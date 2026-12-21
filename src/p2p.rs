@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod demo_reprovide;
 mod relay_reservation;
 use relay_reservation::RelayPool;
 
@@ -271,6 +273,7 @@ pub enum NodeAction {
     ListenOnly,
     HostViaRelay,
     DemoDeployTestApp,
+    DemoDeploySavingPin(std::path::PathBuf),
     DemoDeployBotWithDb,
     DemoDeployAiJob,
     DemoFindTestApp,
@@ -281,7 +284,7 @@ impl NodeAction {
     fn initiates_demo_placement(&self) -> bool {
         matches!(
             self,
-            Self::DemoDeployTestApp | Self::DemoDeployBotWithDb | Self::DemoDeployAiJob
+            Self::DemoDeployTestApp | Self::DemoDeploySavingPin(_) | Self::DemoDeployBotWithDb | Self::DemoDeployAiJob
         )
     }
 
@@ -481,6 +484,25 @@ impl BootstrapRetry {
     }
 }
 
+type HostingRpc = request_response::cbor::Behaviour<HostRpcRequest, HostRpcResponse>;
+
+fn hosting_rpc() -> HostingRpc {
+    request_response::cbor::Behaviour::new(
+        [(StreamProtocol::new("/decentral-host/blind-rpc/1.0.0"), ProtocolSupport::Full)],
+        request_response::Config::default(),
+    )
+}
+
+fn protocol_policy_from_env() -> ProtocolEconomicPolicy {
+    let mut protocol_policy = ProtocolEconomicPolicy::default();
+    if let Ok(fee_env) = std::env::var("PROTOCOL_FEE_BPS") {
+        if let Ok(bps) = fee_env.parse::<u16>() {
+            let _ = protocol_policy.set_fee_bps(bps);
+        }
+    }
+    protocol_policy
+}
+
 // Shared by the node and loopback transport tests; no listeners are opened here.
 async fn build_hosting_swarm(
     keypair: Keypair,
@@ -508,10 +530,7 @@ async fn build_hosting_swarm(
 
             let ping = ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_secs(15)));
 
-            let rpc = request_response::cbor::Behaviour::new(
-                [(StreamProtocol::new("/decentral-host/blind-rpc/1.0.0"), ProtocolSupport::Full)],
-                request_response::Config::default(),
-            );
+            let rpc = hosting_rpc();
 
             let relay_server = relay::Behaviour::new(peer_id, relay::Config::default());
             let dcutr = dcutr::Behaviour::new(peer_id);
@@ -560,12 +579,7 @@ pub async fn run_p2p_node(
         None
     };
     let host_offer = host_offer_store.local_offer();
-    let mut protocol_policy = ProtocolEconomicPolicy::default();
-    if let Ok(fee_env) = std::env::var("PROTOCOL_FEE_BPS") {
-        if let Ok(bps) = fee_env.parse::<u16>() {
-            let _ = protocol_policy.set_fee_bps(bps);
-        }
-    }
+    let protocol_policy = protocol_policy_from_env();
     println!(
         "[ECONOMY] Host offer v{}; protocol policy v{}: fee {} bps ({:.2}%), treasury: {}",
         host_offer.offer_version,
@@ -1014,6 +1028,11 @@ pub async fn run_p2p_node(
                                 sealed.replication_factor,
                                 &sealed.blind_slot_id[..16]
                             );
+                            #[cfg(any(windows, target_os = "linux"))]
+                            if let NodeAction::DemoDeploySavingPin(path) = &action {
+                                demo_reprovide::save_reference(path, &sealed)?;
+                                println!("[DEMO] Local reference saved before placement. Storage unconfirmed.");
+                            }
                             pending_demo_placement = Some(sealed);
                             println!("[PLACEMENT] Workload поставлен в очередь: ожидаем актуальные HostOffer, capacity и admission от кандидатов");
                         }
@@ -1763,6 +1782,7 @@ mod privacy_placement_tests {
     fn only_demo_deploy_commands_initiate_legacy_placement() {
         for action in [
             NodeAction::DemoDeployTestApp,
+            NodeAction::DemoDeploySavingPin("demo.pin".into()),
             NodeAction::DemoDeployBotWithDb,
             NodeAction::DemoDeployAiJob,
         ] {
