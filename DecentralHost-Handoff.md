@@ -957,3 +957,7 @@ Same baseline 3e5fa3fbe4cbf6dd46c9f8de385b6441f6ab6ab5 and existing offline-buil
 ### Additional Iron record binding mutation
 
 Separate synthetic fixture copy, same existing binary. Replaced bytes at offsets 6 through 37 in op-2.bin; offline inspection returned REJECT RECORD2_CONTENT, LAB_EXIT=87, PEER_MISMATCH_UNCHANGED_PASS. File names, lengths and SHA-256 remained unchanged across rejection. This proves rejection of the mutated record, not independently verified peer authentication or a WAN test. No production changes.
+
+### Iron offline missing first record
+
+Separate synthetic fixture copy, existing binary; removed op-1.bin while retaining op-2.bin. Offline inspection returned REJECT RECORD1_CONTENT, LAB_EXIT=87, MISSING_RECORD_UNCHANGED_PASS. Remaining file names, lengths and SHA-256 unchanged. Five local regression checks completed; no new physical WAN claim. Next: physical post-recovery B commit-before-ACK crash and renewed reservation. No production changes.
