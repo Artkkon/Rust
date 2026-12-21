@@ -252,6 +252,20 @@ The sender saves the slot, SHA-256 of the sealed JSON and demo discovery key **b
 
 Only the approved client can fetch the snapshot. The checker starts with an empty routing table and needs both discovery and exact bytes within 40 seconds. A read uses existing demo SERVE accounting. Restarting creates no STORE receipt. This mode does not execute workloads or recover tenant secrets.
 
+### Direct QUIC demo check
+
+This optional Windows/Linux experiment checks one pinned snapshot over a single QUIC v1 connection. Use the same sender reference as above. Exchange both peer identities and the two approved UDP endpoints independently. A public endpoint may differ from the local bind address. There is no address discovery, forwarding service or automatic fallback in this mode.
+
+```text
+cargo build --locked --offline --bin rust --features demo-quic
+rust p2p <host-port> /ip4/<client-ip>/udp/<client-mapped-port>/quic-v1/p2p/<client-peer> demo-quic-serve --bind <host-local-ip> --host <host-peer> --client <client-peer> --pin <absolute-path>
+rust p2p <client-port> /ip4/<host-ip>/udp/<host-mapped-port>/quic-v1/p2p/<host-peer> demo-quic-check --bind <client-local-ip> --host <host-peer> --client <client-peer> --pin <absolute-path>
+```
+
+Use the executable from `target/debug`. Stop ordinary processes for these test identities. Each local port identifies an existing instance and its UDP bind port. Use ports 1024–65535 and private IPv4 bind addresses, or use 127.0.0.1 on both ends. Start both sides close together, server first. The server opens its UDP mapping and the checker dials. The exchange has a 45-second deadline. A changed mapping or unavailable direct path requires a new attempt.
+
+Count the pair only when both exit successfully, the client prints `DIRECT VERIFIED encrypted snapshot` and the server prints `DIRECT ACK RECEIVED`. The client checks the exact sealed JSON, size limit, SHA-256, slot and discovery key before acknowledging a fresh challenge. No plaintext, storage or service receipts, workload execution or DHT publication are involved. A successful run only describes this pair at that time. Keep endpoints and pins out of reports.
+
 ## CPU TEE admission policy
 
 Configure the node with `DECENTRALHOST_TEE_POLICY`:
