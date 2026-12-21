@@ -31,6 +31,19 @@ fn prepare(role: Role, instance: &str) -> Result<Prepared, Error> {
     if port < 1024 || port.to_string() != instance {
         return Err(USAGE.into());
     }
+    #[cfg(windows)]
+    let tmp = {
+        // The global temp tree can have untrusted writable ancestors.
+        // Use the per-user base and keep the regular parent and owner checks.
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("absolute application data directory required")?;
+        tempfile::Builder::new()
+            .prefix("dh-quic-")
+            .tempdir_in(base)?
+    };
+    #[cfg(target_os = "linux")]
     let tmp = tempfile::Builder::new().prefix("dh-quic-").tempdir()?;
     let root = tmp.path().join("lab");
     init_private_directory(&root)?;

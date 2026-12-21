@@ -7,6 +7,93 @@ use std::fs::File;
 // handle verifier. No inheritable ACEs, only OWNER RIGHTS and SYSTEM.
 const PRIVATE_DACL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)";
 
+// Keep TOKEN_USER's aligned backing storage alive for every use of its SID.
+// Creation and verification must use the same process user, including when
+// the token's default owner is the Administrators group.
+struct ProcessUser(Vec<usize>);
+
+impl ProcessUser {
+    fn sid(&self) -> *mut core::ffi::c_void {
+        self.0[0] as *mut core::ffi::c_void
+    }
+
+    fn current() -> Result<Self, &'static str> {
+        type Ptr = *mut core::ffi::c_void;
+        use std::ptr::null_mut;
+        #[link(name = "Advapi32")]
+        unsafe extern "system" {
+            fn OpenProcessToken(process: Ptr, access: u32, token: *mut Ptr) -> i32;
+            fn GetTokenInformation(token: Ptr, class: u32, info: Ptr, len: u32, needed: *mut u32) -> i32;
+            fn IsValidSid(sid: Ptr) -> i32;
+        }
+        #[link(name = "Kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> Ptr;
+            fn CloseHandle(handle: Ptr) -> i32;
+        }
+        struct Token(Ptr);
+        impl Drop for Token {
+            fn drop(&mut self) {
+                unsafe { CloseHandle(self.0); }
+            }
+        }
+        let mut raw_token = null_mut();
+        // TOKEN_QUERY and the process token, not a configurable group identity.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &mut raw_token) } == 0 {
+            return Err("cannot query current Windows user");
+        }
+        let token = Token(raw_token);
+        let mut needed = 0u32;
+        // TokenUser = 1. First call obtains the required byte length.
+        unsafe { GetTokenInformation(token.0, 1, null_mut(), 0, &mut needed); }
+        if needed < std::mem::size_of::<usize>() as u32 || needed > 65536 {
+            return Err("invalid Windows token user size");
+        }
+        // usize storage ensures alignment for the SID_AND_ATTRIBUTES pointer.
+        let mut buffer = vec![0usize; (needed as usize + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>()];
+        if unsafe { GetTokenInformation(token.0, 1, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
+            return Err("cannot read current Windows user SID");
+        }
+        let user = Self(buffer);
+        if user.sid().is_null() || unsafe { IsValidSid(user.sid()) } == 0 {
+            return Err("invalid current Windows user SID");
+        }
+        Ok(user)
+    }
+
+    fn creation_sddl(&self) -> Result<Vec<u16>, &'static str> {
+        type Ptr = *mut core::ffi::c_void;
+        #[link(name = "Advapi32")]
+        unsafe extern "system" {
+            fn ConvertSidToStringSidW(sid: Ptr, text: *mut *mut u16) -> i32;
+        }
+        #[link(name = "Kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(memory: Ptr) -> Ptr;
+            fn lstrlenW(text: *const u16) -> i32;
+        }
+        let mut text = core::ptr::null_mut();
+        // SAFETY: the token buffer owns the valid SID. On success Windows
+        // supplies a NUL-terminated string which is copied before LocalFree.
+        if unsafe { ConvertSidToStringSidW(self.sid(), &mut text) } == 0 || text.is_null() {
+            return Err("cannot encode private Windows owner SID");
+        }
+        let mut wide: Vec<u16> = "O:".encode_utf16().collect();
+        unsafe {
+            let len = lstrlenW(text);
+            if len > 0 {
+                wide.extend_from_slice(std::slice::from_raw_parts(text, len as usize));
+            }
+            LocalFree(text.cast());
+        }
+        if wide.len() == 2 {
+            return Err("empty Windows owner SID");
+        }
+        wide.extend(PRIVATE_DACL.encode_utf16().chain(Some(0)));
+        Ok(wide)
+    }
+}
+
 pub(super) struct CreationDescriptor(*mut core::ffi::c_void);
 
 impl CreationDescriptor {
@@ -18,9 +105,9 @@ impl CreationDescriptor {
                 output: *mut *mut core::ffi::c_void, size: *mut u32,
             ) -> i32;
         }
-        let wide: Vec<u16> = PRIVATE_DACL.encode_utf16().chain(Some(0)).collect();
+        let wide = ProcessUser::current()?.creation_sddl()?;
         let mut descriptor = Self(core::ptr::null_mut());
-        // SAFETY: NUL-terminated constant SDDL and writable output pointer.
+        // SAFETY: NUL-terminated SDDL with OS-derived SID and writable output pointer.
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide.as_ptr(), 1, &mut descriptor.0, core::ptr::null_mut(),
         ) } == 0 || descriptor.0.is_null() {
@@ -232,13 +319,9 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
         fn IsValidSid(sid: Ptr) -> i32;
         fn EqualSid(first: Ptr, second: Ptr) -> i32;
         fn ConvertStringSidToSidW(text: *const u16, sid: *mut Ptr) -> i32;
-        fn OpenProcessToken(process: Ptr, access: u32, token: *mut Ptr) -> i32;
-        fn GetTokenInformation(token: Ptr, class: u32, info: Ptr, len: u32, needed: *mut u32) -> i32;
     }
     #[link(name = "Kernel32")]
     unsafe extern "system" {
-        fn GetCurrentProcess() -> Ptr;
-        fn CloseHandle(handle: Ptr) -> i32;
         fn LocalFree(memory: Ptr) -> Ptr;
     }
     struct Local(Ptr);
@@ -247,12 +330,6 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
             if !self.0.is_null() {
                 unsafe { LocalFree(self.0); }
             }
-        }
-    }
-    struct Token(Ptr);
-    impl Drop for Token {
-        fn drop(&mut self) {
-            unsafe { CloseHandle(self.0); }
         }
     }
     #[repr(C)]
@@ -271,24 +348,8 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
         Ok(sid)
     }
 
-    let mut raw_token = null_mut();
-    // TOKEN_QUERY and the process token, not a configurable group identity.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &mut raw_token) } == 0 {
-        return Err("cannot query current Windows user");
-    }
-    let token = Token(raw_token);
-    let mut needed = 0u32;
-    // TokenUser = 1. First call obtains the required byte length.
-    unsafe { GetTokenInformation(token.0, 1, null_mut(), 0, &mut needed); }
-    if needed < std::mem::size_of::<usize>() as u32 || needed > 65536 {
-        return Err("invalid Windows token user size");
-    }
-    // usize storage ensures alignment for the SID_AND_ATTRIBUTES pointer.
-    let mut buffer = vec![0usize; (needed as usize + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>()];
-    if unsafe { GetTokenInformation(token.0, 1, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
-        return Err("cannot read current Windows user SID");
-    }
-    let user = buffer[0] as Ptr;
+    let process_user = ProcessUser::current()?;
+    let user = process_user.sid();
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = Local(null_mut());
@@ -424,6 +485,27 @@ mod tests {
         assert!(verify_ancestor_handle(&file).is_err());
         restrict_windows_handle_acl(&file, true).unwrap();
         assert!(verify_private_handle(&file).is_ok());
+    }
+
+    #[test]
+    fn new_descriptor_explicitly_sets_owner_to_process_user() {
+        type Ptr = *mut core::ffi::c_void;
+        #[link(name = "Advapi32")]
+        unsafe extern "system" {
+            fn GetSecurityDescriptorOwner(sd: Ptr, owner: *mut Ptr, defaulted: *mut i32) -> i32;
+            fn EqualSid(a: Ptr, b: Ptr) -> i32;
+        }
+        let sd = CreationDescriptor::new().unwrap();
+        let process_user = ProcessUser::current().unwrap();
+        let mut owner = core::ptr::null_mut();
+        let mut defaulted = 1;
+        // SAFETY: the descriptor and token buffers stay alive through comparison.
+        unsafe {
+            assert_ne!(GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut defaulted), 0);
+            assert!(!owner.is_null());
+            assert_eq!(defaulted, 0);
+            assert_ne!(EqualSid(owner, process_user.sid()), 0);
+        }
     }
 
     #[test]
