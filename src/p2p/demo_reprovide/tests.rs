@@ -64,7 +64,7 @@ fn explicit_pins_and_private_endpoints_are_mandatory() {
 
 #[test]
 fn sender_reference_is_immutable_and_must_match_both_slot_and_discovery_key() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = owner_file_access::private_test_dir();
     let dir = tmp.path().join("owner");
     owner_file_access::init_private_directory(&dir).unwrap();
     let path = dir.join("approved.pin");
