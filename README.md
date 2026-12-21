@@ -238,6 +238,20 @@ NAT, open a firewall, or turn a VPN server into a relay automatically.
 Run `cargo test --manifest-path tools/relay-lab/Cargo.toml --release --locked`
 for isolated checks. Network tests use ephemeral IDs and loopback only.
 
+## Recovering one encrypted demo snapshot
+
+On Windows and Linux, use existing, distinct node identities and an isolated operator-controlled TCP bootstrap with its full PeerId. Keep the host in its original working directory. Use a new absolute file in a private directory created with `dh-owner init-vault-directory`. Pass the reference privately from the sender to the host and the checker. Never publish it or derive trust from the recovering host's files.
+
+```text
+rust p2p <sender-port> <bootstrap> demo-deploy --save-recovery-pin <new-absolute-path>
+rust p2p <host-port> <bootstrap> demo-reprovide --bind <IPv4> --host <host-peer> --client <client-peer> --pin <absolute-path>
+rust p2p <client-port> <bootstrap> demo-check-provider --host <host-peer> --client <client-peer> --pin <absolute-path>
+```
+
+The sender saves the slot, SHA-256 of the sealed JSON and demo discovery key **before** placement. Confirm placement separately. Stop the regular processes for the chosen instances first. Recovery accepts a single canonical stateless Standard HTTP demo up to 256 KiB and holds the approved bytes until stopped. The bootstrap must use `/ip4/<IPv4>/tcp/<port>/p2p/<peer>` on a private IPv4 network or loopback. A DHT announcement can disclose stable metadata through other participants. Use an isolated network.
+
+Only the approved client can fetch the snapshot. The checker starts with an empty routing table and needs both discovery and exact bytes within 40 seconds. A read uses existing demo SERVE accounting. Restarting creates no STORE receipt. This mode does not execute workloads or recover tenant secrets.
+
 ## CPU TEE admission policy
 
 Configure the node with `DECENTRALHOST_TEE_POLICY`:
