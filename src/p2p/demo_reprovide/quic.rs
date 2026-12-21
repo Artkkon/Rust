@@ -1,5 +1,6 @@
 //! One direct, opt-in measurement between two pinned existing instances.
 //! No other transports, DHT, relay, hosting RPC, payment or persistence.
+use super::grant::{self, Grant, Policy};
 use super::{
     identity_backup, literal_peer, node_state_directory, Error, NodeIdentity, Reference,
     SealedWorkload, Snapshot, MAX_FILE,
@@ -17,9 +18,14 @@ use libp2p::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{net::Ipv4Addr, path::Path, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-pub(crate) const USAGE: &str = "p2p <port> /ip4/<remote-ip>/udp/<port>/quic-v1/p2p/<remote-peer> demo-quic-serve|demo-quic-check --bind <local-IPv4> --host <host-peer> --client <client-peer> --pin <absolute-path>";
+pub(crate) const USAGE: &str = "p2p <port> /ip4/<remote-ip>/udp/<port>/quic-v1/p2p/<remote-peer> demo-quic-serve|demo-quic-check --bind <local-IPv4> --host <host-peer> --client <client-peer> (--pin <absolute-path> | --workload <id-hex> --issuer <key-hex> [--grant <absolute-host-file>])";
+const SIGNED: StreamProtocol = StreamProtocol::new("/decentral-host/demo-recovery-quic/2.0.0");
 const PROTOCOL: StreamProtocol = StreamProtocol::new("/decentral-host/demo-recovery-quic/1.0.0");
 
 struct Route {
@@ -34,11 +40,16 @@ struct Route {
 
 impl Route {
     fn parse(args: &[String]) -> Result<Self, &'static str> {
-        if args.len() != 11
+        let manual = args.len() == 11 && args[9] == "--pin";
+        let signed = matches!(args.len(), 13 | 15)
+            && args[9] == "--workload"
+            && args[11] == "--issuer"
+            && ((args[2] == "demo-quic-check" && args.len() == 13)
+                || (args[2] == "demo-quic-serve" && args.len() == 15 && args[13] == "--grant"));
+        if !(manual || signed)
             || args[3] != "--bind"
             || args[5] != "--host"
             || args[7] != "--client"
-            || args[9] != "--pin"
         {
             return Err(USAGE);
         }
@@ -101,6 +112,13 @@ impl Route {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Request {
+    Discover {
+        nonce: [u8; 32],
+    },
+    Accept {
+        nonce: [u8; 32],
+        digest: [u8; 32],
+    },
     Read {
         slot: String,
         digest: [u8; 32],
@@ -115,6 +133,7 @@ enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Reply {
+    Offer { signed: Vec<u8>, proof: Vec<u8> },
     Snapshot { json: String, challenge: [u8; 32] },
     Confirmed,
 }
@@ -122,6 +141,9 @@ enum Reply {
 // One transfer per session. A successful write to the QUIC stream alone
 // cannot produce a positive result on either side.
 enum Stage {
+    Negotiating,
+    AwaitingOffer(rr::OutboundRequestId, [u8; 32]),
+    AwaitingAccept([u8; 32]),
     Ready,
     AwaitingAck([u8; 32]),
     SendingConfirmation(rr::InboundRequestId),
@@ -177,16 +199,138 @@ fn reply(
     }
 }
 
+enum Access<'a> {
+    Manual(&'a Reference),
+    Publisher {
+        grant: Grant,
+        dir: PathBuf,
+    },
+    Client {
+        policy: Box<Policy>,
+        dir: PathBuf,
+        accepted: Option<Grant>,
+    },
+}
+impl Access<'_> {
+    fn reference(&self) -> Result<&Reference, Error> {
+        match self {
+            Self::Manual(r) => Ok(r),
+            Self::Publisher { grant, .. }
+            | Self::Client {
+                accepted: Some(grant),
+                ..
+            } => {
+                grant.live(grant::now()?)?;
+                Ok(&grant.reference)
+            }
+            _ => Err("no verified demo authorization".into()),
+        }
+    }
+
+    fn start(
+        &self,
+        rpc: &mut rr::cbor::Behaviour<Request, Reply>,
+        peer: PeerId,
+    ) -> Result<Stage, Error> {
+        match self {
+            Self::Manual(r) => Ok(Stage::AwaitingData(rpc.send_request(
+                &peer,
+                Request::Read {
+                    slot: r.slot.clone(),
+                    digest: r.digest,
+                    discovery: r.discovery,
+                },
+            ))),
+            Self::Client { accepted: None, .. } => {
+                let nonce = rand::random();
+                Ok(Stage::AwaitingOffer(
+                    rpc.send_request(&peer, Request::Discover { nonce }),
+                    nonce,
+                ))
+            }
+            _ => Err("invalid demo client state".into()),
+        }
+    }
+
+    fn accept(&mut self, nonce: [u8; 32], signed: &[u8], proof: &[u8]) -> Result<Request, Error> {
+        let Self::Client {
+            policy,
+            dir,
+            accepted,
+        } = self
+        else {
+            return Err("unexpected demo offer".into());
+        };
+        if accepted.is_some() {
+            return Err("duplicate demo offer".into());
+        }
+        let grant = policy.accept(&nonce, signed, proof, grant::now()?)?;
+        grant.consume(dir, grant::now()?)?;
+        let digest = grant.reference.digest;
+        *accepted = Some(grant);
+        println!("[DEMO QUIC] SIGNED REFERENCE VERIFIED");
+        Ok(Request::Accept { nonce, digest })
+    }
+
+    fn respond(
+        &self,
+        key: &Keypair,
+        stage: &mut Stage,
+        id: rr::InboundRequestId,
+        request: Request,
+        json: &str,
+    ) -> Result<Reply, Error> {
+        let response = match (self, &*stage, request) {
+            (Self::Publisher { grant, .. }, Stage::Negotiating, Request::Discover { nonce }) => {
+                grant.live(grant::now()?)?;
+                let proof = grant.proof(key, &nonce)?;
+                *stage = Stage::AwaitingAccept(nonce);
+                return Ok(Reply::Offer {
+                    signed: grant.wire.clone(),
+                    proof,
+                });
+            }
+            (
+                Self::Publisher { grant, dir },
+                Stage::AwaitingAccept(expected),
+                Request::Accept { nonce, digest },
+            ) if nonce == *expected && digest == grant.reference.digest => {
+                grant.consume(dir, grant::now()?)?;
+                Reply::Snapshot {
+                    json: json.to_owned(),
+                    challenge: rand::random(),
+                }
+            }
+            (Self::Manual(_), _, request)
+            | (Self::Publisher { .. }, Stage::AwaitingAck(_), request) => {
+                reply(stage, request, json, self.reference()?)?
+            }
+            _ => return Err("unexpected demo control message".into()),
+        };
+        *stage = match &response {
+            Reply::Snapshot { challenge, .. } => Stage::AwaitingAck(*challenge),
+            Reply::Confirmed => Stage::SendingConfirmation(id),
+            Reply::Offer { .. } => return Err("unexpected demo offer".into()),
+        };
+        Ok(response)
+    }
+}
+
 async fn exchange(
     key: Keypair,
     route: &Route,
-    reference: &Reference,
+    mut access: Access<'_>,
     snapshot: Option<&Snapshot>,
 ) -> Result<(), Error> {
     if key.public().to_peer_id() != route.local_peer || route.serving != snapshot.is_some() {
         return Err("wrong local demo identity or role".into());
     }
+    let signed = !matches!(access, Access::Manual(_));
+    if signed && route.serving != matches!(access, Access::Publisher { .. }) {
+        return Err("wrong demo control role".into());
+    }
     let json = if let Some(snapshot) = snapshot {
+        let reference = access.reference()?;
         if snapshot.client != route.remote_peer || !reference.matches(&snapshot.workload) {
             return Err("wrong demo snapshot or client".into());
         }
@@ -205,12 +349,12 @@ async fn exchange(
         .set_response_size_maximum((MAX_FILE + 1024) as u64);
     let rpc = rr::cbor::Behaviour::with_codec(
         codec,
-        [(PROTOCOL, support)],
+        [(if signed { SIGNED } else { PROTOCOL }, support)],
         rr::Config::default()
             .with_request_timeout(Duration::from_secs(15))
             .with_max_concurrent_streams(2),
     );
-    let mut swarm = SwarmBuilder::with_existing_identity(key)
+    let mut swarm = SwarmBuilder::with_existing_identity(key.clone())
         .with_tokio()
         .with_quic()
         .with_behaviour(|_| rpc)?
@@ -218,7 +362,11 @@ async fn exchange(
         .build();
     let listener = swarm.listen_on(route.listen.clone())?;
     let mut connection = None;
-    let mut stage = Stage::Ready;
+    let mut stage = if signed {
+        Stage::Negotiating
+    } else {
+        Stage::Ready
+    };
     let mut ready = false;
     let mut drain = None;
     loop {
@@ -269,14 +417,7 @@ async fn exchange(
                 connection = Some(connection_id);
                 println!("[DEMO QUIC] DIRECT AUTHENTICATED");
                 if !route.serving {
-                    stage = Stage::AwaitingData(swarm.behaviour_mut().send_request(
-                        &peer_id,
-                        Request::Read {
-                            slot: reference.slot.clone(),
-                            digest: reference.digest,
-                            discovery: reference.discovery,
-                        },
-                    ));
+                    stage = access.start(swarm.behaviour_mut(), peer_id)?;
                 }
             }
             SwarmEvent::Behaviour(rr::Event::Message {
@@ -293,16 +434,13 @@ async fn exchange(
                         request,
                         channel,
                     } => {
-                        let response = reply(
-                            &stage,
+                        let response = access.respond(
+                            &key,
+                            &mut stage,
+                            request_id,
                             request,
                             json.as_deref().ok_or("unexpected request")?,
-                            reference,
                         )?;
-                        stage = match &response {
-                            Reply::Snapshot { challenge, .. } => Stage::AwaitingAck(*challenge),
-                            Reply::Confirmed => Stage::SendingConfirmation(request_id),
-                        };
                         swarm
                             .behaviour_mut()
                             .send_response(channel, response)
@@ -312,10 +450,18 @@ async fn exchange(
                         request_id,
                         response,
                     } => match (&stage, response) {
+                        (Stage::AwaitingOffer(id, nonce), Reply::Offer { signed, proof })
+                            if *id == request_id =>
+                        {
+                            let read = access.accept(*nonce, &signed, &proof)?;
+                            stage = Stage::AwaitingData(
+                                swarm.behaviour_mut().send_request(&peer, read),
+                            );
+                        }
                         (Stage::AwaitingData(id), Reply::Snapshot { json, challenge })
                             if *id == request_id =>
                         {
-                            let ack = verified_ack(reference, &json, challenge)?;
+                            let ack = verified_ack(access.reference()?, &json, challenge)?;
                             #[cfg(test)]
                             if route.disconnect_before_ack {
                                 return Err("test disconnect after verifying snapshot".into());
@@ -327,7 +473,8 @@ async fn exchange(
                         (Stage::AwaitingConfirmation(id), Reply::Confirmed)
                             if *id == request_id =>
                         {
-                            return Ok(())
+                            access.reference()?;
+                            return Ok(());
                         }
                         _ => return Err("unexpected direct QUIC reply".into()),
                     },
@@ -377,15 +524,39 @@ async fn exchange(
 
 pub(crate) async fn run(args: &[String]) -> Result<(), Error> {
     let route = Route::parse(args)?;
-    let reference = Reference::read(Path::new(&args[10]))?;
+    let root = node_state_directory()?;
+    let dir = root.join(format!("node-{}", args[0]));
+    let manual;
+    let access = if args[9] == "--pin" {
+        manual = Reference::read(Path::new(&args[10]))?;
+        Access::Manual(&manual)
+    } else {
+        let (host, client) = if route.serving {
+            (route.local_peer, route.remote_peer)
+        } else {
+            (route.remote_peer, route.local_peer)
+        };
+        let policy = Policy::new(host, client, &args[10], &args[12])?;
+        if route.serving {
+            let grant = policy.read(Path::new(&args[14]), grant::now()?)?;
+            Access::Publisher { grant, dir }
+        } else {
+            Access::Client {
+                policy: Box::new(policy),
+                dir,
+                accepted: None,
+            }
+        }
+    };
     let identity = NodeIdentity {
-        signing_key: identity_backup::existing(&node_state_directory()?, &args[0])?,
+        signing_key: identity_backup::existing(&root, &args[0])?,
     };
     let key = identity.to_libp2p_keypair()?;
     if key.public().to_peer_id() != route.local_peer {
         return Err("direct demo identity mismatch".into());
     }
     let snapshot = if route.serving {
+        let reference = access.reference()?;
         let s = Snapshot::load(
             Path::new("."),
             &reference.slot,
@@ -400,7 +571,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Error> {
     };
     let mut shutdown = crate::node_shutdown::Signals::install()?;
     tokio::select! {
-        result=tokio::time::timeout(Duration::from_secs(45),exchange(key,&route,&reference,snapshot.as_ref()))=>{
+        result=tokio::time::timeout(Duration::from_secs(45),exchange(key,&route,access,snapshot.as_ref()))=>{
             result.map_err(|_|"direct QUIC timed out")??;
         }
         _=shutdown.wait()=>return Err("interrupted direct demo".into()),
@@ -549,7 +720,51 @@ mod tests {
         loopback(Case::DisconnectBeforeAck).await
     }
 
+    #[tokio::test]
+    async fn signed_discovery_succeeds_without_client_pin_and_burns_grant_on_both_sides() {
+        loopback(Case::Signed).await
+    }
+
+    #[tokio::test]
+    async fn signed_read_has_no_manual_protocol_fallback() {
+        loopback(Case::Downgrade).await
+    }
+
+    #[tokio::test]
+    async fn wrong_publisher_rejected_before_claim_or_read() {
+        loopback(Case::WrongIssuer).await
+    }
+
+    #[test]
+    fn signed_cli_requires_preconfigured_issuer_and_server_only_grant() {
+        let mut a = args(PeerId::random(), PeerId::random(), true, 16101, 16102);
+        let mut c = args(PeerId::random(), PeerId::random(), false, 16101, 16102);
+        for values in [&mut a, &mut c] {
+            values.truncate(9);
+            values.extend([
+                "--workload".into(),
+                "label".into(),
+                "--issuer".into(),
+                "key".into(),
+            ]);
+        }
+        assert!(Route::parse(&a).is_err());
+        assert!(Route::parse(&c).is_ok());
+        a.extend(["--grant".into(), "file".into()]);
+        c.extend(["--grant".into(), "file".into()]);
+        assert!(Route::parse(&a).is_ok());
+        assert!(Route::parse(&c).is_err());
+        a[11] = "--pin".into();
+        assert!(Route::parse(&a).is_err());
+        for len in 0..a.len() {
+            assert!(Route::parse(&a[..len]).is_err());
+        }
+    }
+
     enum Case {
+        Signed,
+        Downgrade,
+        WrongIssuer,
         DisconnectBeforeAck,
         Valid,
         WrongDiscovery,
@@ -581,16 +796,95 @@ mod tests {
         if matches!(case, Case::WrongDiscovery) {
             client_pin.discovery[0] ^= 1;
         }
+        let dirs = crate::owner_file_access::private_test_dir();
+        let host_dir = dirs.path().join("host");
+        let client_dir = dirs.path().join("client");
+        let (publish, receive) =
+            if matches!(case, Case::Signed | Case::WrongIssuer | Case::Downgrade) {
+                use crate::owner_file_access::{init_private_directory, publish_new_private};
+                init_private_directory(&host_dir).unwrap();
+                init_private_directory(&client_dir).unwrap();
+                let issuer = ed25519_dalek::SigningKey::generate(&mut rand_crypto::rng());
+                let name = hex::encode([1; 32]);
+                let mut policy = Policy::new(
+                    host,
+                    client,
+                    &name,
+                    &hex::encode(issuer.verifying_key().to_bytes()),
+                )
+                .unwrap();
+                let at = grant::now().unwrap();
+                let file = dirs.path().join("auth.dhqr");
+                publish_new_private(&file, &policy.issue(&r, &issuer, at).unwrap()).unwrap();
+                let grant = policy.read(&file, at).unwrap();
+                if matches!(case, Case::WrongIssuer) {
+                    let other = ed25519_dalek::SigningKey::generate(&mut rand_crypto::rng());
+                    policy = Policy::new(
+                        host,
+                        client,
+                        &name,
+                        &hex::encode(other.verifying_key().to_bytes()),
+                    )
+                    .unwrap();
+                }
+                let check = if matches!(case, Case::Downgrade) {
+                    Access::Manual(&client_pin)
+                } else {
+                    Access::Client {
+                        policy: Box::new(policy),
+                        dir: client_dir.clone(),
+                        accepted: None,
+                    }
+                };
+                (
+                    Access::Publisher {
+                        grant,
+                        dir: host_dir.clone(),
+                    },
+                    check,
+                )
+            } else {
+                (Access::Manual(&r), Access::Manual(&client_pin))
+            };
         drop((first, second));
         let (sent, verified) = tokio::time::timeout(Duration::from_secs(12), async {
             tokio::join!(
-                exchange(host_key, &server, &r, Some(&snapshot)),
-                exchange(client_key, &checker, &client_pin, None)
+                exchange(host_key, &server, publish, Some(&snapshot)),
+                exchange(client_key, &checker, receive, None)
             )
         })
         .await
         .expect("direct QUIC deadline");
+        let claims = |p: &Path| {
+            std::fs::read_dir(p)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|s| s == "dhqr-used")
+                })
+                .count()
+        };
         match case {
+            Case::Signed => {
+                sent.unwrap();
+                verified.unwrap();
+                assert_eq!((claims(&host_dir), claims(&client_dir)), (1, 1));
+            }
+            Case::WrongIssuer | Case::Downgrade => {
+                if matches!(case, Case::WrongIssuer) {
+                    assert_eq!(
+                        verified.unwrap_err().to_string(),
+                        "invalid demo publisher signature or scope"
+                    );
+                } else {
+                    assert!(verified.is_err());
+                }
+                assert!(sent.is_err());
+                assert_eq!((claims(&host_dir), claims(&client_dir)), (0, 0));
+            }
             Case::DisconnectBeforeAck => {
                 assert_eq!(
                     verified.unwrap_err().to_string(),

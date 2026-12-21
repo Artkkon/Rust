@@ -1,16 +1,32 @@
 //! Disposable synthetic inputs for two independent CLI processes.
 //! No operator-supplied path, no real node state and no listener.
-use super::{save_reference, Error, NodeIdentity, SealedWorkload, WorkloadNamespace};
+use super::{
+    grant, literal_peer, save_reference, Error, NodeIdentity, Reference, SealedWorkload,
+    WorkloadNamespace,
+};
 use crate::owner_file_access::{init_private_directory, publish_new_private};
+use libp2p::PeerId;
 use std::{
     ffi::OsString,
     io::{Read, Write},
 };
 use zeroize::Zeroizing;
 
-const USAGE: &str = "demo-quic-fixture host|client <port>";
+const USAGE: &str = "demo-quic-fixture host|client <port> or demo-quic-fixture publisher <port> --client <peer> --workload <id-hex>";
 
-fn prepare(host: bool, instance: &str) -> Result<(tempfile::TempDir, libp2p::PeerId), Error> {
+enum Role {
+    Host,
+    Client,
+    Publisher { client: PeerId, workload: String },
+}
+
+struct Prepared {
+    tmp: tempfile::TempDir,
+    peer: PeerId,
+    publisher: Option<String>,
+}
+
+fn prepare(role: Role, instance: &str) -> Result<Prepared, Error> {
     let port: u16 = instance.parse().map_err(|_| USAGE)?;
     if port < 1024 || port.to_string() != instance {
         return Err(USAGE.into());
@@ -25,7 +41,8 @@ fn prepare(host: bool, instance: &str) -> Result<(tempfile::TempDir, libp2p::Pee
     let identity =
         NodeIdentity::load_or_generate_in_state_directory(instance, &root.join("unused"), &state)?;
     let peer = identity.to_libp2p_keypair()?.public().to_peer_id();
-    if host {
+    let mut publisher = None;
+    if !matches!(role, Role::Client) {
         let key = Zeroizing::new(rand::random::<[u8; 32]>());
         let w = SealedWorkload::seal_for_tenant(&key, b"synthetic-quic", &vec![7u8; 65536], 256)?;
         let file = root.join(SealedWorkload::stored_path(
@@ -34,23 +51,60 @@ fn prepare(host: bool, instance: &str) -> Result<(tempfile::TempDir, libp2p::Pee
         )?);
         init_private_directory(&root.join("vault_slots"))?;
         init_private_directory(&root.join("vault_slots/demo"))?;
-        save_reference(&root.join("approved.pin"), &w)?;
+        if let Role::Publisher { client, workload } = role {
+            // The test sender authorizes its own synthetic input only. Never
+            // expose a signing API for arbitrary files or use the node key.
+            let signer = ed25519_dalek::SigningKey::generate(&mut rand_crypto::rng());
+            let public = hex::encode(signer.verifying_key().to_bytes());
+            let policy = grant::Policy::new(peer, client, &workload, &public)?;
+            let signed = policy.issue(&Reference::from_workload(&w)?, &signer, grant::now()?)?;
+            publish_new_private(&root.join("read.dhqr"), &signed)?;
+            publisher = Some(public);
+        } else {
+            save_reference(&root.join("approved.pin"), &w)?;
+        }
         publish_new_private(&file, &serde_json::to_vec(&w)?)?;
     }
-    Ok((tmp, peer))
+    Ok(Prepared {
+        tmp,
+        peer,
+        publisher,
+    })
 }
 
 pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
-    let host = match args.next().as_deref().and_then(|v| v.to_str()) {
-        Some("host") => true,
-        Some("client") => false,
+    let mut next = || args.next().and_then(|s| s.into_string().ok()).ok_or(USAGE);
+    let name = next()?;
+    let instance = next()?;
+    let role = match name.as_str() {
+        "host" => Role::Host,
+        "client" => Role::Client,
+        "publisher" => {
+            if next()? != "--client" {
+                return Err(USAGE.into());
+            }
+            let client = literal_peer(&next()?).map_err(|_| USAGE)?;
+            if next()? != "--workload" {
+                return Err(USAGE.into());
+            }
+            Role::Publisher {
+                client,
+                workload: next()?,
+            }
+        }
         _ => return Err(USAGE.into()),
     };
-    let instance = args.next().ok_or(USAGE)?;
     if args.next().is_some() {
         return Err(USAGE.into());
     }
-    let (tmp, peer) = prepare(host, instance.to_str().ok_or(USAGE)?)?;
+    let Prepared {
+        tmp,
+        peer,
+        publisher,
+    } = prepare(role, &instance)?;
+    if let Some(public) = publisher {
+        println!("PUBLISHER {public}");
+    }
     println!(
         "FIXTURE {} {}",
         peer,
@@ -72,13 +126,48 @@ mod tests {
     #[test]
     fn rejects_invalid_instances_before_creating_state() {
         for value in ["0", "443", "123456", "01111", "../node"] {
-            assert!(prepare(false, value).is_err());
+            assert!(prepare(Role::Client, value).is_err());
         }
     }
     #[test]
+    fn publisher_signs_only_the_synthetic_copy_and_does_not_create_a_manual_pin() {
+        let client = prepare(Role::Client, "49326").unwrap();
+        let name = hex::encode([9; 32]);
+        let host = prepare(
+            Role::Publisher {
+                client: client.peer,
+                workload: name.clone(),
+            },
+            "49325",
+        )
+        .unwrap();
+        let root = host.tmp.path().join("lab");
+        assert!(!root.join("approved.pin").exists());
+        assert!(!client.tmp.path().join("lab/approved.pin").exists());
+        let policy = grant::Policy::new(
+            host.peer,
+            client.peer,
+            &name,
+            host.publisher.as_ref().unwrap(),
+        )
+        .unwrap();
+        let auth = policy
+            .read(&root.join("read.dhqr"), grant::now().unwrap())
+            .unwrap();
+        let r = &auth.reference;
+        super::super::Snapshot::load(&root, &r.slot, r.digest, Some(r.discovery), client.peer)
+            .unwrap();
+    }
+    #[test]
     fn two_disposable_instances_share_only_the_sender_reference() {
-        let (h, host) = prepare(true, "49325").unwrap();
-        let (c, client) = prepare(false, "49325").unwrap();
+        let Prepared {
+            tmp: h, peer: host, ..
+        } = prepare(Role::Host, "49325").unwrap();
+        let Prepared {
+            tmp: c,
+            peer: client,
+            ..
+        } = prepare(Role::Client, "49325").unwrap();
         assert_ne!(host, client);
         let root = h.path().join("lab");
         let pin = super::super::Reference::read(&root.join("approved.pin")).unwrap();
