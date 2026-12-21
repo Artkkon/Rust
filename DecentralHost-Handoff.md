@@ -953,3 +953,7 @@ Scope: two local synthetic-state checks on physical Windows, not a crash at the 
 ### Additional Iron offline corruption check
 
 Same baseline 3e5fa3fbe4cbf6dd46c9f8de385b6441f6ab6ab5 and existing offline-built binary. Copied the synthetic two-record fixture to a separate directory; flipped one byte at offset 100 in op-2.bin. Offline published-state inspection returned REJECT RECORD2_CONTENT, LAB_EXIT=87, CORRUPT_UNCHANGED_PASS; all file names, lengths and SHA-256 unchanged across rejection. Controller completed. This is a local synthetic corruption regression, not a new WAN or crash-boundary test. No production changes. Fixtures retained. Qwen not used. Next physical B commit-before-ACK scenario remains unimplemented.
+
+### Additional Iron record binding mutation
+
+Separate synthetic fixture copy, same existing binary. Replaced bytes at offsets 6 through 37 in op-2.bin; offline inspection returned REJECT RECORD2_CONTENT, LAB_EXIT=87, PEER_MISMATCH_UNCHANGED_PASS. File names, lengths and SHA-256 remained unchanged across rejection. This proves rejection of the mutated record, not independently verified peer authentication or a WAN test. No production changes.
