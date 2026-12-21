@@ -1,0 +1,10 @@
+# Physical QUIC to Circuit Relay v2 fallback lab
+
+Standalone synthetic experiment. Build with `cargo build --locked --offline` in this directory. Use three authorized machines with disposable identities and a trusted bootstrap. No workload files or production configuration are needed.
+
+1. Set DH_BIND to the local IPv4 and DH_PORT to a distinct unprivileged UDP port on each machine. Run `python3 stun_mesh.py` or `py -3 stun_mesh.py` without optimization. This queries Cloudflare STUN. Use its output as DH_WAN and the local /ip4/IP/udp/PORT/quic-v1 address as DH_LISTEN. The probe closes before QUIC binds. Validate candidates before use.
+2. Follow the Ryzen hub setup and atomic pin exchange in [the mesh README](../wan-quic-lab/README.md#three-node-mesh-example), using dh-relay-lab instead of the mesh example. Set DH_HUB=Ryzen explicitly on all hosts. Use a fresh DH_PINS path per process. Start all three within the 180 s deadline. Share only the public bootstrap pins and endpoints over the authenticated management channel.
+3. After discovery each leaf attempts direct QUIC. Only a handshake timeout on the discovered edge triggers fallback. Iron reserves on Ryzen. Ubuntu waits four seconds then dials the pinned circuit. The expected topology requires this timeout. Direct success aborts this particular test. Other errors fail closed. The timeout check depends on the locked transport error text.
+4. Require server reservation and circuit events, both leaf timeout and RELAY_AUTHENTICATED events, matching payload and ACK events for both peers on every node, and three LOCAL_PASS results with exit 0. Remove pin files after exit. A server pass alone cannot confirm end-to-end delivery.
+
+The two QUIC links carry one circuit with Noise and Yamux. The relay accepts at most one reservation and one circuit with a 512 KiB byte budget. Run only on a controlled fixture. The trusted hub supplies leaf identities and self-reported candidates. The experiment does not establish independent directory trust, hostile-peer resilience, retry deduplication, alternate relay recovery or production integration.
