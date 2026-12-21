@@ -270,15 +270,19 @@ Count the pair only when both exit successfully, the client prints `DIRECT VERIF
 
 The v2 experiment negotiates one authorized read between two explicitly approved Ed25519 peers. Build both ends from the same revision with `cargo build --locked --offline --bin rust --features demo-quic-fixture`. The `demo-quic` feature supports the wire protocol on its own. Only the fixture can issue a test grant for a newly generated synthetic snapshot. It uses a dedicated ephemeral publisher key and never imports a tenant key.
 
+After building, run `node --test tools/demo_quic_pair.test.cjs` to check the synchronized loopback exchange and expired-window refusal. Set `DH_TEST_BIN` to override the default debug executable.
+
 For a reproducible pair, use Node.js 24 and a trusted coordinator. Pick a fresh, random, nonzero 32-byte workload identifier encoded as 64 lowercase hex characters. Keep all pairing records private. Start the client first.
 
 ```text
-node tools/demo_quic_pair.cjs <absolute-rust-executable> <client-local-ip> wan <workload-hex> client --check-replay
-node tools/demo_quic_pair.cjs <absolute-rust-executable> <host-local-ip> wan <workload-hex> publisher <approved-client-peer> --check-replay
+node tools/demo_quic_pair.cjs <absolute-rust-executable> auto wan <workload-hex> client --check-replay
+node tools/demo_quic_pair.cjs <absolute-rust-executable> auto wan <workload-hex> publisher <approved-client-peer> --check-replay
 ```
 
 - The coordinator approves the client PeerId from its local `PAIR` record before launching the publisher. Send each process the other approved JSON record on stdin, without the `PAIR ` prefix, within 75 seconds. Use an authenticated control channel. The publisher public key must come from an independently trusted source. In the physical lab the coordinator identifies the authorized fixture process through Desktop Commander. Never take the key from an untrusted peer or a directory entry.
-- Use `loopback` and 127.0.0.1 for two local processes, or `lan` and the two private IPv4 addresses for a routed private network. Only `wan` contacts Cloudflare STUN on UDP 3478. A public mapping may change when the helper releases the socket for DH. No relay fallback is attempted.
+- Use `loopback` and 127.0.0.1 for two local processes, or `lan` and the two private IPv4 addresses for a routed private network. Only `wan` contacts Cloudflare STUN on UDP 3478. Use `auto` for the system route or specify a private local IPv4. For simultaneous dialing the trusted coordinator may add the same integer `startAtMs` (Unix milliseconds, up to 30 seconds ahead, within both pairing windows) to both incoming records. Synchronize clocks first.
+- The Rust command `demo-quic-candidate auto` (feature `demo-quic`) prints a private control record with local IPv4, local port, mapped IPv4 and mapped port. It holds the UDP port, checks the mapping periodically and checks again on stdin byte `R`. The driver requires exit 0 before starting QUIC. EOF cancels, and reservations expire after 95 seconds. Do not log the record.
+- STUN supplies a candidate only. The mapping may change on socket rebind or differ for the peer. No relay fallback is attempted. `DIRECT_UNCONFIRMED` means the session failed before authenticated QUIC was observed.
 - The coordinator exchanges only bootstrap metadata. The host keeps `read.dhqr` locally. The client starts without a reference file. The signed reference, encrypted snapshot and ACK travel over DH. No GitHub service participates in this exchange.
 - Expect authenticated sessions, `SIGNED REFERENCE VERIFIED` and `DIRECT VERIFIED encrypted snapshot` on the client, `DIRECT ACK RECEIVED` on the host and both first exits 0. With `--check-replay`, two fresh CLI processes must authenticate again, reject the same grant, report both replay exits 1 and print `REPLAY_REJECTED_WITH_MARKER` on the client. Require two final `CLEAN` events and successful helper exits. A timeout is inconclusive.
 
