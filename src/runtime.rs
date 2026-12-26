@@ -11,8 +11,8 @@ struct SandboxState {
 // alone cannot prevent a host allocation during instantiation.
 const SANDBOX_MAX_INSTANCES: usize = 1;
 const SANDBOX_MAX_MEMORIES: usize = 1;
-const SANDBOX_MAX_TABLES: usize = 1;
-const SANDBOX_MAX_TABLE_ELEMENTS: usize = 65_536;
+pub(crate) const SANDBOX_MAX_TABLES: usize = 1;
+pub(crate) const SANDBOX_MAX_TABLE_ELEMENTS: usize = 65_536;
 
 pub fn build_demo_wasm_app() -> Vec<u8> {
     const PREFIX: &str = "DecentralHost Wasm Microservice (Sandbox OK) | Route: ";
@@ -223,6 +223,40 @@ mod tests {
             error.contains("resource") || error.contains("table"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn sandbox_rejects_a_second_memory_even_if_each_fits() {
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1)
+            (memory 1)
+            (func (export "handle_http") (param i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        let error = execute_workload_in_sandbox(&wasm, "/", 1).unwrap_err();
+        assert!(error.contains("instantiation"), "{error}");
+    }
+
+    #[test]
+    fn sandbox_allows_the_boundary_but_refuses_growth_past_it() {
+        // Wasm returns -1 on failed growth. Trap if growth succeeded instead.
+        let wasm = wat::parse_str(&format!(
+            r#"(module
+            (memory (export "memory") 16)
+            (table {} funcref)
+            (func (export "handle_http") (param i32) (result i64)
+                (if (i32.ne (table.grow (ref.null func) (i32.const 1)) (i32.const -1))
+                    (then unreachable))
+                (if (i32.ne (memory.grow (i32.const 1)) (i32.const -1))
+                    (then unreachable))
+                i64.const 0))"#,
+            SANDBOX_MAX_TABLE_ELEMENTS
+        ))
+        .unwrap();
+        assert!(execute_workload_in_sandbox(&wasm, "/", 1)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

@@ -162,6 +162,23 @@ const HTTP: &str = r#"(module
     (func $trap unreachable) (start $trap))"#;
 
 #[test]
+fn static_review_checks_all_declared_tables_without_starting_the_guest() {
+    let dir = package_dir();
+    let check = |tables: &str| {
+        let wasm =
+            wat::parse_str(HTTP.replacen("(module", &format!("(module {tables}"), 1)).unwrap();
+        std::fs::write(dir.path().join("app.wasm"), wasm).unwrap();
+        check_wasm(dir.path())
+    };
+    assert!(check("(table 65536 funcref)").status.success());
+    assert_rejected(check("(table 65537 funcref)"), "Initial WASM table");
+    assert_rejected(
+        check("(table 1 funcref) (table 1 funcref)"),
+        "Too many WASM tables",
+    );
+}
+
+#[test]
 fn pins_cover_both_exact_files_and_do_not_bypass_validation() {
     use sha2::{Digest, Sha256};
     let temp = package_dir();

@@ -201,6 +201,16 @@ fn check_http_module(bytes: &[u8], memory_mb: u32) -> Result<(), String> {
     {
         return Err("HTTP modules must have no imports".into());
     }
+    // Include unexported tables too. A larger declared maximum is fine,
+    // the store limiter enforces growth once the workload is running.
+    if types.table_count() as usize > crate::runtime::SANDBOX_MAX_TABLES {
+        return Err("Too many WASM tables for the HTTP sandbox".into());
+    }
+    for i in 0..types.table_count() {
+        if types.table_at(i).initial > crate::runtime::SANDBOX_MAX_TABLE_ELEMENTS as u64 {
+            return Err("Initial WASM table exceeds the HTTP sandbox limit".into());
+        }
+    }
     let mut memory = false;
     let mut handler = false;
     for (name, export) in types.core_exports().ok_or("Expected a core module")? {
