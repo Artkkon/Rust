@@ -152,9 +152,20 @@ pub(super) fn lock_parent(path: &Path) -> Result<LockedPath, &'static str> {
     let (mut current, mut names) = checked_absolute(path)?;
     let leaf = names.pop().ok_or("owner vault path needs a final name")?;
     let mut directories = vec![lock_directory(&current)?];
-    for component in names {
+    let last = names.len().saturating_sub(1);
+    for (index, component) in names.into_iter().enumerate() {
         let parent = directories.last().ok_or("missing checked parent")?;
-        let child = relative_file(parent, &component, RelativeMode::DirectoryOpen)?;
+        // Ancestors only need traversal. The immediate parent of the leaf is
+        // also the object relative to which private files/directories are
+        // created, so its handle needs FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY.
+        // Requesting those rights on every ancestor would deny access through
+        // directories that are intentionally read-only (for example C:\Users).
+        let mode = if index == last {
+            RelativeMode::DirectoryOpenParent
+        } else {
+            RelativeMode::DirectoryOpen
+        };
+        let child = relative_file(parent, &component, mode)?;
         crate::private_file_windows::verify_ancestor_handle(&child)?;
         current.push(component);
         directories.push(child);
@@ -217,6 +228,7 @@ unsafe extern "system" {
 
 enum RelativeMode {
     DirectoryOpen,
+    DirectoryOpenParent,
     DirectoryCreate,
     FileRead,
     FileLock,
@@ -240,6 +252,14 @@ fn relative_file(parent: &File, leaf: &OsStr, mode: RelativeMode) -> Result<File
     let (directory, create, access, sharing) = match mode {
         // FILE_LIST_DIRECTORY | FILE_TRAVERSE | READ_ATTRIBUTES | READ_CONTROL.
         RelativeMode::DirectoryOpen => (true, false, 0x1 | 0x20 | 0x80 | 0x0002_0000, 0x1 | 0x2),
+        // The same traversal rights plus FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
+        // for the immediate parent of the object being created.
+        RelativeMode::DirectoryOpenParent => (
+            true,
+            false,
+            0x1 | 0x20 | 0x80 | 0x0002_0000 | 0x2 | 0x4,
+            0x1 | 0x2,
+        ),
         RelativeMode::DirectoryCreate => (true, true, 0x1 | 0x20 | 0x80 | 0x0002_0000, 0x1 | 0x2),
         RelativeMode::FileRead => (false, false, 0x8000_0000 | 0x0002_0000, 0x1),
         // GENERIC_READ | GENERIC_WRITE | READ_CONTROL, allow competing lock
@@ -296,6 +316,10 @@ fn relative_file(parent: &File, leaf: &OsStr, mode: RelativeMode) -> Result<File
         )
     };
     if result < 0 || handle.is_null() || handle as isize == -1 {
+        #[cfg(test)]
+        eprintln!(
+            "NtCreateFile failed: status={result:#x}, leaf={leaf:?}, access={access:#x}, share={sharing:#x}"
+        );
         return Err("cannot open or create directory-relative Windows vault object");
     }
     // SAFETY: successful NtCreateFile returned an owned file handle.
