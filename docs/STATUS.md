@@ -29,7 +29,7 @@ Statuses:
 | Consensus / ABCI / validator work | Experimental laboratory | Checkpoint, preview, and execution experiments are compiled and tested separately; no production financial or membership consensus is enabled. |
 | QUIC, relay, and signed WAN sessions | Experimental, feature-gated | Require `demo-quic` / `demo-quic-fixture`; explicit demo/lab commands only. Not part of the default node listener, Desktop control plane, or production admission. |
 | Desktop tenant features | Preview / planned | Manifest drafting, readiness display, and local previews are partial. Full tenant deployment, payments, replica management, and role isolation are not complete. |
-| GitHub Actions | Partially verified | CI covers default features, `demo-quic-fixture` tests, `demo-quic` checks, and all JS syntax. The last public run before this branch had a failing Windows core-test step; authenticated logs are required to inspect it. Run results, not this table, are authoritative. |
+| GitHub Actions | Partially verified | CI covers default features, `demo-quic-fixture` tests, `demo-quic` checks, and all JS syntax. The last public run before this branch had a failing Windows core-test step. This branch fixes a missing `FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY` right on the checked Windows parent handle and adds test diagnostics; a new CI run is required to confirm it. Run results, not this table, are authoritative. |
 | License | Absent | No license file. Redistribution rights are not granted by default. |
 
 ## Important non-claims

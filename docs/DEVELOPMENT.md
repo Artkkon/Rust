@@ -100,10 +100,14 @@ explicit reason in the test itself, not silently removed from CI.
 
 The public history before branch `fix/review-followups` shows the Windows “Run core tests”
 step failing for many commits while the Linux job succeeds. GitHub requires authenticated
-access to download Actions logs, so the exact failing test could not be identified from
-this environment. The new workflow keeps the failure visible, runs all test binaries with
-`--no-fail-fast`, and expands coverage; maintainers should inspect the first new run and
-fix the concrete Windows failure rather than marking the job non-blocking.
+access to download Actions logs, so the exact failing test could not be confirmed from
+the historical logs. Diagnostic runs on this branch found one concrete Windows problem:
+creation relative to the checked parent handle requested only traversal rights, not
+`FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY`, and failed with `STATUS_ACCESS_DENIED`. Commit
+`b451f5d` opens only the immediate parent with those extra rights; a fresh CI run is still
+required to confirm the fix on a normal Windows account. The new workflow keeps the
+failure visible, runs all test binaries with `--no-fail-fast`, and expands coverage;
+maintainers should not mark the job non-blocking.
 
 ## Working with secrets and test data
 
