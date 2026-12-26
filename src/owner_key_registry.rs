@@ -36,12 +36,19 @@ impl KeyCheckpoint {
         envelope_hash: [u8; 32],
         previous_hash: [u8; 32],
     ) -> Result<Self, &'static str> {
-        if !(1..=MAX_EPOCH).contains(&epoch) || envelope_hash == [0; 32]
+        if !(1..=MAX_EPOCH).contains(&epoch)
+            || envelope_hash == [0; 32]
             || (epoch == 1) != (previous_hash == [0; 32])
         {
             return Err("invalid key checkpoint epoch or hash");
         }
-        Ok(Self { fingerprint, workload_id, epoch, envelope_hash, previous_hash })
+        Ok(Self {
+            fingerprint,
+            workload_id,
+            epoch,
+            envelope_hash,
+            previous_hash,
+        })
     }
 
     // Constructs a proposed successor, never an activation.
@@ -49,8 +56,17 @@ impl KeyCheckpoint {
         if envelope_hash == self.envelope_hash {
             return Err("successor must reference a new envelope");
         }
-        let epoch = self.epoch.checked_add(1).ok_or("key checkpoint epoch exhausted")?;
-        Self::checked(self.fingerprint, self.workload_id, epoch, envelope_hash, self.hash())
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or("key checkpoint epoch exhausted")?;
+        Self::checked(
+            self.fingerprint,
+            self.workload_id,
+            epoch,
+            envelope_hash,
+            self.hash(),
+        )
     }
 
     pub(super) fn to_bytes(&self) -> [u8; LEN] {
@@ -87,8 +103,12 @@ impl KeyCheckpoint {
     }
 
     pub(super) fn decision_path(&self, root: &Path) -> PathBuf {
-        root.join(format!("{}-{}-{:08x}.dhrd",
-            hex::encode(self.fingerprint), hex::encode(self.workload_id.as_bytes()), self.epoch))
+        root.join(format!(
+            "{}-{}-{:08x}.dhrd",
+            hex::encode(self.fingerprint),
+            hex::encode(self.workload_id.as_bytes()),
+            self.epoch
+        ))
     }
 
     pub(super) fn envelope_hash(&self) -> &[u8; 32] {
@@ -96,8 +116,12 @@ impl KeyCheckpoint {
     }
 
     fn path(root: &Path, fingerprint: &[u8; 16], workload_id: WorkloadId, epoch: u32) -> PathBuf {
-        root.join(format!("{}-{}-{:08x}.dhkr",
-            hex::encode(fingerprint), hex::encode(workload_id.as_bytes()), epoch))
+        root.join(format!(
+            "{}-{}-{:08x}.dhkr",
+            hex::encode(fingerprint),
+            hex::encode(workload_id.as_bytes()),
+            epoch
+        ))
     }
 
     /// The caller must have authenticated the pinned envelope before this
@@ -116,14 +140,18 @@ impl KeyCheckpoint {
     /// Idempotent initial enrollment/retry. Only the exact authenticated
     /// checkpoint may already exist; do not repair or replace bad records.
     pub(super) fn ensure_initial(&self, root: &Path) -> Result<(), &'static str> {
-        if self.epoch != 1 { return Err("only initial key registration is enabled"); }
+        if self.epoch != 1 {
+            return Err("only initial key registration is enabled");
+        }
         let path = Self::path(root, &self.fingerprint, self.workload_id, 1);
         match std::fs::symlink_metadata(&path) {
             Ok(_) => {
                 Self::load_pinned(root, &self.fingerprint, self.workload_id, 1, &self.hash())?;
                 Ok(())
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.publish_initial(root),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.publish_initial(root)
+            }
             Err(_) => Err("cannot inspect initial checkpoint"),
         }
     }
@@ -133,8 +161,11 @@ impl KeyCheckpoint {
     /// hash and epoch, and every canonical record must form one chain.
     /// No API here advances the journal or activates a prepared rotation.
     pub(super) fn require_current(
-        root: &Path, fingerprint: &[u8;16], workload_id: WorkloadId,
-        epoch: u32, hash: &[u8;32],
+        root: &Path,
+        fingerprint: &[u8; 16],
+        workload_id: WorkloadId,
+        epoch: u32,
+        hash: &[u8; 32],
     ) -> Result<Self, &'static str> {
         let checkpoint = Self::load_pinned(root, fingerprint, workload_id, epoch, hash)?;
         let head = Self::journal_head(root, fingerprint, workload_id)?
@@ -145,41 +176,71 @@ impl KeyCheckpoint {
         Ok(checkpoint)
     }
 
-    fn journal_head(root: &Path, fingerprint: &[u8;16], workload_id: WorkloadId)
-        -> Result<Option<Self>, &'static str> {
+    fn journal_head(
+        root: &Path,
+        fingerprint: &[u8; 16],
+        workload_id: WorkloadId,
+    ) -> Result<Option<Self>, &'static str> {
         const MAX_DIRECTORY_ENTRIES: usize = 65_536;
         const MAX_CHAIN_ENTRIES: usize = 4096;
         let _guard = crate::owner_file_access::check_private_parent(&root.join("freshness-probe"))?;
-        let prefix = format!("{}-{}-", hex::encode(fingerprint), hex::encode(workload_id.as_bytes()));
+        let prefix = format!(
+            "{}-{}-",
+            hex::encode(fingerprint),
+            hex::encode(workload_id.as_bytes())
+        );
         let mut epochs = Vec::new();
         // The private directory and same-account boundary are trusted.
         // Bound both enumeration and per-workload work; reject rather than
         // silently truncate a journal or skip a malformed scoped entry.
-        for (index, item) in std::fs::read_dir(root).map_err(|_| "cannot enumerate freshness journal")?.enumerate() {
-            if index >= MAX_DIRECTORY_ENTRIES { return Err("freshness directory exceeds entry limit"); }
+        for (index, item) in std::fs::read_dir(root)
+            .map_err(|_| "cannot enumerate freshness journal")?
+            .enumerate()
+        {
+            if index >= MAX_DIRECTORY_ENTRIES {
+                return Err("freshness directory exceeds entry limit");
+            }
             let item = item.map_err(|_| "cannot inspect freshness entry")?;
             let name = item.file_name();
-            let Some(name) = name.to_str() else { return Err("invalid freshness filename"); };
-            let Some(suffix) = name.strip_prefix(&prefix) else { continue; };
-            let digits = suffix.strip_suffix(".dhkr").ok_or("invalid scoped freshness filename")?;
-            if digits.len() != 8 { return Err("invalid scoped freshness epoch"); }
-            let epoch = u32::from_str_radix(digits,16).map_err(|_| "invalid scoped freshness epoch")?;
+            let Some(name) = name.to_str() else {
+                return Err("invalid freshness filename");
+            };
+            let Some(suffix) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let digits = suffix
+                .strip_suffix(".dhkr")
+                .ok_or("invalid scoped freshness filename")?;
+            if digits.len() != 8 {
+                return Err("invalid scoped freshness epoch");
+            }
+            let epoch =
+                u32::from_str_radix(digits, 16).map_err(|_| "invalid scoped freshness epoch")?;
             if !(1..=MAX_EPOCH).contains(&epoch) || digits != format!("{epoch:08x}") {
                 return Err("noncanonical scoped freshness epoch");
             }
-            if epochs.len() >= MAX_CHAIN_ENTRIES { return Err("freshness chain exceeds entry limit"); }
+            if epochs.len() >= MAX_CHAIN_ENTRIES {
+                return Err("freshness chain exceeds entry limit");
+            }
             epochs.push(epoch);
         }
         epochs.sort_unstable();
         let mut previous: Option<Self> = None;
         for (index, epoch) in epochs.into_iter().enumerate() {
-            if epoch != index as u32 + 1 { return Err("freshness journal has a gap or duplicate epoch"); }
+            if epoch != index as u32 + 1 {
+                return Err("freshness journal has a gap or duplicate epoch");
+            }
             let path = Self::path(root, fingerprint, workload_id, epoch);
-            let mut bytes = Vec::with_capacity(LEN+1);
-            crate::owner_file_access::open_regular(&path,true)?.take((LEN+1) as u64)
-                .read_to_end(&mut bytes).map_err(|_| "cannot read freshness checkpoint")?;
+            let mut bytes = Vec::with_capacity(LEN + 1);
+            crate::owner_file_access::open_regular(&path, true)?
+                .take((LEN + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "cannot read freshness checkpoint")?;
             let current = Self::from_bytes(&bytes)?;
-            if &current.fingerprint != fingerprint || current.workload_id != workload_id || current.epoch != epoch {
+            if &current.fingerprint != fingerprint
+                || current.workload_id != workload_id
+                || current.epoch != epoch
+            {
                 return Err("freshness checkpoint scope mismatch");
             }
             if let Some(old) = previous {
@@ -193,13 +254,23 @@ impl KeyCheckpoint {
     }
 
     pub(super) fn enroll_freshness(&self, root: &Path) -> Result<(), &'static str> {
-        if self.epoch != 1 { return Err("only initial freshness enrollment is enabled"); }
-        if let Some(head) = Self::journal_head(root,&self.fingerprint,self.workload_id)? {
-            if head != *self { return Err("freshness journal already contains a different current checkpoint"); }
+        if self.epoch != 1 {
+            return Err("only initial freshness enrollment is enabled");
+        }
+        if let Some(head) = Self::journal_head(root, &self.fingerprint, self.workload_id)? {
+            if head != *self {
+                return Err("freshness journal already contains a different current checkpoint");
+            }
             return Ok(());
         }
         self.ensure_initial(root)?;
-        Self::require_current(root,&self.fingerprint,self.workload_id,self.epoch,&self.hash())?;
+        Self::require_current(
+            root,
+            &self.fingerprint,
+            self.workload_id,
+            self.epoch,
+            &self.hash(),
+        )?;
         Ok(())
     }
 
@@ -216,14 +287,17 @@ impl KeyCheckpoint {
         let path = Self::path(root, fingerprint, workload_id, epoch);
         let file = crate::owner_file_access::open_regular(&path, true)?;
         let mut bytes = Vec::with_capacity(LEN + 1);
-        file.take((LEN + 1) as u64).read_to_end(&mut bytes)
+        file.take((LEN + 1) as u64)
+            .read_to_end(&mut bytes)
             .map_err(|_| "cannot read key checkpoint")?;
         if bytes.len() != LEN || blake3::hash(&bytes).as_bytes() != expected_hash {
             return Err("key checkpoint does not match the independently trusted hash");
         }
         let checkpoint = Self::from_bytes(&bytes)?;
         if &checkpoint.fingerprint != fingerprint
-            || checkpoint.workload_id != workload_id || checkpoint.epoch != epoch {
+            || checkpoint.workload_id != workload_id
+            || checkpoint.epoch != epoch
+        {
             return Err("key checkpoint context mismatch");
         }
         Ok(checkpoint)
@@ -242,20 +316,61 @@ mod tests {
     fn separate_freshness_journal_rejects_stale_valid_pins_and_gaps() {
         let dir = crate::owner_file_access::private_test_dir();
         let first = initial();
-        assert!(KeyCheckpoint::require_current(dir.path(),&first.fingerprint,first.workload_id,1,&first.hash()).is_err());
+        assert!(KeyCheckpoint::require_current(
+            dir.path(),
+            &first.fingerprint,
+            first.workload_id,
+            1,
+            &first.hash()
+        )
+        .is_err());
         first.enroll_freshness(dir.path()).unwrap();
         first.enroll_freshness(dir.path()).unwrap();
-        assert!(KeyCheckpoint::require_current(dir.path(),&first.fingerprint,first.workload_id,1,&first.hash()).is_ok());
+        assert!(KeyCheckpoint::require_current(
+            dir.path(),
+            &first.fingerprint,
+            first.workload_id,
+            1,
+            &first.hash()
+        )
+        .is_ok());
         // Simulate a later committed checkpoint. Production activation
         // remains disabled; a preparation alone cannot publish this record.
-        let second = first.successor([5;32]).unwrap();
-        let path = KeyCheckpoint::path(dir.path(),&first.fingerprint,first.workload_id,2);
-        crate::owner_file_access::publish_new_private(&path,&second.to_bytes()).unwrap();
-        assert!(KeyCheckpoint::require_current(dir.path(),&first.fingerprint,first.workload_id,1,&first.hash()).is_err());
+        let second = first.successor([5; 32]).unwrap();
+        let path = KeyCheckpoint::path(dir.path(), &first.fingerprint, first.workload_id, 2);
+        crate::owner_file_access::publish_new_private(&path, &second.to_bytes()).unwrap();
+        assert!(KeyCheckpoint::require_current(
+            dir.path(),
+            &first.fingerprint,
+            first.workload_id,
+            1,
+            &first.hash()
+        )
+        .is_err());
         assert!(first.enroll_freshness(dir.path()).is_err());
-        assert!(KeyCheckpoint::require_current(dir.path(),&first.fingerprint,first.workload_id,2,&second.hash()).is_ok());
-        std::fs::remove_file(KeyCheckpoint::path(dir.path(),&first.fingerprint,first.workload_id,1)).unwrap();
-        assert!(KeyCheckpoint::require_current(dir.path(),&first.fingerprint,first.workload_id,2,&second.hash()).is_err());
+        assert!(KeyCheckpoint::require_current(
+            dir.path(),
+            &first.fingerprint,
+            first.workload_id,
+            2,
+            &second.hash()
+        )
+        .is_ok());
+        std::fs::remove_file(KeyCheckpoint::path(
+            dir.path(),
+            &first.fingerprint,
+            first.workload_id,
+            1,
+        ))
+        .unwrap();
+        assert!(KeyCheckpoint::require_current(
+            dir.path(),
+            &first.fingerprint,
+            first.workload_id,
+            2,
+            &second.hash()
+        )
+        .is_err());
         assert!(first.enroll_freshness(dir.path()).is_err());
     }
 
@@ -265,12 +380,20 @@ mod tests {
         let first = initial();
         first.ensure_initial(dir.path()).unwrap();
         first.ensure_initial(dir.path()).unwrap();
-        let alternate = KeyCheckpoint::initial(first.fingerprint,first.workload_id,[9;32]).unwrap();
+        let alternate =
+            KeyCheckpoint::initial(first.fingerprint, first.workload_id, [9; 32]).unwrap();
         assert!(alternate.ensure_initial(dir.path()).is_err());
-        let next = alternate.successor([5;32]).unwrap();
-        let path = KeyCheckpoint::path(dir.path(),&first.fingerprint,first.workload_id,2);
-        crate::owner_file_access::publish_new_private(&path,&next.to_bytes()).unwrap();
-        assert!(KeyCheckpoint::require_current(dir.path(),&first.fingerprint,first.workload_id,2,&next.hash()).is_err());
+        let next = alternate.successor([5; 32]).unwrap();
+        let path = KeyCheckpoint::path(dir.path(), &first.fingerprint, first.workload_id, 2);
+        crate::owner_file_access::publish_new_private(&path, &next.to_bytes()).unwrap();
+        assert!(KeyCheckpoint::require_current(
+            dir.path(),
+            &first.fingerprint,
+            first.workload_id,
+            2,
+            &next.hash()
+        )
+        .is_err());
     }
 
     #[test]
@@ -279,21 +402,41 @@ mod tests {
         let checkpoint = initial();
         checkpoint.publish_initial(dir.path()).unwrap();
         let loaded = KeyCheckpoint::load_pinned(
-            dir.path(), &checkpoint.fingerprint, checkpoint.workload_id, 1, &checkpoint.hash(),
-        ).unwrap();
+            dir.path(),
+            &checkpoint.fingerprint,
+            checkpoint.workload_id,
+            1,
+            &checkpoint.hash(),
+        )
+        .unwrap();
         assert_eq!(loaded.envelope_hash(), &[3; 32]);
-        let alternative = KeyCheckpoint::initial(
-            checkpoint.fingerprint, checkpoint.workload_id, [4; 32],
-        ).unwrap();
+        let alternative =
+            KeyCheckpoint::initial(checkpoint.fingerprint, checkpoint.workload_id, [4; 32])
+                .unwrap();
         assert!(alternative.publish_initial(dir.path()).is_err());
         assert!(KeyCheckpoint::load_pinned(
-            dir.path(), &checkpoint.fingerprint, checkpoint.workload_id, 1, &alternative.hash(),
-        ).is_err());
-        let path = KeyCheckpoint::path(dir.path(), &checkpoint.fingerprint, checkpoint.workload_id, 1);
+            dir.path(),
+            &checkpoint.fingerprint,
+            checkpoint.workload_id,
+            1,
+            &alternative.hash(),
+        )
+        .is_err());
+        let path = KeyCheckpoint::path(
+            dir.path(),
+            &checkpoint.fingerprint,
+            checkpoint.workload_id,
+            1,
+        );
         std::fs::write(&path, alternative.to_bytes()).unwrap();
         assert!(KeyCheckpoint::load_pinned(
-            dir.path(), &checkpoint.fingerprint, checkpoint.workload_id, 1, &checkpoint.hash(),
-        ).is_err());
+            dir.path(),
+            &checkpoint.fingerprint,
+            checkpoint.workload_id,
+            1,
+            &checkpoint.hash(),
+        )
+        .is_err());
     }
 
     #[test]
@@ -307,8 +450,13 @@ mod tests {
         assert!(previous.successor(previous.envelope_hash).is_err());
         assert!(next.publish_initial(dir.path()).is_err());
         let last = KeyCheckpoint::checked(
-            previous.fingerprint, previous.workload_id, MAX_EPOCH, [6; 32], [7; 32],
-        ).unwrap();
+            previous.fingerprint,
+            previous.workload_id,
+            MAX_EPOCH,
+            [6; 32],
+            [7; 32],
+        )
+        .unwrap();
         assert!(last.successor([8; 32]).is_err());
     }
 
@@ -320,19 +468,29 @@ mod tests {
         let path = KeyCheckpoint::path(dir.path(), &checkpoint.fingerprint, wrong_id, 2);
         crate::owner_file_access::publish_new_private(&path, &checkpoint.to_bytes()).unwrap();
         assert!(KeyCheckpoint::load_pinned(
-            dir.path(), &checkpoint.fingerprint, wrong_id, 2, &checkpoint.hash(),
-        ).is_err());
+            dir.path(),
+            &checkpoint.fingerprint,
+            wrong_id,
+            2,
+            &checkpoint.hash(),
+        )
+        .is_err());
         let path = KeyCheckpoint::path(dir.path(), &[9; 16], checkpoint.workload_id, 1);
         crate::owner_file_access::publish_new_private(&path, &checkpoint.to_bytes()).unwrap();
         assert!(KeyCheckpoint::load_pinned(
-            dir.path(), &[9; 16], checkpoint.workload_id, 1, &checkpoint.hash(),
-        ).is_err());
+            dir.path(),
+            &[9; 16],
+            checkpoint.workload_id,
+            1,
+            &checkpoint.hash(),
+        )
+        .is_err());
     }
 
     #[test]
     fn checkpoint_parser_rejects_trailing_bytes_and_invalid_chain_fields() {
         let bytes = initial().to_bytes();
-        assert!(KeyCheckpoint::from_bytes(&bytes[..LEN-1]).is_err());
+        assert!(KeyCheckpoint::from_bytes(&bytes[..LEN - 1]).is_err());
         let mut extra = bytes.to_vec();
         extra.push(0);
         assert!(KeyCheckpoint::from_bytes(&extra).is_err());
@@ -347,9 +505,7 @@ mod tests {
     fn two_concurrent_registrations_cannot_replace_the_winner() {
         let dir = crate::owner_file_access::private_test_dir();
         let first = initial();
-        let second = KeyCheckpoint::initial(
-            first.fingerprint, first.workload_id, [8; 32],
-        ).unwrap();
+        let second = KeyCheckpoint::initial(first.fingerprint, first.workload_id, [8; 32]).unwrap();
         let root = dir.path();
         let (a, b) = std::thread::scope(|s| {
             let a = s.spawn(|| first.publish_initial(root));
@@ -359,7 +515,12 @@ mod tests {
         assert_ne!(a.is_ok(), b.is_ok());
         let winner = if a.is_ok() { first } else { second };
         assert!(KeyCheckpoint::load_pinned(
-            root, &winner.fingerprint, winner.workload_id, 1, &winner.hash(),
-        ).is_ok());
+            root,
+            &winner.fingerprint,
+            winner.workload_id,
+            1,
+            &winner.hash(),
+        )
+        .is_ok());
     }
 }

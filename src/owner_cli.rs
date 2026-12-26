@@ -22,19 +22,27 @@ pub(crate) fn recovery_input() -> Result<(RecoveryPhrase, RecoveryPassphrase), &
     Ok((phrase, passphrase))
 }
 
-fn save_new_descriptor(path: &Path, descriptor: &TenantRecoveryBundleV2) -> Result<(), &'static str> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+fn save_new_descriptor(
+    path: &Path,
+    descriptor: &TenantRecoveryBundleV2,
+) -> Result<(), &'static str> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|_| "cannot create temporary descriptor in destination directory")?;
     temp.write_all(&descriptor.to_bytes())
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|_| "cannot write descriptor")?;
-    temp.persist_noclobber(path).map_err(|error| match error.error.kind() {
-        std::io::ErrorKind::AlreadyExists => "descriptor destination already exists",
-        _ => "cannot publish descriptor",
-    })?;
+    temp.persist_noclobber(path)
+        .map_err(|error| match error.error.kind() {
+            std::io::ErrorKind::AlreadyExists => "descriptor destination already exists",
+            _ => "cannot publish descriptor",
+        })?;
     #[cfg(unix)]
-    std::fs::File::open(parent).and_then(|directory| directory.sync_all())
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
         .map_err(|_| "descriptor published but directory sync failed; verify the saved file")?;
     Ok(())
 }
@@ -128,10 +136,14 @@ fn run() -> Result<(), &'static str> {
     let verify_recovery = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("create-identity") => {
             let path = args.next().ok_or(usage)?;
-            let slot = args.next().and_then(|value| value.to_str()?.parse::<u32>().ok())
+            let slot = args
+                .next()
+                .and_then(|value| value.to_str()?.parse::<u32>().ok())
                 .filter(|slot| *slot < (1 << 31))
                 .ok_or("tenant slot must be an integer from 0 through 2147483647")?;
-            if args.next().is_some() { return Err(usage); }
+            if args.next().is_some() {
+                return Err(usage);
+            }
             return create_identity(Path::new(&path), slot);
         }
         Some("generate-identity") => {
@@ -148,7 +160,9 @@ fn run() -> Result<(), &'static str> {
         }
         Some("init-vault-directory") => {
             let path = args.next().ok_or(usage)?;
-            if args.next().is_some() { return Err(usage); }
+            if args.next().is_some() {
+                return Err(usage);
+            }
             owner_file_access::init_private_directory(Path::new(&path))?;
             println!("Private owner vault directory created.");
             return Ok(());
@@ -181,16 +195,25 @@ fn run() -> Result<(), &'static str> {
         Some("verify-rotation-decision") => return owner_vault::run_decision(args, false),
         Some("request-replica-readiness") => return owner_vault::run_readiness_request(args),
         Some("replica-readiness-status") => return owner_vault::run_readiness_status(args),
-        Some("collect-replica-readiness") => return owner_vault::run_readiness_aggregate(args, true),
-        Some("verify-readiness-aggregate") => return owner_vault::run_readiness_aggregate(args, false),
+        Some("collect-replica-readiness") => {
+            return owner_vault::run_readiness_aggregate(args, true)
+        }
+        Some("verify-readiness-aggregate") => {
+            return owner_vault::run_readiness_aggregate(args, false)
+        }
         Some("verify-replica-readiness") => {
             let request = args.next().ok_or("missing readiness request")?;
             let receipt = args.next().ok_or("missing readiness receipt")?;
             if args.next().as_deref() != Some(std::ffi::OsStr::new("--expect-request-hash")) {
-                return Err("verify-replica-readiness <request> <receipt> --expect-request-hash <64 hex>");
+                return Err(
+                    "verify-replica-readiness <request> <receipt> --expect-request-hash <64 hex>",
+                );
             }
-            let pin = replica_readiness::hash_arg(&args.next().ok_or("missing trusted request hash")?)?;
-            if args.next().is_some() { return Err("unexpected readiness arguments"); }
+            let pin =
+                replica_readiness::hash_arg(&args.next().ok_or("missing trusted request hash")?)?;
+            if args.next().is_some() {
+                return Err("unexpected readiness arguments");
+            }
             let request = replica_readiness::Request::load(Path::new(&request), &pin)?;
             replica_readiness::verify_file(&request, Path::new(&receipt))?;
             println!("Replica ciphertext-readiness signature verified. No distributed commitment or activation.");
@@ -207,34 +230,68 @@ fn run() -> Result<(), &'static str> {
         #[cfg(any(windows, target_os = "linux"))]
         Some("demo-dhrp-repair-authorize") => return replica_batch::authorization::run(args, true),
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-verify-authorization") => return replica_batch::authorization::run(args, false),
+        Some("demo-dhrp-repair-verify-authorization") => {
+            return replica_batch::authorization::run(args, false)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-challenge") => return replica_batch::authorization::candidate(args, true),
+        Some("demo-dhrp-repair-challenge") => {
+            return replica_batch::authorization::candidate(args, true)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-verify-candidate") => return replica_batch::authorization::candidate(args, false),
+        Some("demo-dhrp-repair-verify-candidate") => {
+            return replica_batch::authorization::candidate(args, false)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-transfer-ticket") => return replica_batch::authorization::transfer(args, true),
+        Some("demo-dhrp-repair-transfer-ticket") => {
+            return replica_batch::authorization::transfer(args, true)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-verify-staging") => return replica_batch::authorization::transfer(args, false),
+        Some("demo-dhrp-repair-verify-staging") => {
+            return replica_batch::authorization::transfer(args, false)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-fresh-challenge") => return replica_readiness::repair_candidate::reservation::staging::fresh::owner(args, true),
+        Some("demo-dhrp-repair-fresh-challenge") => {
+            return replica_readiness::repair_candidate::reservation::staging::fresh::owner(
+                args, true,
+            )
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-fresh-verify") => return replica_readiness::repair_candidate::reservation::staging::fresh::owner(args, false),
+        Some("demo-dhrp-repair-fresh-verify") => {
+            return replica_readiness::repair_candidate::reservation::staging::fresh::owner(
+                args, false,
+            )
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-prepare-transition") => return replica_batch::authorization::transition_intent::run(args, true),
+        Some("demo-dhrp-repair-prepare-transition") => {
+            return replica_batch::authorization::transition_intent::run(args, true)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-verify-transition-intent") => return replica_batch::authorization::transition_intent::run(args, false),
+        Some("demo-dhrp-repair-verify-transition-intent") => {
+            return replica_batch::authorization::transition_intent::run(args, false)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-prepare-proposal") => return replica_batch::authorization::transition_intent::run_proposal(args, true),
+        Some("demo-dhrp-repair-prepare-proposal") => {
+            return replica_batch::authorization::transition_intent::run_proposal(args, true)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-verify-proposal") => return replica_batch::authorization::transition_intent::run_proposal(args, false),
+        Some("demo-dhrp-repair-verify-proposal") => {
+            return replica_batch::authorization::transition_intent::run_proposal(args, false)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-audit-proposal") => return replica_batch::authorization::transition_intent::audit_proposal(args),
-        Some("demo-dhrp-repair-audit-proposal-quorum") => return replica_batch::authorization::transition_intent::audit_proposal_quorum(args),
+        Some("demo-dhrp-repair-audit-proposal") => {
+            return replica_batch::authorization::transition_intent::audit_proposal(args)
+        }
+        Some("demo-dhrp-repair-audit-proposal-quorum") => {
+            return replica_batch::authorization::transition_intent::audit_proposal_quorum(args)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-authorize-ballot") => return replica_batch::authorization::transition_intent::authorize_ballot(args),
+        Some("demo-dhrp-repair-authorize-ballot") => {
+            return replica_batch::authorization::transition_intent::authorize_ballot(args)
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        Some("demo-dhrp-repair-verify-quorum") => return replica_repair_vote::lab::verify_quorum(args),
+        Some("demo-dhrp-repair-verify-quorum") => {
+            return replica_repair_vote::lab::verify_quorum(args)
+        }
         Some("demo-dhrf-fetch") => return demo_payload_owner::run_fetch(args),
         Some("demo-dhrf-multi-fetch") => return demo_payload_owner::run_multi_fetch(args),
         Some("demo-dhrp-verify-receipt") => return replica_lab::verify_saved(args),
@@ -265,7 +322,10 @@ fn run() -> Result<(), &'static str> {
         .read_to_end(&mut bytes)
         .map_err(|_| "cannot read descriptor")?;
     let descriptor = TenantRecoveryBundleV2::from_bytes(&bytes)?;
-    if expected.as_ref().is_some_and(|pin| pin != descriptor.fingerprint()) {
+    if expected
+        .as_ref()
+        .is_some_and(|pin| pin != descriptor.fingerprint())
+    {
         return Err("descriptor does not match the expected fingerprint");
     }
     if verify_recovery {
@@ -273,7 +333,10 @@ fn run() -> Result<(), &'static str> {
         descriptor.verify_recovery(&phrase, &passphrase)?;
         println!("Recovery verified");
     }
-    println!("DHTI v2 fingerprint: {}", hex::encode(descriptor.fingerprint()));
+    println!(
+        "DHTI v2 fingerprint: {}",
+        hex::encode(descriptor.fingerprint())
+    );
     Ok(())
 }
 

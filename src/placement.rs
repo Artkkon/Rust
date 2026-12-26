@@ -23,10 +23,13 @@ impl HostCapacitySnapshot {
         if now_unix.saturating_sub(self.reported_at_unix) > Self::MAX_AGE_SECS {
             return Err("capacity_snapshot_stale");
         }
-        if self.cpu_cores == 0 || self.cpu_cores > 512
+        if self.cpu_cores == 0
+            || self.cpu_cores > 512
             || self.available_ram_mb > 16 * 1024 * 1024
             || self.available_disk_mb > 1024 * 1024 * 1024
-            || self.available_vram_mb.is_some_and(|value| value > 4 * 1024 * 1024)
+            || self
+                .available_vram_mb
+                .is_some_and(|value| value > 4 * 1024 * 1024)
         {
             return Err("capacity_value_out_of_range");
         }
@@ -118,7 +121,11 @@ pub fn select_host(
         {
             Some(PlacementRejection::InsufficientDisk)
         } else if request.required_vram_mb > 0
-            && candidate.capacity.available_vram_mb.unwrap_or(0).saturating_sub(512)
+            && candidate
+                .capacity
+                .available_vram_mb
+                .unwrap_or(0)
+                .saturating_sub(512)
                 < request.required_vram_mb as u64
         {
             Some(PlacementRejection::InsufficientVram)
@@ -131,13 +138,16 @@ pub fn select_host(
             continue;
         }
 
-        let cost = candidate.offer.calculate_split(
-            protocol_policy,
-            "STORE",
-            request.payload_bytes,
-            request.required_ram_mb,
-            request.required_vram_mb,
-        ).total_cost;
+        let cost = candidate
+            .offer
+            .calculate_split(
+                protocol_policy,
+                "STORE",
+                request.payload_bytes,
+                request.required_ram_mb,
+                request.required_vram_mb,
+            )
+            .total_cost;
 
         if request.max_total_cost.is_some_and(|limit| cost > limit) {
             rejected.push((candidate.peer_id, PlacementRejection::BudgetExceeded));
@@ -153,12 +163,10 @@ pub fn select_host(
     }
 
     eligible.sort_by(|left, right| {
-        let left_attestation_penalty = u8::from(
-            request.privacy_profile.prefers_hardware_attestation() && !left.attested,
-        );
-        let right_attestation_penalty = u8::from(
-            request.privacy_profile.prefers_hardware_attestation() && !right.attested,
-        );
+        let left_attestation_penalty =
+            u8::from(request.privacy_profile.prefers_hardware_attestation() && !left.attested);
+        let right_attestation_penalty =
+            u8::from(request.privacy_profile.prefers_hardware_attestation() && !right.attested);
         left_attestation_penalty
             .cmp(&right_attestation_penalty)
             .then_with(|| left.estimated_total_cost.cmp(&right.estimated_total_cost))
@@ -210,7 +218,10 @@ mod tests {
     fn selects_lowest_cost_eligible_host_for_standard_profile() {
         let result = select_host(
             &request(PrivacyProfile::Standard),
-            vec![candidate("peer-expensive", 50, false), candidate("peer-cheap", 5, false)],
+            vec![
+                candidate("peer-expensive", 50, false),
+                candidate("peer-cheap", 5, false),
+            ],
             &ProtocolEconomicPolicy::default(),
             10_001,
         );
@@ -221,7 +232,10 @@ mod tests {
     fn preferred_profile_prioritizes_attested_host_before_price() {
         let result = select_host(
             &request(PrivacyProfile::Preferred),
-            vec![candidate("peer-cheap", 1, false), candidate("peer-attested", 100, true)],
+            vec![
+                candidate("peer-cheap", 1, false),
+                candidate("peer-attested", 100, true),
+            ],
             &ProtocolEconomicPolicy::default(),
             10_001,
         );
@@ -257,7 +271,10 @@ mod tests {
             10_001,
         );
         assert_eq!(result.decision, None);
-        assert_eq!(result.rejected[0].1, PlacementRejection::AttestationRequired);
+        assert_eq!(
+            result.rejected[0].1,
+            PlacementRejection::AttestationRequired
+        );
     }
 
     #[test]
@@ -273,8 +290,12 @@ mod tests {
             10_001,
         );
         assert_eq!(result.decision, None);
-        assert!(result.rejected.contains(&("stale".into(), PlacementRejection::CapacityStale)));
-        assert!(result.rejected.contains(&("low-ram".into(), PlacementRejection::InsufficientRam)));
+        assert!(result
+            .rejected
+            .contains(&("stale".into(), PlacementRejection::CapacityStale)));
+        assert!(result
+            .rejected
+            .contains(&("low-ram".into(), PlacementRejection::InsufficientRam)));
     }
 
     #[test]
@@ -306,15 +327,22 @@ mod tests {
             10_001,
         );
         assert_eq!(result.decision, None);
-        assert!(result.rejected.contains(&("low-disk".into(), PlacementRejection::InsufficientDisk)));
-        assert!(result.rejected.contains(&("low-vram".into(), PlacementRejection::InsufficientVram)));
+        assert!(result
+            .rejected
+            .contains(&("low-disk".into(), PlacementRejection::InsufficientDisk)));
+        assert!(result
+            .rejected
+            .contains(&("low-vram".into(), PlacementRejection::InsufficientVram)));
     }
 
     #[test]
     fn uses_peer_id_as_stable_tie_breaker() {
         let result = select_host(
             &request(PrivacyProfile::Standard),
-            vec![candidate("peer-z", 10, false), candidate("peer-a", 10, false)],
+            vec![
+                candidate("peer-z", 10, false),
+                candidate("peer-a", 10, false),
+            ],
             &ProtocolEconomicPolicy::default(),
             10_001,
         );

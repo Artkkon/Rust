@@ -160,11 +160,9 @@ fn signature_domain_and_time() {
     assert!(scope.verify(&key.verifying_key(), &sig, 100).is_ok());
     assert!(scope.verify(&key.verifying_key(), &sig, 400).is_err());
     assert!(scope.verify(&key.verifying_key(), &sig, 99).is_err());
-    assert!(
-        scope
-            .verify(&key.verifying_key(), &key.sign(&scope.body().unwrap()), 100)
-            .is_err()
-    );
+    assert!(scope
+        .verify(&key.verifying_key(), &key.sign(&scope.body().unwrap()), 100)
+        .is_err());
     scope.resources[0] += 1;
     assert!(scope.verify(&key.verifying_key(), &sig, 100).is_err());
 }
@@ -190,22 +188,18 @@ fn codec_rejects_mutations_and_truncations() {
     bytes.extend(sig.to_bytes());
     let (decoded, signature) = Scope::decode(&bytes).unwrap();
     assert_eq!(decoded, scope);
-    assert!(
-        decoded
-            .verify(&key.verifying_key(), &signature, 100)
-            .is_ok()
-    );
+    assert!(decoded
+        .verify(&key.verifying_key(), &signature, 100)
+        .is_ok());
     for n in 0..bytes.len() {
         assert!(Scope::decode(&bytes[..n]).is_err());
     }
     for i in 0..bytes.len() {
         let mut bad = bytes.clone();
         bad[i] ^= 1;
-        assert!(
-            Scope::decode(&bad)
-                .and_then(|(s, sig)| s.verify(&key.verifying_key(), &sig, 100))
-                .is_err()
-        );
+        assert!(Scope::decode(&bad)
+            .and_then(|(s, sig)| s.verify(&key.verifying_key(), &sig, 100))
+            .is_err());
     }
     bytes.push(0);
     assert!(Scope::decode(&bytes).is_err());
@@ -228,11 +222,9 @@ fn valid_signature_cannot_override_local_scope() {
         nonce: [4; 32],
     };
     let sign = |s: &Scope| key.sign(&s.transcript().unwrap());
-    assert!(
-        expected
-            .verify_expected(&expected, &key.verifying_key(), &sign(&expected), 100)
-            .is_ok()
-    );
+    assert!(expected
+        .verify_expected(&expected, &key.verifying_key(), &sign(&expected), 100)
+        .is_ok());
     for i in 0..9 {
         let mut altered = expected.clone();
         match i {
@@ -248,18 +240,14 @@ fn valid_signature_cannot_override_local_scope() {
         }
         let sig = sign(&altered);
         assert!(altered.verify(&key.verifying_key(), &sig, 100).is_ok());
-        assert!(
-            altered
-                .verify_expected(&expected, &key.verifying_key(), &sig, 100)
-                .is_err()
-        );
+        assert!(altered
+            .verify_expected(&expected, &key.verifying_key(), &sig, 100)
+            .is_err());
     }
     let other = SigningKey::from_bytes(&[10; 32]);
-    assert!(
-        expected
-            .verify_expected(&expected, &other.verifying_key(), &sign(&expected), 100)
-            .is_err()
-    );
+    assert!(expected
+        .verify_expected(&expected, &other.verifying_key(), &sign(&expected), 100)
+        .is_err());
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -574,18 +562,16 @@ fn host_policy_veto_precedes_consumption() {
                 altered.resources[2] = 1;
                 use ed25519_dalek::{Signer, SigningKey};
                 let signed = SigningKey::from_bytes(&[12; 32]).sign(&altered.transcript().unwrap());
-                assert!(
-                    consume_with_lab_policy(
-                        dir.path(),
-                        &altered,
-                        &altered,
-                        &authority,
-                        &signed,
-                        100,
-                        &policy
-                    )
-                    .is_err()
-                );
+                assert!(consume_with_lab_policy(
+                    dir.path(),
+                    &altered,
+                    &altered,
+                    &authority,
+                    &signed,
+                    100,
+                    &policy
+                )
+                .is_err());
                 continue;
             }
             _ => {
@@ -593,25 +579,29 @@ fn host_policy_veto_precedes_consumption() {
                 altered.resources[3] = 1;
                 use ed25519_dalek::{Signer, SigningKey};
                 let signed = SigningKey::from_bytes(&[12; 32]).sign(&altered.transcript().unwrap());
-                assert!(
-                    consume_with_lab_policy(
-                        dir.path(),
-                        &altered,
-                        &altered,
-                        &authority,
-                        &signed,
-                        100,
-                        &policy
-                    )
-                    .is_err()
-                );
+                assert!(consume_with_lab_policy(
+                    dir.path(),
+                    &altered,
+                    &altered,
+                    &authority,
+                    &signed,
+                    100,
+                    &policy
+                )
+                .is_err());
                 continue;
             }
         }
-        assert!(
-            consume_with_lab_policy(dir.path(), &scope, &scope, &authority, &sig, 100, &policy)
-                .is_err()
-        );
+        assert!(consume_with_lab_policy(
+            dir.path(),
+            &scope,
+            &scope,
+            &authority,
+            &sig,
+            100,
+            &policy
+        )
+        .is_err());
     }
     assert_records(dir.path(), 0);
     let policy = LabHostPolicy {
@@ -717,40 +707,36 @@ fn fixed_demo_requires_one_use_permission() {
         privacy_satisfied: true,
         maximum_resources: scope.resources,
     };
-    assert!(
-        run_fixed_demo(
-            root.path(),
-            worker.path(),
-            &scope,
-            &scope,
-            &authority,
-            &sig,
-            || Ok(100),
-            &policy,
-            |id| registry.claim(id),
-        )
-        .is_err()
-    );
+    assert!(run_fixed_demo(
+        root.path(),
+        worker.path(),
+        &scope,
+        &scope,
+        &authority,
+        &sig,
+        || Ok(100),
+        &policy,
+        |id| registry.claim(id),
+    )
+    .is_err());
     assert_eq!(std::fs::read_dir(worker.path()).unwrap().count(), 0);
     assert_records(root.path(), 0);
     policy.approved = true;
     let mut wrong = scope.clone();
     wrong.wasm[0] ^= 1;
     let wrong_sig = key.sign(&wrong.transcript().unwrap());
-    assert!(
-        run_fixed_demo(
-            root.path(),
-            worker.path(),
-            &wrong,
-            &wrong,
-            &authority,
-            &wrong_sig,
-            || Ok(100),
-            &policy,
-            |id| registry.claim(id),
-        )
-        .is_err()
-    );
+    assert!(run_fixed_demo(
+        root.path(),
+        worker.path(),
+        &wrong,
+        &wrong,
+        &authority,
+        &wrong_sig,
+        || Ok(100),
+        &policy,
+        |id| registry.claim(id),
+    )
+    .is_err());
     assert_records(root.path(), 0);
     assert_eq!(
         run_fixed_demo(
@@ -777,20 +763,18 @@ fn fixed_demo_requires_one_use_permission() {
         .path();
     std::fs::remove_file(record).unwrap();
     let second = crate::owner_file_access::private_test_dir();
-    assert!(
-        run_fixed_demo(
-            root.path(),
-            second.path(),
-            &scope,
-            &scope,
-            &authority,
-            &sig,
-            || Ok(100),
-            &policy,
-            |id| registry.claim(id),
-        )
-        .is_err()
-    );
+    assert!(run_fixed_demo(
+        root.path(),
+        second.path(),
+        &scope,
+        &scope,
+        &authority,
+        &sig,
+        || Ok(100),
+        &policy,
+        |id| registry.claim(id),
+    )
+    .is_err());
     assert_eq!(std::fs::read_dir(second.path()).unwrap().count(), 0);
     assert_records(root.path(), 1);
 }
@@ -818,39 +802,39 @@ fn fixed_demo_burns_permission_when_clock_fails_after_consumption() {
         let clock = || {
             let n = calls.get();
             calls.set(n + 1);
-            if n == 0 { Ok(100) } else { next }
+            if n == 0 {
+                Ok(100)
+            } else {
+                next
+            }
         };
-        assert!(
-            run_fixed_demo(
-                root.path(),
-                worker.path(),
-                &scope,
-                &scope,
-                &authority,
-                &sig,
-                clock,
-                &policy,
-                |id| registry.claim(id),
-            )
-            .is_err()
-        );
+        assert!(run_fixed_demo(
+            root.path(),
+            worker.path(),
+            &scope,
+            &scope,
+            &authority,
+            &sig,
+            clock,
+            &policy,
+            |id| registry.claim(id),
+        )
+        .is_err());
         assert_eq!(calls.get(), 2);
         assert_records(root.path(), 1);
         assert_eq!(std::fs::read_dir(worker.path()).unwrap().count(), 0);
-        assert!(
-            run_fixed_demo(
-                root.path(),
-                worker.path(),
-                &scope,
-                &scope,
-                &authority,
-                &sig,
-                || Ok(100),
-                &policy,
-                |id| registry.claim(id),
-            )
-            .is_err()
-        );
+        assert!(run_fixed_demo(
+            root.path(),
+            worker.path(),
+            &scope,
+            &scope,
+            &authority,
+            &sig,
+            || Ok(100),
+            &policy,
+            |id| registry.claim(id),
+        )
+        .is_err());
     }
 }
 

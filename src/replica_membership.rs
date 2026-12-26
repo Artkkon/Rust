@@ -50,7 +50,10 @@ pub(super) fn body(context: &Context, members: &[Member]) -> Result<Vec<u8>, &'s
     if members.is_empty() || members.len() > MAX_MEMBERS {
         return Err("invalid replica membership count");
     }
-    let mut entries: Vec<_> = members.iter().map(|m| (m.peer.to_bytes(), m.flags())).collect();
+    let mut entries: Vec<_> = members
+        .iter()
+        .map(|m| (m.peer.to_bytes(), m.flags()))
+        .collect();
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if entries.windows(2).any(|p| p[0].0 == p[1].0) {
         return Err("duplicate replica member");
@@ -109,7 +112,8 @@ impl VerifiedMembership {
         authority: &[u8; 32],
     ) -> Result<Self, &'static str> {
         context.validate()?;
-        if bytes.len() < HEADER + SIG_LEN || bytes.len() > MAX_BYTES
+        if bytes.len() < HEADER + SIG_LEN
+            || bytes.len() > MAX_BYTES
             || !bytes.starts_with(MAGIC)
             || blake3::hash(bytes).as_bytes() != expected_hash
         {
@@ -142,35 +146,61 @@ impl VerifiedMembership {
             if !(1..=3).contains(&flags) {
                 return Err("invalid replica permission bits");
             }
-            members.push(Member { peer, store: flags & 1 != 0, catch_up: flags & 2 != 0 });
+            members.push(Member {
+                peer,
+                store: flags & 1 != 0,
+                catch_up: flags & 2 != 0,
+            });
             rest = &rest[len + 2..];
         }
         if !rest.is_empty() || body(&context, &members)?.as_slice() != &bytes[..end] {
             return Err("noncanonical or duplicate replica membership");
         }
-        let key = VerifyingKey::from_bytes(authority).map_err(|_| "invalid membership authority")?;
+        let key =
+            VerifyingKey::from_bytes(authority).map_err(|_| "invalid membership authority")?;
         if key.is_weak() {
             return Err("weak membership authority");
         }
         let signature = Signature::from_bytes(bytes[end..].try_into().unwrap());
         key.verify_strict(&transcript(&bytes[..end]), &signature)
             .map_err(|_| "invalid membership signature")?;
-        Ok(Self { context, authority: *authority, hash: *expected_hash, members })
+        Ok(Self {
+            context,
+            authority: *authority,
+            hash: *expected_hash,
+            members,
+        })
     }
 
     /// Read-only canonical roster; only verified membership exposes members.
-    pub(super) fn members(&self) -> &[Member] { &self.members }
+    pub(super) fn members(&self) -> &[Member] {
+        &self.members
+    }
 
-    pub(super) fn context(&self) -> Context { self.context }
-    pub(super) fn authority(&self) -> &[u8; 32] { &self.authority }
-    pub(super) fn hash(&self) -> &[u8; 32] { &self.hash }
+    pub(super) fn context(&self) -> Context {
+        self.context
+    }
+    pub(super) fn authority(&self) -> &[u8; 32] {
+        &self.authority
+    }
+    pub(super) fn hash(&self) -> &[u8; 32] {
+        &self.hash
+    }
 
-    pub(super) fn grant_scope(&self, peer: &PeerId, permission: Permission)
-        -> Result<Scope, &'static str>
-    {
-        let member = self.members.iter().find(|m| &m.peer == peer)
+    pub(super) fn grant_scope(
+        &self,
+        peer: &PeerId,
+        permission: Permission,
+    ) -> Result<Scope, &'static str> {
+        let member = self
+            .members
+            .iter()
+            .find(|m| &m.peer == peer)
             .ok_or("peer is outside current replica membership")?;
-        if !match permission { Permission::Store => member.store, Permission::CatchUp => member.catch_up } {
+        if !match permission {
+            Permission::Store => member.store,
+            Permission::CatchUp => member.catch_up,
+        } {
             return Err("permission is outside current replica membership");
         }
         Ok(Scope {
@@ -185,9 +215,13 @@ impl VerifiedMembership {
 
     /// The caller must refresh/reverify the snapshot at the operation boundary.
     /// The peer is the actual Noise-authenticated replica, not a supplied ID.
-    pub(super) fn verify_grant(&self, grant: &[u8], peer: &PeerId,
-        permission: Permission, now: u64) -> Result<(), &'static str>
-    {
+    pub(super) fn verify_grant(
+        &self,
+        grant: &[u8],
+        peer: &PeerId,
+        permission: Permission,
+        now: u64,
+    ) -> Result<(), &'static str> {
         let scope = self.grant_scope(peer, permission)?;
         replica_grant::verify(grant, &scope, peer, &self.authority, now)
     }
@@ -198,15 +232,34 @@ mod tests {
     use super::*;
     use libp2p::identity::Keypair;
 
-    fn peer() -> PeerId { Keypair::generate_ed25519().public().to_peer_id() }
-    fn key() -> SigningKey { SigningKey::generate(&mut rand_crypto::rng()) }
-    fn pin(bytes: &[u8]) -> [u8;32] { *blake3::hash(bytes).as_bytes() }
-    fn context() -> Context { Context { workload: [1;32], key_epoch: 2, replica_epoch: 3 } }
+    fn peer() -> PeerId {
+        Keypair::generate_ed25519().public().to_peer_id()
+    }
+    fn key() -> SigningKey {
+        SigningKey::generate(&mut rand_crypto::rng())
+    }
+    fn pin(bytes: &[u8]) -> [u8; 32] {
+        *blake3::hash(bytes).as_bytes()
+    }
+    fn context() -> Context {
+        Context {
+            workload: [1; 32],
+            key_epoch: 2,
+            replica_epoch: 3,
+        }
+    }
     fn members() -> Vec<Member> {
-        (0..5).map(|i| Member { peer: peer(), store: true, catch_up: i != 0 }).collect()
+        (0..5)
+            .map(|i| Member {
+                peer: peer(),
+                store: true,
+                catch_up: i != 0,
+            })
+            .collect()
     }
     fn checked(bytes: &[u8], ctx: Context, key: &SigningKey) -> VerifiedMembership {
-        VerifiedMembership::verify(bytes,ctx,&pin(bytes),&key.verifying_key().to_bytes()).unwrap()
+        VerifiedMembership::verify(bytes, ctx, &pin(bytes), &key.verifying_key().to_bytes())
+            .unwrap()
     }
 
     #[test]
@@ -214,20 +267,28 @@ mod tests {
         let ctx = context();
         let key = key();
         let mut members = members();
-        let bytes = issue(&ctx,&members,&key).unwrap();
+        let bytes = issue(&ctx, &members, &key).unwrap();
         let restricted = members[0].peer;
         members.reverse();
-        assert_eq!(issue(&ctx,&members,&key).unwrap(),bytes);
-        let roster = checked(&bytes,ctx,&key);
+        assert_eq!(issue(&ctx, &members, &key).unwrap(), bytes);
+        let roster = checked(&bytes, ctx, &key);
         for member in &members {
-            let scope = roster.grant_scope(&member.peer,Permission::Store).unwrap();
-            let grant = replica_grant::issue(&scope,100,200,&key).unwrap();
-            roster.verify_grant(&grant,&member.peer,Permission::Store,150).unwrap();
-            assert!(roster.verify_grant(&grant,&member.peer,Permission::Store,200).is_err());
-            assert!(roster.verify_grant(&grant,&peer(),Permission::Store,150).is_err());
+            let scope = roster.grant_scope(&member.peer, Permission::Store).unwrap();
+            let grant = replica_grant::issue(&scope, 100, 200, &key).unwrap();
+            roster
+                .verify_grant(&grant, &member.peer, Permission::Store, 150)
+                .unwrap();
+            assert!(roster
+                .verify_grant(&grant, &member.peer, Permission::Store, 200)
+                .is_err());
+            assert!(roster
+                .verify_grant(&grant, &peer(), Permission::Store, 150)
+                .is_err());
         }
-        assert!(roster.grant_scope(&restricted,Permission::CatchUp).is_err());
-        assert!(roster.grant_scope(&peer(),Permission::Store).is_err());
+        assert!(roster
+            .grant_scope(&restricted, Permission::CatchUp)
+            .is_err());
+        assert!(roster.grant_scope(&peer(), Permission::Store).is_err());
     }
 
     #[test]
@@ -235,42 +296,81 @@ mod tests {
         let ctx = context();
         let key = key();
         let mut members = members();
-        let old = issue(&ctx,&members,&key).unwrap();
-        let old_roster = checked(&old,ctx,&key);
+        let old = issue(&ctx, &members, &key).unwrap();
+        let old_roster = checked(&old, ctx, &key);
         let removed = members.remove(0).peer;
         let retained = members[0].peer;
-        let removed_grant = replica_grant::issue(&old_roster.grant_scope(&removed,Permission::Store).unwrap(),100,200,&key).unwrap();
-        let retained_grant = replica_grant::issue(&old_roster.grant_scope(&retained,Permission::Store).unwrap(),100,200,&key).unwrap();
-        let alternative = issue(&ctx,&members,&key).unwrap();
-        assert!(VerifiedMembership::verify(&old,ctx,&pin(&alternative),&key.verifying_key().to_bytes()).is_err());
-        let next_ctx = Context { replica_epoch: 4, ..ctx };
+        let removed_grant = replica_grant::issue(
+            &old_roster.grant_scope(&removed, Permission::Store).unwrap(),
+            100,
+            200,
+            &key,
+        )
+        .unwrap();
+        let retained_grant = replica_grant::issue(
+            &old_roster
+                .grant_scope(&retained, Permission::Store)
+                .unwrap(),
+            100,
+            200,
+            &key,
+        )
+        .unwrap();
+        let alternative = issue(&ctx, &members, &key).unwrap();
+        assert!(VerifiedMembership::verify(
+            &old,
+            ctx,
+            &pin(&alternative),
+            &key.verifying_key().to_bytes()
+        )
+        .is_err());
+        let next_ctx = Context {
+            replica_epoch: 4,
+            ..ctx
+        };
         let next_key = SigningKey::generate(&mut rand_crypto::rng());
-        let next = issue(&next_ctx,&members,&next_key).unwrap();
-        let roster = checked(&next,next_ctx,&next_key);
-        assert!(roster.verify_grant(&removed_grant,&removed,Permission::Store,150).is_err());
-        assert!(roster.verify_grant(&retained_grant,&retained,Permission::Store,150).is_err());
-        assert!(VerifiedMembership::verify(&old,next_ctx,&pin(&old),&key.verifying_key().to_bytes()).is_err());
+        let next = issue(&next_ctx, &members, &next_key).unwrap();
+        let roster = checked(&next, next_ctx, &next_key);
+        assert!(roster
+            .verify_grant(&removed_grant, &removed, Permission::Store, 150)
+            .is_err());
+        assert!(roster
+            .verify_grant(&retained_grant, &retained, Permission::Store, 150)
+            .is_err());
+        assert!(VerifiedMembership::verify(
+            &old,
+            next_ctx,
+            &pin(&old),
+            &key.verifying_key().to_bytes()
+        )
+        .is_err());
         // A competing snapshot with the same epoch is not interchangeable.
-        let alternate = checked(&alternative,ctx,&key);
-        assert!(alternate.verify_grant(&retained_grant,&retained,Permission::Store,150).is_err());
+        let alternate = checked(&alternative, ctx, &key);
+        assert!(alternate
+            .verify_grant(&retained_grant, &retained, Permission::Store, 150)
+            .is_err());
     }
 
     #[test]
     fn malformed_and_tampered_records_rejected_even_with_recomputed_hash() {
         let ctx = context();
         let key = key();
-        let bytes = issue(&ctx,&members(),&key).unwrap();
+        let bytes = issue(&ctx, &members(), &key).unwrap();
         let public = key.verifying_key().to_bytes();
         for i in 0..bytes.len() {
             let mut altered = bytes.clone();
             altered[i] ^= 1;
-            assert!(VerifiedMembership::verify(&altered,ctx,&pin(&altered),&public).is_err());
-            assert!(VerifiedMembership::verify(&bytes[..i],ctx,&pin(&bytes[..i]),&public).is_err());
+            assert!(VerifiedMembership::verify(&altered, ctx, &pin(&altered), &public).is_err());
+            assert!(
+                VerifiedMembership::verify(&bytes[..i], ctx, &pin(&bytes[..i]), &public).is_err()
+            );
         }
         let mut extra = bytes;
         extra.push(0);
-        assert!(VerifiedMembership::verify(&extra,ctx,&pin(&extra),&public).is_err());
-        assert!(VerifiedMembership::verify(&vec![0;MAX_BYTES+1],ctx,&[0;32],&public).is_err());
+        assert!(VerifiedMembership::verify(&extra, ctx, &pin(&extra), &public).is_err());
+        assert!(
+            VerifiedMembership::verify(&vec![0; MAX_BYTES + 1], ctx, &[0; 32], &public).is_err()
+        );
     }
 
     #[test]
@@ -278,18 +378,34 @@ mod tests {
         let ctx = context();
         let key = key();
         let mut members = members();
-        assert!(issue(&ctx,&[],&key).is_err());
-        assert!(issue(&ctx,&vec![members[0].clone();MAX_MEMBERS+1],&key).is_err());
+        assert!(issue(&ctx, &[], &key).is_err());
+        assert!(issue(&ctx, &vec![members[0].clone(); MAX_MEMBERS + 1], &key).is_err());
         members.push(members[0].clone());
-        assert!(issue(&ctx,&members,&key).is_err());
+        assert!(issue(&ctx, &members, &key).is_err());
         members.pop();
         members[0].store = false;
         members[0].catch_up = false;
-        assert!(issue(&ctx,&members,&key).is_err());
+        assert!(issue(&ctx, &members, &key).is_err());
         members[0].store = true;
-        for invalid in [Context { workload:[0;32], ..ctx },Context { key_epoch:0,..ctx },
-            Context { replica_epoch:0,..ctx },Context { replica_epoch:0x8000_0000,..ctx }] {
-            assert!(issue(&invalid,&members,&key).is_err());
+        for invalid in [
+            Context {
+                workload: [0; 32],
+                ..ctx
+            },
+            Context {
+                key_epoch: 0,
+                ..ctx
+            },
+            Context {
+                replica_epoch: 0,
+                ..ctx
+            },
+            Context {
+                replica_epoch: 0x8000_0000,
+                ..ctx
+            },
+        ] {
+            assert!(issue(&invalid, &members, &key).is_err());
         }
     }
 
@@ -298,16 +414,36 @@ mod tests {
         let ctx = context();
         let key = key();
         let members = members();
-        let bytes = issue(&ctx,&members,&key).unwrap();
+        let bytes = issue(&ctx, &members, &key).unwrap();
         let public = key.verifying_key().to_bytes();
-        assert!(VerifiedMembership::verify(&bytes,ctx,&pin(&bytes),&SigningKey::generate(&mut rand_crypto::rng()).verifying_key().to_bytes()).is_err());
-        for wrong in [Context { workload:[2;32],..ctx },Context { key_epoch:3,..ctx },
-            Context { replica_epoch:4,..ctx }] {
-            assert!(VerifiedMembership::verify(&bytes,wrong,&pin(&bytes),&public).is_err());
+        assert!(VerifiedMembership::verify(
+            &bytes,
+            ctx,
+            &pin(&bytes),
+            &SigningKey::generate(&mut rand_crypto::rng())
+                .verifying_key()
+                .to_bytes()
+        )
+        .is_err());
+        for wrong in [
+            Context {
+                workload: [2; 32],
+                ..ctx
+            },
+            Context {
+                key_epoch: 3,
+                ..ctx
+            },
+            Context {
+                replica_epoch: 4,
+                ..ctx
+            },
+        ] {
+            assert!(VerifiedMembership::verify(&bytes, wrong, &pin(&bytes), &public).is_err());
         }
-        let mut raw = body(&ctx,&members).unwrap();
+        let mut raw = body(&ctx, &members).unwrap();
         let sig = key.sign(&raw);
         raw.extend_from_slice(&sig.to_bytes());
-        assert!(VerifiedMembership::verify(&raw,ctx,&pin(&raw),&public).is_err());
+        assert!(VerifiedMembership::verify(&raw, ctx, &pin(&raw), &public).is_err());
     }
 }

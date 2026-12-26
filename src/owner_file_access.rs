@@ -3,9 +3,9 @@
 //! Windows pins the directory chain without delete sharing; ancestor ACLs
 //! still require trust. Privileged and same-account processes are outside this boundary.
 
-use std::fs::{File, OpenOptions};
 #[cfg(test)]
 use std::fs;
+use std::fs::{File, OpenOptions};
 #[cfg(not(target_os = "linux"))]
 use std::io::Write;
 use std::path::Path;
@@ -23,7 +23,11 @@ pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static 
         return crate::owner_file_windows::open_private_at(&guard);
     }
     #[cfg(not(any(target_os = "linux", windows)))]
-    let _parent = if private { Some(check_private_parent(path)?) } else { None };
+    let _parent = if private {
+        Some(check_private_parent(path)?)
+    } else {
+        None
+    };
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -71,7 +75,9 @@ pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static 
 
 #[cfg(all(not(windows), any(test, not(target_os = "linux"))))]
 fn parent_of(path: &Path) -> &Path {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 #[cfg(all(not(windows), any(test, not(target_os = "linux"))))]
@@ -89,13 +95,20 @@ fn directory_handle(path: &Path, write_acl: bool) -> Result<File, &'static str> 
         use std::os::windows::fs::OpenOptionsExt;
         let access = 0x8000_0000 | 0x0002_0000 | if write_acl { 0x0004_0000 } else { 0 };
         // OPEN_REPARSE_POINT | BACKUP_SEMANTICS; omit FILE_SHARE_DELETE.
-        options.access_mode(access).share_mode(0x1 | 0x2).custom_flags(0x0020_0000 | 0x0200_0000);
+        options
+            .access_mode(access)
+            .share_mode(0x1 | 0x2)
+            .custom_flags(0x0020_0000 | 0x0200_0000);
     }
     #[cfg(not(any(unix, windows)))]
     return Err("owner directory access is unsupported on this platform");
 
-    let file = options.open(path).map_err(|_| "cannot open owner directory without following links")?;
-    let metadata = file.metadata().map_err(|_| "cannot inspect owner directory")?;
+    let file = options
+        .open(path)
+        .map_err(|_| "cannot open owner directory without following links")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect owner directory")?;
     if !metadata.is_dir() {
         return Err("owner vault parent must be a directory");
     }
@@ -113,7 +126,9 @@ fn check_directory(file: &File) -> Result<(), &'static str> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata().map_err(|_| "cannot inspect owner directory")?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| "cannot inspect owner directory")?;
         if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
             return Err("owner vault directory requires current owner and mode 0700");
         }
@@ -129,7 +144,9 @@ pub(super) fn check_private_parent(path: &Path) -> Result<File, &'static str> {
 }
 
 #[cfg(windows)]
-pub(super) fn check_private_parent(path: &Path) -> Result<crate::owner_file_windows::LockedPath, &'static str> {
+pub(super) fn check_private_parent(
+    path: &Path,
+) -> Result<crate::owner_file_windows::LockedPath, &'static str> {
     let guard = crate::owner_file_windows::lock_parent(path)?;
     check_directory(guard.parent())?;
     Ok(guard)
@@ -179,11 +196,15 @@ pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.create(path).map_err(|_| "cannot create new owner vault directory (must not exist)")?;
-        protect_new_directory(path).map_err(|_| "new directory created but protection failed; inspect it before use")?;
+        builder
+            .create(path)
+            .map_err(|_| "cannot create new owner vault directory (must not exist)")?;
+        protect_new_directory(path)
+            .map_err(|_| "new directory created but protection failed; inspect it before use")?;
     }
     #[cfg(unix)]
-    File::open(parent_of(path)).and_then(|directory| directory.sync_all())
+    File::open(parent_of(path))
+        .and_then(|directory| directory.sync_all())
         .map_err(|_| "directory created but parent sync failed; inspect it before use")?;
     Ok(())
 }
@@ -220,7 +241,10 @@ impl Drop for PrivateTestDir {
         // in place rather than attempting to modify permissions or ancestors.
         if let Err(error) = fs::remove_dir_all(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("cannot remove private test directory {:?}: {error}", self.path);
+                eprintln!(
+                    "cannot remove private test directory {:?}: {error}",
+                    self.path
+                );
             }
         }
     }
@@ -233,7 +257,8 @@ fn private_test_dir_in(base: &Path) -> Result<PrivateTestDir, &'static str> {
         return Err("private test base must be absolute");
     }
     let mut random = [0u8; 16];
-    rand::rngs::OsRng.try_fill_bytes(&mut random)
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut random)
         .map_err(|_| "cannot generate private test directory name")?;
     let path = base.join(format!("decentralhost-test-{}", hex::encode(random)));
     // No chmod of a preexisting object. The production initializer audits
@@ -251,14 +276,16 @@ pub(super) fn private_test_dir() -> PrivateTestDir {
     // An explicit override is a single requested base, not permission to
     // bypass its audit or silently fall back elsewhere.
     if let Some(base) = std::env::var_os("DH_TEST_PRIVATE_ROOT") {
-        return private_test_dir_in(Path::new(&base))
-            .unwrap_or_else(|error| panic!("DH_TEST_PRIVATE_ROOT failed the production directory policy: {error}"));
+        return private_test_dir_in(Path::new(&base)).unwrap_or_else(|error| {
+            panic!("DH_TEST_PRIVATE_ROOT failed the production directory policy: {error}")
+        });
     }
     // Standard %TEMP% may have an ancestor granting other users mutation
     // rights. Prefer per-user application data, then the user's home, then
     // the configured OS temp directory if its entire chain is acceptable.
     // No process-global environment mutation, including in parallel tests.
-    let mut candidates: Vec<PathBuf> = ["LOCALAPPDATA", "USERPROFILE"].iter()
+    let mut candidates: Vec<PathBuf> = ["LOCALAPPDATA", "USERPROFILE"]
+        .iter()
         .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
         .collect();
     candidates.push(std::env::temp_dir());
@@ -278,7 +305,9 @@ struct PendingFile(PathBuf, bool);
 #[cfg(not(any(target_os = "linux", windows)))]
 impl Drop for PendingFile {
     fn drop(&mut self) {
-        if self.1 { let _ = fs::remove_file(&self.0); }
+        if self.1 {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -304,18 +333,26 @@ impl Drop for PendingWindowsFile {
 
 #[cfg(windows)]
 pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
-    use std::os::windows::fs::MetadataExt;
     use rand::RngCore;
+    use std::os::windows::fs::MetadataExt;
     let guard = check_private_parent(path)?;
     let path = guard.path();
     let mut random = [0u8; 16];
-    rand::rngs::OsRng.try_fill_bytes(&mut random)
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut random)
         .map_err(|_| "cannot generate temporary envelope name")?;
     let temp = format!(".owner-{}.pending.dhwe", hex::encode(random));
     let leaf = path.file_name().ok_or("missing Windows publication leaf")?;
-    let file = crate::owner_file_windows::create_private_at(guard.parent(), std::ffi::OsStr::new(&temp))?;
-    let mut pending = PendingWindowsFile { file, published: false };
-    let metadata = pending.file.metadata().map_err(|_| "cannot inspect new private Windows file")?;
+    let file =
+        crate::owner_file_windows::create_private_at(guard.parent(), std::ffi::OsStr::new(&temp))?;
+    let mut pending = PendingWindowsFile {
+        file,
+        published: false,
+    };
+    let metadata = pending
+        .file
+        .metadata()
+        .map_err(|_| "cannot inspect new private Windows file")?;
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
         return Err("new Windows object is not a regular non-reparse file");
     }
@@ -324,7 +361,10 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     crash_checkpoint("temporary_created");
     #[cfg(test)]
     crash_during_write(&mut pending.file, bytes);
-    pending.file.write_all(bytes).and_then(|_| pending.file.sync_all())
+    pending
+        .file
+        .write_all(bytes)
+        .and_then(|_| pending.file.sync_all())
         .map_err(|_| "cannot write workload key envelope")?;
     #[cfg(test)]
     crash_checkpoint("data_synced");
@@ -353,7 +393,8 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     let parent = parent_of(path);
     let mut random = [0u8; 16];
     use rand::RngCore;
-    rand::rngs::OsRng.try_fill_bytes(&mut random)
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut random)
         .map_err(|_| "cannot generate temporary envelope name")?;
     let temporary_path = parent.join(format!(".owner-{}.pending.dhwe", hex::encode(random)));
     let mut file = {
@@ -364,7 +405,8 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        options.open(&temporary_path)
+        options
+            .open(&temporary_path)
             .map_err(|_| "cannot create temporary workload key envelope")?
     };
     // Install the cleanup guard only after exclusive creation succeeds.
@@ -380,7 +422,8 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
         crash_checkpoint("temporary_created");
         #[cfg(test)]
         crash_during_write(&mut file, bytes);
-        file.write_all(bytes).and_then(|_| file.sync_all())
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
             .map_err(|_| "cannot write workload key envelope")
     })();
     drop(file);
@@ -402,7 +445,8 @@ pub(super) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'sta
     #[cfg(test)]
     crash_checkpoint("temporary_removed");
     #[cfg(unix)]
-    parent_handle.sync_all()
+    parent_handle
+        .sync_all()
         .map_err(|_| "envelope published but directory sync failed; verify the saved file")?;
     drop(parent_handle);
     #[cfg(test)]
@@ -460,26 +504,37 @@ mod tests {
 
     fn run_crash_child(path: &Path, stage: &str) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "owner_file_access::tests::crash_child", "--nocapture"])
+            .args([
+                "--exact",
+                "owner_file_access::tests::crash_child",
+                "--nocapture",
+            ])
             .env(CRASH_STAGE_ENV, stage)
             .env(CRASH_TARGET_ENV, path)
-            .status().unwrap();
+            .status()
+            .unwrap();
         assert_eq!(status.code(), Some(CRASH_CODE), "checkpoint {stage}");
     }
 
     fn read_private_bytes(path: &Path) -> Vec<u8> {
         use std::io::Read;
         let mut bytes = Vec::new();
-        open_regular(path, true).unwrap().read_to_end(&mut bytes).unwrap();
+        open_regular(path, true)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
         bytes
     }
 
     fn pending_files(dir: &Path) -> Vec<PathBuf> {
-        fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path())
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
             .filter(|path| {
                 let name = path.file_name().unwrap().to_string_lossy();
                 name.starts_with(".owner-") && name.ends_with(".pending.dhwe")
-            }).collect()
+            })
+            .collect()
     }
 
     #[test]

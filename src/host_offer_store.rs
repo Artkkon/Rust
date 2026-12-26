@@ -28,7 +28,9 @@ impl HostOfferStore {
     pub fn open_for_node(instance_id: &str) -> Result<Self, String> {
         if instance_id.is_empty()
             || instance_id.len() > 64
-            || !instance_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == 45 || byte == 95)
+            || !instance_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == 45 || byte == 95)
         {
             return Err("invalid node state instance id".to_string());
         }
@@ -63,8 +65,9 @@ impl HostOfferStore {
             if encoded.len() as u64 > MAX_STORE_BYTES {
                 return Err("host offer store exceeds the maximum supported size".to_string());
             }
-            serde_json::from_slice::<PersistedState>(&encoded)
-                .map_err(|error| format!("host offer store is corrupt; refusing unsafe reset: {error}"))?
+            serde_json::from_slice::<PersistedState>(&encoded).map_err(|error| {
+                format!("host offer store is corrupt; refusing unsafe reset: {error}")
+            })?
         } else {
             PersistedState {
                 schema_version: SCHEMA_VERSION,
@@ -84,33 +87,47 @@ impl HostOfferStore {
         if state.local_offer.offer_version == 0
             || state.local_offer.issued_at_unix > now.saturating_add(60)
             || state.local_offer.expires_at_unix <= state.local_offer.issued_at_unix
-            || state.local_offer.expires_at_unix.saturating_sub(state.local_offer.issued_at_unix)
+            || state
+                .local_offer
+                .expires_at_unix
+                .saturating_sub(state.local_offer.issued_at_unix)
                 > HostOffer::MAX_LIFETIME_SECS
         {
-            return Err("persisted local host offer has invalid version or lifetime; refusing unsafe reset".to_string());
+            return Err(
+                "persisted local host offer has invalid version or lifetime; refusing unsafe reset"
+                    .to_string(),
+            );
         }
         let local_offer_expired = state.local_offer.expires_at_unix <= now;
         if local_offer_expired {
             state.local_offer.renew(now)?;
         }
-        state.local_offer.validate_at(now)
+        state
+            .local_offer
+            .validate_at(now)
             .map_err(|reason| format!("persisted local host offer is invalid: {reason}"))?;
         if state.remote_offers.len() > MAX_REMOTE_PUBLISHERS {
-            return Err("persisted remote host offer catalogue exceeds its configured bound".to_string());
+            return Err(
+                "persisted remote host offer catalogue exceeds its configured bound".to_string(),
+            );
         }
         for (peer_id, offer) in &state.remote_offers {
             if peer_id.is_empty() || peer_id.len() > 128 {
                 return Err("persisted remote host offer has an invalid publisher id".to_string());
             }
             if offer.expires_at_unix > now {
-                offer.validate_at(now)
-                    .map_err(|reason| format!("persisted remote offer from {peer_id} is invalid: {reason}"))?;
+                offer.validate_at(now).map_err(|reason| {
+                    format!("persisted remote offer from {peer_id} is invalid: {reason}")
+                })?;
             }
         }
 
         let expired_remote_count = state.remote_offers.len();
-        state.remote_offers.retain(|_, offer| offer.expires_at_unix > now);
-        let changed = first_run || local_offer_expired || state.remote_offers.len() != expired_remote_count;
+        state
+            .remote_offers
+            .retain(|_, offer| offer.expires_at_unix > now);
+        let changed =
+            first_run || local_offer_expired || state.remote_offers.len() != expired_remote_count;
         let store = Self {
             state_dir,
             state,
@@ -140,8 +157,10 @@ impl HostOfferStore {
         now: u64,
     ) -> Result<HostOffer, String> {
         let mut next = self.state.clone();
-        next.local_offer.update_prices(storage, bandwidth, ram, vram, gpu_second, now)?;
-        next.local_offer.validate_at(now)
+        next.local_offer
+            .update_prices(storage, bandwidth, ram, vram, gpu_second, now)?;
+        next.local_offer
+            .validate_at(now)
             .map_err(|reason| format!("updated local host offer is invalid: {reason}"))?;
         self.commit(next)?;
         Ok(self.state.local_offer.clone())
@@ -150,7 +169,8 @@ impl HostOfferStore {
     pub fn renew_local_offer(&mut self, now: u64) -> Result<HostOffer, String> {
         let mut next = self.state.clone();
         next.local_offer.renew(now)?;
-        next.local_offer.validate_at(now)
+        next.local_offer
+            .validate_at(now)
             .map_err(|reason| format!("renewed local host offer is invalid: {reason}"))?;
         self.commit(next)?;
         Ok(self.state.local_offer.clone())
@@ -171,7 +191,9 @@ impl HostOfferStore {
             Some(existing) if offer.offer_version < existing.offer_version => {
                 return Err("stale_offer_version");
             }
-            Some(existing) if offer.offer_version == existing.offer_version && *existing == offer => {
+            Some(existing)
+                if offer.offer_version == existing.offer_version && *existing == offer =>
+            {
                 return Ok(existing.offer_version);
             }
             Some(existing) if offer.offer_version == existing.offer_version => {
@@ -185,7 +207,8 @@ impl HostOfferStore {
 
         let version = offer.offer_version;
         let mut next = self.state.clone();
-        next.remote_offers.insert(authenticated_peer_id.to_string(), offer);
+        next.remote_offers
+            .insert(authenticated_peer_id.to_string(), offer);
         self.commit(next).map_err(|_| "offer_persistence_failed")?;
         Ok(version)
     }
@@ -193,7 +216,8 @@ impl HostOfferStore {
     pub fn prune_expired_remote(&mut self, now: u64) -> Result<usize, String> {
         let mut next = self.state.clone();
         let before = next.remote_offers.len();
-        next.remote_offers.retain(|_, offer| offer.expires_at_unix > now);
+        next.remote_offers
+            .retain(|_, offer| offer.expires_at_unix > now);
         let removed = before - next.remote_offers.len();
         if removed > 0 {
             self.commit(next)?;
@@ -218,11 +242,14 @@ impl HostOfferStore {
             return Err("host offer store would exceed the maximum supported size".to_string());
         }
         let target = self.state_dir.join("host-offers.json");
-        let temporary = self.state_dir.join(format!("host-offers.{}.tmp", std::process::id()));
+        let temporary = self
+            .state_dir
+            .join(format!("host-offers.{}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         set_private_file_options(&mut options);
-        let mut file = options.open(&temporary)
+        let mut file = options
+            .open(&temporary)
             .map_err(|error| format!("cannot create temporary host offer store: {error}"))?;
         let write_result = file.write_all(&encoded).and_then(|_| file.sync_all());
         if let Err(error) = write_result {
@@ -232,13 +259,14 @@ impl HostOfferStore {
         drop(file);
         if let Err(error) = atomic_replace(&temporary, &target) {
             let _ = fs::remove_file(&temporary);
-            return Err(format!("cannot atomically replace host offer store: {error}"));
+            return Err(format!(
+                "cannot atomically replace host offer store: {error}"
+            ));
         }
         sync_state_directory(&self.state_dir)?;
         Ok(())
     }
 }
-
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -251,7 +279,10 @@ fn ensure_absolute(path: PathBuf) -> Result<PathBuf, String> {
     if path.is_absolute() {
         Ok(path)
     } else {
-        Err("node state directory must be an absolute path; refusing to use the working directory".to_string())
+        Err(
+            "node state directory must be an absolute path; refusing to use the working directory"
+                .to_string(),
+        )
     }
 }
 
@@ -270,7 +301,13 @@ fn state_directory() -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME").ok_or("HOME is not configured")?;
-        return ensure_absolute(PathBuf::from(home).join("Library").join("Application Support").join("DecentralHost").join("node-state"));
+        return ensure_absolute(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("DecentralHost")
+                .join("node-state"),
+        );
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -278,7 +315,13 @@ fn state_directory() -> Result<PathBuf, String> {
             return ensure_absolute(PathBuf::from(root).join("decentralhost").join("node"));
         }
         let home = std::env::var_os("HOME").ok_or("HOME is not configured")?;
-        return ensure_absolute(PathBuf::from(home).join(".local").join("state").join("decentralhost").join("node"));
+        return ensure_absolute(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("decentralhost")
+                .join("node"),
+        );
     }
     #[allow(unreachable_code)]
     Err("unsupported operating system for node state directory".to_string())
@@ -330,10 +373,12 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> std::io::Resu
         fn MoveFileExW(existing_name: *const u16, new_name: *const u16, flags: u32) -> i32;
     }
     let source_wide: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination_wide: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
-    let result = unsafe {
-        MoveFileExW(source_wide.as_ptr(), destination_wide.as_ptr(), 0x1 | 0x8)
-    };
+    let destination_wide: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let result = unsafe { MoveFileExW(source_wide.as_ptr(), destination_wide.as_ptr(), 0x1 | 0x8) };
     if result == 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -344,7 +389,6 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     #[test]
     fn first_open_persists_default_and_restart_preserves_version() {
@@ -368,7 +412,9 @@ mod tests {
         let dir = fixture.path().to_path_buf();
         {
             let mut store = HostOfferStore::open(dir.clone()).unwrap();
-            let updated = store.update_local_prices(100, 50, 20, 10, 5, unix_now()).unwrap();
+            let updated = store
+                .update_local_prices(100, 50, 20, 10, 5, unix_now())
+                .unwrap();
             assert_eq!(updated.offer_version, 2);
             assert_eq!(updated.price_per_mb_storage, 100);
         }
@@ -388,23 +434,34 @@ mod tests {
         let offer = HostOffer::new_default(unix_now());
         {
             let mut store = HostOfferStore::open(dir.clone()).unwrap();
-            assert_eq!(store.store_remote_offer(peer, offer.clone(), unix_now()), Ok(1));
+            assert_eq!(
+                store.store_remote_offer(peer, offer.clone(), unix_now()),
+                Ok(1)
+            );
         }
         {
             let mut store = HostOfferStore::open(dir.clone()).unwrap();
             assert_eq!(store.remote_offers().get(peer), Some(&offer));
-            assert_eq!(store.store_remote_offer(peer, offer.clone(), unix_now()), Ok(1));
+            assert_eq!(
+                store.store_remote_offer(peer, offer.clone(), unix_now()),
+                Ok(1)
+            );
             let mut conflict = offer.clone();
             conflict.price_per_mb_storage += 1;
-            assert_eq!(store.store_remote_offer(peer, conflict, unix_now()), Err("conflicting_offer_version"));
+            assert_eq!(
+                store.store_remote_offer(peer, conflict, unix_now()),
+                Err("conflicting_offer_version")
+            );
             let mut newer = offer.clone();
             newer.offer_version = 2;
             assert_eq!(store.store_remote_offer(peer, newer, unix_now()), Ok(2));
             let stale = offer.clone();
-            assert_eq!(store.store_remote_offer(peer, stale, unix_now()), Err("stale_offer_version"));
+            assert_eq!(
+                store.store_remote_offer(peer, stale, unix_now()),
+                Err("stale_offer_version")
+            );
         }
     }
-
 
     #[test]
     fn expired_remote_offers_are_pruned_on_restart() {

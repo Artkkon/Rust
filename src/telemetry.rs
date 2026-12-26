@@ -143,7 +143,13 @@ impl ServiceReceipt {
         ram_mb: u32,
         vram_mb: u32,
     ) -> Self {
-        let billing = host_offer.calculate_split(protocol_policy, operation, bytes_processed, ram_mb, vram_mb);
+        let billing = host_offer.calculate_split(
+            protocol_policy,
+            operation,
+            bytes_processed,
+            ram_mb,
+            vram_mb,
+        );
         let timestamp_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

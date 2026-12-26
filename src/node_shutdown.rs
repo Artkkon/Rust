@@ -33,7 +33,9 @@ impl Signals {
             })
         }
         #[cfg(not(any(unix, windows)))]
-        Err(io::Error::other("node shutdown signals unsupported on this platform"))
+        Err(io::Error::other(
+            "node shutdown signals unsupported on this platform",
+        ))
     }
 
     pub(super) async fn wait(&mut self) -> io::Result<&'static str> {
@@ -47,10 +49,14 @@ impl Signals {
                 event = self.interrupt.recv() => (event, names.0),
                 event = self.terminate.recv() => (event, names.1),
             };
-            event.map(|_| name).ok_or_else(|| io::Error::other("shutdown signal stream closed"))
+            event
+                .map(|_| name)
+                .ok_or_else(|| io::Error::other("shutdown signal stream closed"))
         }
         #[cfg(not(any(unix, windows)))]
-        Err(io::Error::other("node shutdown signals unsupported on this platform"))
+        Err(io::Error::other(
+            "node shutdown signals unsupported on this platform",
+        ))
     }
 }
 
@@ -62,7 +68,9 @@ const QUEUE_DEPTH: usize = 16;
 // its suffix as another command. EOF alone never stops a headless node.
 fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     let mut bytes = Vec::new();
-    let n = reader.take((MAX_FRAME + 2) as u64).read_until(b'\n', &mut bytes)?;
+    let n = reader
+        .take((MAX_FRAME + 2) as u64)
+        .read_until(b'\n', &mut bytes)?;
     if n == 0 {
         return Ok(None);
     }
@@ -73,10 +81,17 @@ fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<String>> {
         }
     }
     if bytes.len() > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "local control frame exceeds 4096 bytes"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local control frame exceeds 4096 bytes",
+        ));
     }
-    String::from_utf8(bytes).map(Some)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "local control frame is not UTF-8"))
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local control frame is not UTF-8",
+        )
+    })
 }
 
 pub(super) fn control_reader() -> io::Result<mpsc::Receiver<io::Result<String>>> {
@@ -84,24 +99,26 @@ pub(super) fn control_reader() -> io::Result<mpsc::Receiver<io::Result<String>>>
     // Detached OS thread: only this thread owns stdin and it never owns node
     // state, keys or transport. Dropping rx unblocks a pending channel send.
     // A read already blocked in the OS ends at process exit, not runtime drop.
-    std::thread::Builder::new().name("dh-local-control".into()).spawn(move || {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
-        loop {
-            match read_frame(&mut reader) {
-                Ok(Some(line)) => {
-                    if tx.blocking_send(Ok(line)).is_err() {
+    std::thread::Builder::new()
+        .name("dh-local-control".into())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            loop {
+                match read_frame(&mut reader) {
+                    Ok(Some(line)) => {
+                        if tx.blocking_send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = tx.blocking_send(Err(error));
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(error) => {
-                    let _ = tx.blocking_send(Err(error));
-                    break;
-                }
             }
-        }
-    })?;
+        })?;
     Ok(rx)
 }
 
@@ -123,7 +140,10 @@ mod tests {
     fn control_frames_are_bounded_before_parsing() {
         let mut good = vec![b'x'; MAX_FRAME];
         good.extend_from_slice(b"\r\n");
-        assert_eq!(read_frame(&mut Cursor::new(good)).unwrap().unwrap().len(), MAX_FRAME);
+        assert_eq!(
+            read_frame(&mut Cursor::new(good)).unwrap().unwrap().len(),
+            MAX_FRAME
+        );
         let mut large = Cursor::new(vec![b'x'; MAX_FRAME * 100]);
         assert!(read_frame(&mut large).is_err());
         assert_eq!(large.position(), (MAX_FRAME + 2) as u64);
@@ -133,12 +153,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signal_child() {
-        let Some(path) = std::env::var_os("DH_SHUTDOWN_TEST_CHILD_DIR") else { return };
+        let Some(path) = std::env::var_os("DH_SHUTDOWN_TEST_CHILD_DIR") else {
+            return;
+        };
         let path = std::path::PathBuf::from(path);
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let mut signals = Signals::install().unwrap();
-            let lock = crate::process_lock::ProcessLock::acquire(&path.join("host-offers.lock")).unwrap();
+            let lock =
+                crate::process_lock::ProcessLock::acquire(&path.join("host-offers.lock")).unwrap();
             let _reader = control_reader().unwrap();
             std::fs::write(path.join("ready"), b"ready").unwrap();
             let name = signals.wait().await.unwrap();
@@ -164,22 +190,37 @@ mod tests {
         }
         for (signal, name) in [(libc::SIGINT, "SIGINT"), (libc::SIGTERM, "SIGTERM")] {
             let dir = crate::owner_file_access::private_test_dir();
-            let mut child = ChildGuard(Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "node_shutdown::tests::signal_child", "--nocapture"])
-                .env("DH_SHUTDOWN_TEST_CHILD_DIR", dir.path())
-                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
-                .spawn().unwrap());
+            let mut child = ChildGuard(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "node_shutdown::tests::signal_child",
+                        "--nocapture",
+                    ])
+                    .env("DH_SHUTDOWN_TEST_CHILD_DIR", dir.path())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
             let _stdin = child.0.stdin.take().unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
             while !dir.path().join("ready").exists() {
-                assert!(child.0.try_wait().unwrap().is_none(), "child exited before signal registration");
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "child exited before signal registration"
+                );
                 assert!(Instant::now() < deadline, "child did not become ready");
                 std::thread::sleep(Duration::from_millis(20));
             }
             let lock = dir.path().join("host-offers.lock");
             assert!(crate::process_lock::ProcessLock::acquire(&lock).is_err());
             // Only signal the child we just spawned.
-            assert_eq!(unsafe { libc::kill(child.0.id() as libc::pid_t, signal) }, 0);
+            assert_eq!(
+                unsafe { libc::kill(child.0.id() as libc::pid_t, signal) },
+                0
+            );
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if let Some(status) = child.0.try_wait().unwrap() {
@@ -189,7 +230,10 @@ mod tests {
                 assert!(Instant::now() < deadline, "runtime hung with stdin open");
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert_eq!(std::fs::read_to_string(dir.path().join("stopped")).unwrap(), name);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("stopped")).unwrap(),
+                name
+            );
             assert!(crate::process_lock::ProcessLock::acquire(&lock).is_ok());
         }
     }

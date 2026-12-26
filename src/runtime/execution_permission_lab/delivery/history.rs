@@ -1,6 +1,6 @@
 //! Host-local evidence for the first recorded acknowledgement of a context.
 //! No peer-selected path, network lookup, overwrite, repair or retransmission.
-use super::{QUERY_SIZE, RESPONSE, receipt};
+use super::{receipt, QUERY_SIZE, RESPONSE};
 use crate::owner_file_access::{open_regular, publish_new_private};
 use std::{
     io::{self, Read},

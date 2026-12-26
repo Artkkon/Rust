@@ -35,7 +35,9 @@ impl HostOffer {
     }
 
     pub fn renew(&mut self, now_unix: u64) -> Result<(), String> {
-        self.offer_version = self.offer_version.checked_add(1)
+        self.offer_version = self
+            .offer_version
+            .checked_add(1)
             .ok_or_else(|| "Host offer version exhausted".to_string())?;
         self.issued_at_unix = now_unix;
         self.expires_at_unix = now_unix.saturating_add(Self::DEFAULT_LIFETIME_SECS);
@@ -51,7 +53,9 @@ impl HostOffer {
         gpu_sec_price: u64,
         now_unix: u64,
     ) -> Result<(), String> {
-        self.offer_version = self.offer_version.checked_add(1)
+        self.offer_version = self
+            .offer_version
+            .checked_add(1)
             .ok_or_else(|| "Host offer version exhausted".to_string())?;
         self.price_per_mb_storage = storage_price;
         self.price_per_mb_bandwidth = bandwidth_price;
@@ -78,7 +82,10 @@ impl HostOffer {
         }
         if self.workload_capabilities.len() > 32
             || self.privacy_capabilities.len() > 32
-            || self.workload_capabilities.iter().chain(self.privacy_capabilities.iter())
+            || self
+                .workload_capabilities
+                .iter()
+                .chain(self.privacy_capabilities.iter())
                 .any(|value| value.is_empty() || value.len() > 64)
         {
             return Err("invalid_offer_capabilities");
@@ -109,7 +116,8 @@ impl HostOffer {
         vram_mb: u32,
     ) -> BillingSplit {
         let base_cost = match operation {
-            "STORE" => self.store_terms(bytes, ram_mb, vram_mb)
+            "STORE" => self
+                .store_terms(bytes, ram_mb, vram_mb)
                 .into_iter()
                 .map(|(quantity, price)| quantity * price)
                 .sum(),
@@ -133,7 +141,10 @@ impl HostOffer {
 
 impl Default for HostOffer {
     fn default() -> Self {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         Self::new_default(now)
     }
 }
@@ -160,7 +171,9 @@ impl ProtocolEconomicPolicy {
         if fee_bps > 5000 {
             return Err("Protocol fee cannot exceed 50% (5000 bps)".to_string());
         }
-        self.policy_version = self.policy_version.checked_add(1)
+        self.policy_version = self
+            .policy_version
+            .checked_add(1)
             .ok_or_else(|| "Protocol policy version exhausted".to_string())?;
         self.protocol_fee_bps = fee_bps;
         Ok(())

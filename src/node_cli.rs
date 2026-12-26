@@ -44,21 +44,34 @@ pub fn run_entry() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>>
     {
         #[cfg(any(windows, target_os = "linux"))]
         {
-            if name=="demo-dhrp-identity-init"{replica_lab_identity::init(args)?;}
-            else{replica_lab_identity::check(args)?;}
+            if name == "demo-dhrp-identity-init" {
+                replica_lab_identity::init(args)?;
+            } else {
+                replica_lab_identity::check(args)?;
+            }
             return Ok(ExitCode::SUCCESS);
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         return Err("protected laboratory identity is supported on Windows/Linux only".into());
     }
-    if let Some(name @ ("demo-dhrp-receive" | "demo-dhrp-receive-pinned" | "demo-dhrp-multi-receive-pinned" | "demo-dhrp-check" | "demo-dhrp-export" | "demo-dhrp-verify-receipt" | "demo-dhrf-serve-pinned" | "demo-dhrf-multi-serve-pinned")) =
-        command.as_deref().and_then(OsStr::to_str)
+    if let Some(
+        name @ ("demo-dhrp-receive"
+        | "demo-dhrp-receive-pinned"
+        | "demo-dhrp-multi-receive-pinned"
+        | "demo-dhrp-check"
+        | "demo-dhrp-export"
+        | "demo-dhrp-verify-receipt"
+        | "demo-dhrf-serve-pinned"
+        | "demo-dhrf-multi-serve-pinned"),
+    ) = command.as_deref().and_then(OsStr::to_str)
     {
-        replica_lab_node::run(name,args)?;
+        replica_lab_node::run(name, args)?;
         return Ok(ExitCode::SUCCESS);
     }
     if command.as_deref() == Some(OsStr::new("demo-dhpf-serve")) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         runtime.block_on(demo_payload_server::run(args))?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -155,52 +168,76 @@ pub fn run_entry() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>>
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn node_readiness_public_key(mut args: impl Iterator<Item=std::ffi::OsString>)
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let instance = args.next().and_then(|v| v.into_string().ok()).ok_or("missing instance")?;
-    if args.next().is_some() { return Err("unexpected arguments".into()); }
-    let key = identity_backup::existing(&host_offer_store::node_state_directory()?,&instance)?;
+fn node_readiness_public_key(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let instance = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .ok_or("missing instance")?;
+    if args.next().is_some() {
+        return Err("unexpected arguments".into());
+    }
+    let key = identity_backup::existing(&host_offer_store::node_state_directory()?, &instance)?;
     let identity = NodeIdentity { signing_key: key };
-    println!("PeerId: {}", libp2p::PeerId::from(identity.to_libp2p_keypair()?.public()));
-    println!("Ed25519 public key: {}", hex::encode(identity.signing_key.verifying_key().to_bytes()));
+    println!(
+        "PeerId: {}",
+        libp2p::PeerId::from(identity.to_libp2p_keypair()?.public())
+    );
+    println!(
+        "Ed25519 public key: {}",
+        hex::encode(identity.signing_key.verifying_key().to_bytes())
+    );
     Ok(())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn attest_replica_readiness(mut args: impl Iterator<Item=std::ffi::OsString>)
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn attest_replica_readiness(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::path::Path;
     let usage = "attest-replica-readiness <instance> <request> <private-staged-dir> <new-receipt> --expect-request-hash <64 hex>";
-    let instance = args.next().and_then(|v| v.into_string().ok()).ok_or(usage)?;
+    let instance = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .ok_or(usage)?;
     let request = args.next().ok_or(usage)?;
     let directory = args.next().ok_or(usage)?;
     let output = args.next().ok_or(usage)?;
-    if args.next().as_deref() != Some(OsStr::new("--expect-request-hash")) { return Err(usage.into()); }
+    if args.next().as_deref() != Some(OsStr::new("--expect-request-hash")) {
+        return Err(usage.into());
+    }
     let pin = replica_readiness::hash_arg(&args.next().ok_or(usage)?)?;
-    if args.next().is_some() { return Err(usage.into()); }
+    if args.next().is_some() {
+        return Err(usage.into());
+    }
     let request = replica_readiness::Request::load(Path::new(&request), &pin)?;
-    let key = identity_backup::existing(&host_offer_store::node_state_directory()?,&instance)?;
-    let receipt = request.attest(&key,Path::new(&directory))?;
+    let key = identity_backup::existing(&host_offer_store::node_state_directory()?, &instance)?;
+    let receipt = request.attest(&key, Path::new(&directory))?;
     crate::owner_file_access::publish_new_private(Path::new(&output), &receipt)?;
-    replica_readiness::verify_file(&request,Path::new(&output))?;
+    replica_readiness::verify_file(&request, Path::new(&output))?;
     println!("Ciphertext-readiness receipt published. No activation or durability claim.");
     Ok(())
 }
 
-
-
 #[cfg(any(windows, target_os = "linux"))]
-fn attest_repair_candidate(mut args: impl Iterator<Item = std::ffi::OsString>)
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-{
+fn attest_repair_candidate(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use replica_readiness::repair_candidate::{decode, Challenge, LEN};
     let usage = "demo-dhrp-repair-candidate-consent <existing-lab-instance> --expect-peer-id <trusted-peer> <challenge-hex> --expect-challenge <hash> [--probe-directory <empty-private-dir> --record-length <bytes>]";
-    let instance = args.next().and_then(|v| v.into_string().ok()).ok_or(usage)?;
+    let instance = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .ok_or(usage)?;
     if args.next().as_deref() != Some(OsStr::new("--expect-peer-id")) {
         return Err(usage.into());
     }
-    let expected: libp2p::PeerId = args.next().and_then(|v| v.into_string().ok())
-        .ok_or(usage)?.parse()?;
+    let expected: libp2p::PeerId = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .ok_or(usage)?
+        .parse()?;
     let encoded = decode::<LEN>(&args.next().ok_or(usage)?)?;
     if args.next().as_deref() != Some(OsStr::new("--expect-challenge")) {
         return Err(usage.into());
@@ -213,9 +250,14 @@ fn attest_repair_candidate(mut args: impl Iterator<Item = std::ffi::OsString>)
             if args.next().as_deref() != Some(OsStr::new("--record-length")) {
                 return Err(usage.into());
             }
-            let length = args.next().and_then(|v| v.into_string().ok())
-                .ok_or(usage)?.parse::<u32>()?;
-            if args.next().is_some() { return Err(usage.into()); }
+            let length = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or(usage)?
+                .parse::<u32>()?;
+            if args.next().is_some() {
+                return Err(usage.into());
+            }
             Some((directory, length))
         }
         Some(_) => return Err(usage.into()),
@@ -227,8 +269,12 @@ fn attest_repair_candidate(mut args: impl Iterator<Item = std::ffi::OsString>)
     // Existing protected laboratory identity only; no generation or fallback.
     let (key, _lock) = replica_lab_identity::load(&instance, &expected)?;
     let capacity = if let Some((directory, length)) = probe {
-        Some(replica_readiness::repair_candidate::probe_and_sign(&challenge, &key, &directory, length)?)
-    } else { None };
+        Some(replica_readiness::repair_candidate::probe_and_sign(
+            &challenge, &key, &directory, length,
+        )?)
+    } else {
+        None
+    };
     let signature = challenge.sign(&key, replica_lab::clock()?)?;
     println!("Candidate consent signature: {}", hex::encode(signature));
     if let Some(proof) = capacity {
@@ -239,12 +285,11 @@ fn attest_repair_candidate(mut args: impl Iterator<Item = std::ffi::OsString>)
     Ok(())
 }
 
-
 #[cfg(any(windows, target_os = "linux"))]
-fn repair_reservation(mut args: impl Iterator<Item = std::ffi::OsString>)
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-{
-    use replica_readiness::repair_candidate::{decode, Challenge, LEN, reservation};
+fn repair_reservation(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use replica_readiness::repair_candidate::{decode, reservation, Challenge, LEN};
     let usage = "demo-dhrp-repair-reservation init|reserve|sweep <existing-lab-instance> --expect-peer-id <trusted-peer> [<challenge-hex> --expect-challenge <hash> --record-length <bytes>]";
     let mode = args.next().ok_or(usage)?;
     let (instance, expected) = replica_lab_identity::take_pin(&mut args)?;
@@ -259,8 +304,11 @@ fn repair_reservation(mut args: impl Iterator<Item = std::ffi::OsString>)
             if args.next().as_deref() != Some(OsStr::new("--record-length")) {
                 return Err(usage.into());
             }
-            let length = args.next().and_then(|v| v.into_string().ok())
-                .ok_or(usage)?.parse::<u32>()?;
+            let length = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or(usage)?
+                .parse::<u32>()?;
             let challenge = Challenge::parse(encoded, replica_lab::clock()?)?;
             if challenge.hash() != pin || challenge.peer()? != expected {
                 return Err("reservation challenge differs from independent pin or node".into());
@@ -269,11 +317,14 @@ fn repair_reservation(mut args: impl Iterator<Item = std::ffi::OsString>)
         }
         _ => return Err(usage.into()),
     };
-    if args.next().is_some() { return Err(usage.into()); }
+    if args.next().is_some() {
+        return Err(usage.into());
+    }
 
     let (key, _identity_lock) = replica_lab_identity::load(&instance, &expected)?;
     let directory = host_offer_store::node_state_directory()?
-        .join(format!("node-{instance}")).join("repair-reservation");
+        .join(format!("node-{instance}"))
+        .join("repair-reservation");
     match mode.to_str() {
         Some("init") => {
             reservation::initialize(&directory)?;
@@ -281,7 +332,14 @@ fn repair_reservation(mut args: impl Iterator<Item = std::ffi::OsString>)
         }
         Some("sweep") => {
             let live = reservation::sweep(&directory, &expected, replica_lab::clock()?)?;
-            println!("{}", if live { "Live reservation retained." } else { "Reservation slot empty." });
+            println!(
+                "{}",
+                if live {
+                    "Live reservation retained."
+                } else {
+                    "Reservation slot empty."
+                }
+            );
         }
         Some("reserve") => {
             let (challenge, length) = input.ok_or(usage)?;
@@ -296,11 +354,10 @@ fn repair_reservation(mut args: impl Iterator<Item = std::ffi::OsString>)
     Ok(())
 }
 
-
 #[cfg(any(windows, target_os = "linux"))]
-fn repair_stage(mut args: impl Iterator<Item = std::ffi::OsString>)
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-{
+fn repair_stage(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use replica_readiness::repair_candidate::{decode, reservation::staging};
     let usage = "demo-dhrp-repair-stage import|recover <existing-lab-instance> --expect-peer-id <trusted-peer> --expect-ticket <hash> [--ticket <hex> --ciphertext <private-DHDR-file>]";
     let mode = args.next().ok_or(usage)?;
@@ -317,7 +374,9 @@ fn repair_stage(mut args: impl Iterator<Item = std::ffi::OsString>)
             }
             let encoded = decode::<{ staging::TICKET_LEN }>(&args.next().ok_or(usage)?)?;
             let ticket = staging::Ticket::parse(encoded, &pin, replica_lab::clock()?)?;
-            if ticket.peer()? != expected { return Err("staging ticket targets another node".into()); }
+            if ticket.peer()? != expected {
+                return Err("staging ticket targets another node".into());
+            }
             if args.next().as_deref() != Some(OsStr::new("--ciphertext")) {
                 return Err(usage.into());
             }
@@ -325,29 +384,36 @@ fn repair_stage(mut args: impl Iterator<Item = std::ffi::OsString>)
         }
         _ => return Err(usage.into()),
     };
-    if args.next().is_some() { return Err(usage.into()); }
+    if args.next().is_some() {
+        return Err(usage.into());
+    }
 
     let (key, _identity_lock) = replica_lab_identity::load(&instance, &expected)?;
     let directory = host_offer_store::node_state_directory()?
-        .join(format!("node-{instance}")).join("repair-reservation");
+        .join(format!("node-{instance}"))
+        .join("repair-reservation");
     let receipt = if let Some((ticket, path)) = input {
         staging::stage(&directory, &ticket, &key, &path)?
     } else {
         staging::recover(&directory, &expected, &pin)?
     };
-    println!("Candidate staged ciphertext receipt: {}", hex::encode(receipt));
+    println!(
+        "Candidate staged ciphertext receipt: {}",
+        hex::encode(receipt)
+    );
     println!("Staging evidence only; no membership, execution or current authorization claim.");
     Ok(())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn repair_fresh_read(mut args: impl Iterator<Item = std::ffi::OsString>)
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-{
+fn repair_fresh_read(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (instance, expected) = replica_lab_identity::take_pin(&mut args)?;
     let (key, _identity_lock) = replica_lab_identity::load(&instance, &expected)?;
     let directory = host_offer_store::node_state_directory()?
-        .join(format!("node-{instance}")).join("repair-reservation");
+        .join(format!("node-{instance}"))
+        .join("repair-reservation");
     replica_readiness::repair_candidate::reservation::staging::fresh::node(&directory, &key, args)?;
     Ok(())
 }
@@ -388,7 +454,13 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             #[cfg(any(windows, target_os = "linux"))]
             Some("demo-deploy") if args.len() == 7 && args[5] == "--save-recovery-pin" => {
                 let path = std::path::PathBuf::from(&args[6]);
-                if !path.is_absolute() || args[2].parse::<u16>().ok().filter(|n| (1..=64535).contains(n)).is_none() {
+                if !path.is_absolute()
+                    || args[2]
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|n| (1..=64535).contains(n))
+                        .is_none()
+                {
                     return Err(p2p::demo_reprovide::USAGE.into());
                 }
                 p2p::NodeAction::DemoDeploySavingPin(path)
@@ -416,13 +488,26 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let gpu_label = hw
             .gpu
             .as_ref()
-            .map(|g| format!("{} ({}/{} MB VRAM)", g.model, g.available_vram_mb, g.total_vram_mb))
+            .map(|g| {
+                format!(
+                    "{} ({}/{} MB VRAM)",
+                    g.model, g.available_vram_mb, g.total_vram_mb
+                )
+            })
             .unwrap_or_else(|| "none".to_string());
         println!(
             "[TELEMETRY] Node HW: CPU {} cores | RAM {}/{} MB | Disk {} MB | GPU: {}",
             hw.cpu_cores, hw.available_ram_mb, hw.total_ram_mb, hw.available_disk_mb, gpu_label
         );
-        return p2p::run_p2p_node(identity.signing_key, keypair, port, bootstrap, action, shutdown).await;
+        return p2p::run_p2p_node(
+            identity.signing_key,
+            keypair,
+            port,
+            bootstrap,
+            action,
+            shutdown,
+        )
+        .await;
     }
 
     println!("Usage: cargo run -- p2p <port> [bootstrap_multiaddr] [demo-deploy|demo-deploy-bot|demo-deploy-ai|demo-find|demo-gateway|host-relay]");

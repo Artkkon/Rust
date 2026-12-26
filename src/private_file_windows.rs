@@ -23,7 +23,13 @@ impl ProcessUser {
         #[link(name = "Advapi32")]
         unsafe extern "system" {
             fn OpenProcessToken(process: Ptr, access: u32, token: *mut Ptr) -> i32;
-            fn GetTokenInformation(token: Ptr, class: u32, info: Ptr, len: u32, needed: *mut u32) -> i32;
+            fn GetTokenInformation(
+                token: Ptr,
+                class: u32,
+                info: Ptr,
+                len: u32,
+                needed: *mut u32,
+            ) -> i32;
             fn IsValidSid(sid: Ptr) -> i32;
         }
         #[link(name = "Kernel32")]
@@ -34,7 +40,9 @@ impl ProcessUser {
         struct Token(Ptr);
         impl Drop for Token {
             fn drop(&mut self) {
-                unsafe { CloseHandle(self.0); }
+                unsafe {
+                    CloseHandle(self.0);
+                }
             }
         }
         let mut raw_token = null_mut();
@@ -45,13 +53,22 @@ impl ProcessUser {
         let token = Token(raw_token);
         let mut needed = 0u32;
         // TokenUser = 1. First call obtains the required byte length.
-        unsafe { GetTokenInformation(token.0, 1, null_mut(), 0, &mut needed); }
+        unsafe {
+            GetTokenInformation(token.0, 1, null_mut(), 0, &mut needed);
+        }
         if needed < std::mem::size_of::<usize>() as u32 || needed > 65536 {
             return Err("invalid Windows token user size");
         }
         // usize storage ensures alignment for the SID_AND_ATTRIBUTES pointer.
-        let mut buffer = vec![0usize; (needed as usize + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>()];
-        if unsafe { GetTokenInformation(token.0, 1, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
+        let mut buffer = vec![
+            0usize;
+            (needed as usize + std::mem::size_of::<usize>() - 1)
+                / std::mem::size_of::<usize>()
+        ];
+        if unsafe {
+            GetTokenInformation(token.0, 1, buffer.as_mut_ptr().cast(), needed, &mut needed)
+        } == 0
+        {
             return Err("cannot read current Windows user SID");
         }
         let user = Self(buffer);
@@ -101,16 +118,25 @@ impl CreationDescriptor {
         #[link(name = "Advapi32")]
         unsafe extern "system" {
             fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                descriptor: *const u16, revision: u32,
-                output: *mut *mut core::ffi::c_void, size: *mut u32,
+                descriptor: *const u16,
+                revision: u32,
+                output: *mut *mut core::ffi::c_void,
+                size: *mut u32,
             ) -> i32;
         }
         let wide = ProcessUser::current()?.creation_sddl()?;
         let mut descriptor = Self(core::ptr::null_mut());
         // SAFETY: NUL-terminated SDDL with OS-derived SID and writable output pointer.
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide.as_ptr(), 1, &mut descriptor.0, core::ptr::null_mut(),
-        ) } == 0 || descriptor.0.is_null() {
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                1,
+                &mut descriptor.0,
+                core::ptr::null_mut(),
+            )
+        } == 0
+            || descriptor.0.is_null()
+        {
             return Err("cannot build private Windows creation descriptor");
         }
         Ok(descriptor)
@@ -119,7 +145,6 @@ impl CreationDescriptor {
     pub(super) fn as_ptr(&self) -> *mut core::ffi::c_void {
         self.0
     }
-
 }
 
 impl Drop for CreationDescriptor {
@@ -130,7 +155,9 @@ impl Drop for CreationDescriptor {
         }
         if !self.0.is_null() {
             // SAFETY: allocation returned by the SDDL conversion function.
-            unsafe { LocalFree(self.0); }
+            unsafe {
+                LocalFree(self.0);
+            }
         }
     }
 }
@@ -254,7 +281,6 @@ fn set_handle_acl(file: &File, directory: bool, sddl: &str) -> Result<(), String
     Ok(())
 }
 
-
 /// Read the owner and protected DACL on the existing handle; never repair it.
 /// Accept only explicit full-access ACEs for the actual owner (or OWNER RIGHTS)
 /// and SYSTEM, with no inheritance, deny, callback or unknown ACE types.
@@ -272,14 +298,17 @@ pub(crate) fn verify_ancestor_handle(file: &File) -> Result<(), &'static str> {
 /// Explicit, offline node identity repair only. Require the current user as
 /// owner and reject untrusted mutation rights even before the ACL is repaired.
 /// A file (unlike a directory) must not grant other users write/append data.
-pub(crate) fn verify_identity_migration_handle(file: &File, directory: bool) -> Result<(), &'static str> {
+pub(crate) fn verify_identity_migration_handle(
+    file: &File,
+    directory: bool,
+) -> Result<(), &'static str> {
     verify_handle_policy(file, false, Some(directory))
 }
 
 /// Refuse multiply linked secret files before changing their ACL in place.
 pub(crate) fn verify_single_link(file: &File) -> Result<(), &'static str> {
-    use std::os::windows::io::AsRawHandle;
     use core::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
     #[link(name = "Kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandle(handle: *mut c_void, information: *mut u32) -> i32;
@@ -287,8 +316,10 @@ pub(crate) fn verify_single_link(file: &File) -> Result<(), &'static str> {
     // BY_HANDLE_FILE_INFORMATION: 13 DWORDs (three two-DWORD FILETIMEs).
     // nNumberOfLinks is DWORD index 10. The buffer has DWORD alignment.
     let mut information = [0u32; 13];
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), information.as_mut_ptr()) } == 0
-        || information[10] != 1 {
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), information.as_mut_ptr()) }
+        == 0
+        || information[10] != 1
+    {
         return Err("node identity must have exactly one hard link");
     }
     Ok(())
@@ -298,11 +329,22 @@ pub(crate) fn verify_single_link(file: &File) -> Result<(), &'static str> {
 // are not permission to change existing trusted directory entries. Each
 // child is checked independently. Reject every other grant to an untrusted
 // trustee, including DELETE_CHILD, WRITE_ATTRIBUTES, WRITE_DAC and WRITE_OWNER.
-const SAFE_ANCESTOR_GRANTS: u32 =
-    0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0020 |
-    0x0000_0080 | 0x0002_0000 | 0x0010_0000 | 0x8000_0000 | 0x2000_0000;
+const SAFE_ANCESTOR_GRANTS: u32 = 0x0000_0001
+    | 0x0000_0002
+    | 0x0000_0004
+    | 0x0000_0008
+    | 0x0000_0020
+    | 0x0000_0080
+    | 0x0002_0000
+    | 0x0010_0000
+    | 0x8000_0000
+    | 0x2000_0000;
 
-fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> Result<(), &'static str> {
+fn verify_handle_policy(
+    file: &File,
+    private: bool,
+    migration: Option<bool>,
+) -> Result<(), &'static str> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
@@ -310,9 +352,21 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
     type Ptr = *mut c_void;
     #[link(name = "Advapi32")]
     unsafe extern "system" {
-        fn GetSecurityInfo(handle: Ptr, kind: u32, info: u32, owner: *mut Ptr,
-            group: *mut Ptr, dacl: *mut Ptr, sacl: *mut Ptr, descriptor: *mut Ptr) -> u32;
-        fn GetSecurityDescriptorControl(descriptor: Ptr, control: *mut u16, revision: *mut u32) -> i32;
+        fn GetSecurityInfo(
+            handle: Ptr,
+            kind: u32,
+            info: u32,
+            owner: *mut Ptr,
+            group: *mut Ptr,
+            dacl: *mut Ptr,
+            sacl: *mut Ptr,
+            descriptor: *mut Ptr,
+        ) -> u32;
+        fn GetSecurityDescriptorControl(
+            descriptor: Ptr,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
         fn IsValidAcl(acl: Ptr) -> i32;
         fn GetAclInformation(acl: Ptr, info: Ptr, size: u32, class: u32) -> i32;
         fn GetAce(acl: Ptr, index: u32, ace: *mut Ptr) -> i32;
@@ -328,7 +382,9 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
     impl Drop for Local {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                unsafe { LocalFree(self.0); }
+                unsafe {
+                    LocalFree(self.0);
+                }
             }
         }
     }
@@ -354,9 +410,23 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
     let mut dacl = null_mut();
     let mut descriptor = Local(null_mut());
     // SE_FILE_OBJECT; OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
-    if unsafe { GetSecurityInfo(file.as_raw_handle().cast(), 1, 0x1 | 0x4,
-        &mut owner, null_mut(), &mut dacl, null_mut(), &mut descriptor.0) } != 0
-        || descriptor.0.is_null() || owner.is_null() || user.is_null() || dacl.is_null() {
+    if unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle().cast(),
+            1,
+            0x1 | 0x4,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor.0,
+        )
+    } != 0
+        || descriptor.0.is_null()
+        || owner.is_null()
+        || user.is_null()
+        || dacl.is_null()
+    {
         return Err("cannot inspect owner and DACL of private file");
     }
     if unsafe { IsValidSid(owner) == 0 || IsValidSid(user) == 0 } {
@@ -365,9 +435,8 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
     let system = well_known_sid("S-1-5-18")?;
     let owner_rights = well_known_sid("S-1-3-4")?;
     let administrators = well_known_sid("S-1-5-32-544")?;
-    let trusted_installer = well_known_sid(
-        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
-    )?;
+    let trusted_installer =
+        well_known_sid("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")?;
     let trusted = |sid: Ptr| unsafe {
         EqualSid(sid, user) != 0
             || EqualSid(sid, system.0) != 0
@@ -375,7 +444,8 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
             || EqualSid(sid, trusted_installer.0) != 0
     };
     if ((private || migration.is_some()) && unsafe { EqualSid(owner, user) } == 0)
-        || (!private && migration.is_none() && !trusted(owner)) {
+        || (!private && migration.is_none() && !trusted(owner))
+    {
         return Err("Windows object has an untrusted owner");
     }
 
@@ -384,13 +454,25 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
     if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0
         || control & 0x0004 == 0
         || (private && control & 0x1000 == 0)
-        || unsafe { IsValidAcl(dacl) } == 0 {
+        || unsafe { IsValidAcl(dacl) } == 0
+    {
         return Err("Windows object requires a valid DACL (protected for private objects)");
     }
-    let mut size = AclSize { count: 0, used: 0, free: 0 };
-    if unsafe { GetAclInformation(dacl, (&mut size as *mut AclSize).cast(),
-        std::mem::size_of::<AclSize>() as u32, 2) } == 0
-        || (private && size.count != 2) {
+    let mut size = AclSize {
+        count: 0,
+        used: 0,
+        free: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut size as *mut AclSize).cast(),
+            std::mem::size_of::<AclSize>() as u32,
+            2,
+        )
+    } == 0
+        || (private && size.count != 2)
+    {
         return Err("cannot inspect Windows DACL or invalid private grant count");
     }
     let mut owner_grant = false;
@@ -405,19 +487,28 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
         // and type before reading the variable-length SID.
         let ptr = ace.cast::<u8>();
         let (kind, flags, len) = unsafe {
-            (*ptr, *ptr.add(1), u16::from_le_bytes([*ptr.add(2), *ptr.add(3)]) as usize)
+            (
+                *ptr,
+                *ptr.add(1),
+                u16::from_le_bytes([*ptr.add(2), *ptr.add(3)]) as usize,
+            )
         };
         // Ordinary allow/deny ACEs have the same header and SID layout.
         // Object-specific, conditional, callback and unknown ACEs fail closed.
-        if len < 16 || (private && (kind != 0 || flags != 0))
-            || (!private && (!matches!(kind, 0 | 1) || flags & !0x1f != 0)) {
+        if len < 16
+            || (private && (kind != 0 || flags != 0))
+            || (!private && (!matches!(kind, 0 | 1) || flags & !0x1f != 0))
+        {
             return Err("unsupported ACE in Windows DACL");
         }
-        let mask = unsafe { u32::from_le_bytes([*ptr.add(4), *ptr.add(5), *ptr.add(6), *ptr.add(7)]) };
+        let mask =
+            unsafe { u32::from_le_bytes([*ptr.add(4), *ptr.add(5), *ptr.add(6), *ptr.add(7)]) };
         let sid = unsafe { ptr.add(8) };
         let subauthorities = unsafe { *sid.add(1) } as usize;
-        if 16 + 4 * subauthorities != len || (private && mask != 0x001f01ff)
-            || unsafe { IsValidSid(sid.cast()) } == 0 {
+        if 16 + 4 * subauthorities != len
+            || (private && mask != 0x001f01ff)
+            || unsafe { IsValidSid(sid.cast()) } == 0
+        {
             return Err("invalid private file ACE");
         }
         let sid = sid.cast::<c_void>();
@@ -430,16 +521,22 @@ fn verify_handle_policy(file: &File, private: bool, migration: Option<bool>) -> 
             }
             let allowed = if migration == Some(false) {
                 SAFE_ANCESTOR_GRANTS & !(0x2 | 0x4)
-            } else { SAFE_ANCESTOR_GRANTS };
-            if !trusted(sid) && unsafe { EqualSid(sid, owner_rights.0) } == 0
-                && mask & !allowed != 0 {
+            } else {
+                SAFE_ANCESTOR_GRANTS
+            };
+            if !trusted(sid)
+                && unsafe { EqualSid(sid, owner_rights.0) } == 0
+                && mask & !allowed != 0
+            {
                 return Err("untrusted Windows ancestor grants mutation or deletion rights");
             }
             continue;
         }
         if unsafe { EqualSid(sid, system.0) } != 0 && !system_grant {
             system_grant = true;
-        } else if unsafe { EqualSid(sid, user) != 0 || EqualSid(sid, owner_rights.0) != 0 } && !owner_grant {
+        } else if unsafe { EqualSid(sid, user) != 0 || EqualSid(sid, owner_rights.0) != 0 }
+            && !owner_grant
+        {
             owner_grant = true;
         } else {
             return Err("unexpected trustee in private file DACL");
@@ -462,17 +559,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ancestor");
         std::fs::create_dir(&path).unwrap();
-        let file = OpenOptions::new().read(true)
+        let file = OpenOptions::new()
+            .read(true)
             .access_mode(0x8000_0000 | 0x0002_0000 | 0x0004_0000)
             .custom_flags(0x0020_0000 | 0x0200_0000)
-            .open(&path).unwrap();
+            .open(&path)
+            .unwrap();
         for grant in ["FR", "0x00000004", "0x00000002", "FX"] {
             let acl = format!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;{grant};;;WD)");
             set_handle_acl(&file, true, &acl).unwrap();
             assert!(verify_ancestor_handle(&file).is_ok(), "{grant}");
             assert!(verify_private_handle(&file).is_err());
         }
-        for grant in ["FA", "FW", "0x00000040", "0x00000100", "0x00010000", "0x00040000", "0x00080000"] {
+        for grant in [
+            "FA",
+            "FW",
+            "0x00000040",
+            "0x00000100",
+            "0x00010000",
+            "0x00040000",
+            "0x00080000",
+        ] {
             let acl = format!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;{grant};;;WD)");
             set_handle_acl(&file, true, &acl).unwrap();
             assert!(verify_ancestor_handle(&file).is_err(), "{grant}");
@@ -481,7 +588,12 @@ mod tests {
         set_handle_acl(&file, true, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OIIO;FA;;;WD)").unwrap();
         assert!(verify_ancestor_handle(&file).is_ok());
         // A broad allow is not made acceptable by guessing deny/group effects.
-        set_handle_acl(&file, true, "D:P(D;;0x00000040;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;WD)").unwrap();
+        set_handle_acl(
+            &file,
+            true,
+            "D:P(D;;0x00000040;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;WD)",
+        )
+        .unwrap();
         assert!(verify_ancestor_handle(&file).is_err());
         restrict_windows_handle_acl(&file, true).unwrap();
         assert!(verify_private_handle(&file).is_ok());
@@ -501,7 +613,10 @@ mod tests {
         let mut defaulted = 1;
         // SAFETY: the descriptor and token buffers stay alive through comparison.
         unsafe {
-            assert_ne!(GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut defaulted), 0);
+            assert_ne!(
+                GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut defaulted),
+                0
+            );
             assert!(!owner.is_null());
             assert_eq!(defaulted, 0);
             assert_ne!(EqualSid(owner, process_user.sid()), 0);
@@ -513,29 +628,39 @@ mod tests {
         let dir = crate::owner_file_access::private_test_dir();
         let parent = dir.path().join("parent");
         std::fs::create_dir(&parent).unwrap();
-        let parent_handle = OpenOptions::new().read(true)
+        let parent_handle = OpenOptions::new()
+            .read(true)
             .access_mode(0x8000_0000 | 0x0002_0000 | 0x0004_0000)
             .custom_flags(0x0020_0000 | 0x0200_0000)
-            .open(&parent).unwrap();
+            .open(&parent)
+            .unwrap();
         // An inheritable Everyone grant would be unsafe on child objects.
-        set_handle_acl(&parent_handle, true,
-            "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)").unwrap();
+        set_handle_acl(
+            &parent_handle,
+            true,
+            "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)",
+        )
+        .unwrap();
         let child = parent.join("private");
         crate::owner_file_access::init_private_directory(&child).unwrap();
-        let child_guard = crate::owner_file_access::check_private_parent(&child.join("probe")).unwrap();
+        let child_guard =
+            crate::owner_file_access::check_private_parent(&child.join("probe")).unwrap();
         verify_private_handle(child_guard.parent()).unwrap();
         assert!(crate::owner_file_access::init_private_directory(&child).is_err());
         // Direct native creation under the same audited parent with inherited
         // Everyone grants tests the creation descriptor, not a later repair.
         let file_path = parent.join("private-file");
         let guard = crate::owner_file_windows::lock_parent(&file_path).unwrap();
-        let mut file = crate::owner_file_windows::create_private_at(guard.parent(), guard.leaf()).unwrap();
+        let mut file =
+            crate::owner_file_windows::create_private_at(guard.parent(), guard.leaf()).unwrap();
         verify_private_handle(&file).unwrap();
         use std::io::Write;
         file.write_all(b"test bytes").unwrap();
         file.sync_all().unwrap();
         drop(file);
-        assert!(crate::owner_file_windows::create_private_at(guard.parent(), guard.leaf()).is_err());
+        assert!(
+            crate::owner_file_windows::create_private_at(guard.parent(), guard.leaf()).is_err()
+        );
         let reopened = File::open(&file_path).unwrap();
         verify_private_handle(&reopened).unwrap();
         assert_eq!(std::fs::read(&file_path).unwrap(), b"test bytes");
@@ -545,9 +670,12 @@ mod tests {
     fn rejects_broadened_dacl_without_repairing_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("acl-test");
-        let file = OpenOptions::new().write(true).create_new(true)
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
             .access_mode(0x4000_0000 | 0x0002_0000 | 0x0004_0000)
-            .open(&path).unwrap();
+            .open(&path)
+            .unwrap();
         restrict_windows_handle_acl(&file, false).unwrap();
         verify_private_handle(&file).unwrap();
         set_handle_acl(&file, false, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FR;;;WD)").unwrap();

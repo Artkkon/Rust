@@ -4,8 +4,8 @@
 //! hosts. Persistent owner-key storage and execution-key delivery are separate
 //! stages.
 
-use crate::tenant_identity::WorkloadId;
 use crate::privacy_profile::PrivacyProfile;
+use crate::tenant_identity::WorkloadId;
 use crate::workload_keys::WorkloadKeyMaterial;
 use hpke::{
     aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable,
@@ -87,7 +87,12 @@ impl OwnerWrappedWorkloadKey {
     /// Public context only; callers must authenticate the signed envelope
     /// before treating these fields as an owner-approved context.
     pub(crate) fn context(&self) -> (WorkloadId, u64, PrivacyProfile, [u8; 32]) {
-        (self.workload_id, self.key_epoch, self.privacy_profile, self.manifest_hash)
+        (
+            self.workload_id,
+            self.key_epoch,
+            self.privacy_profile,
+            self.manifest_hash,
+        )
     }
 
     pub fn seal(

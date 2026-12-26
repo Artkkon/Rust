@@ -77,7 +77,10 @@ impl HandoffPlan {
             return false;
         }
 
-        let mut primaries = set.members.iter().filter(|m| m.state == ReplicaState::Primary);
+        let mut primaries = set
+            .members
+            .iter()
+            .filter(|m| m.state == ReplicaState::Primary);
         let Some(primary) = primaries.next() else {
             return false;
         };
@@ -90,7 +93,10 @@ impl HandoffPlan {
 
         set.members.iter().any(|member| {
             member.peer_id == self.new_primary_peer_id
-                && matches!(member.state, ReplicaState::Follower | ReplicaState::WarmStandby)
+                && matches!(
+                    member.state,
+                    ReplicaState::Follower | ReplicaState::WarmStandby
+                )
                 && member.applied_seq >= self.required_applied_seq
                 && member.admitted
                 && member.healthy
@@ -118,8 +124,13 @@ pub fn plan_handoff(
         }
     }
 
-    let mut primaries = set.members.iter().filter(|m| m.state == ReplicaState::Primary);
-    let primary = primaries.next().ok_or(HandoffRejection::PrimaryCountInvalid)?;
+    let mut primaries = set
+        .members
+        .iter()
+        .filter(|m| m.state == ReplicaState::Primary);
+    let primary = primaries
+        .next()
+        .ok_or(HandoffRejection::PrimaryCountInvalid)?;
     if primaries.next().is_some() {
         return Err(HandoffRejection::PrimaryCountInvalid);
     }
@@ -136,7 +147,10 @@ pub fn plan_handoff(
     if candidate.peer_id == primary.peer_id {
         return Err(HandoffRejection::CandidateIsPrimary);
     }
-    if !matches!(candidate.state, ReplicaState::Follower | ReplicaState::WarmStandby) {
+    if !matches!(
+        candidate.state,
+        ReplicaState::Follower | ReplicaState::WarmStandby
+    ) {
         return Err(HandoffRejection::CandidateNotEligibleState);
     }
     if !candidate.admitted {
@@ -174,11 +188,7 @@ pub fn plan_handoff(
 mod tests {
     use super::*;
 
-    fn member(
-        peer_id: &str,
-        state: ReplicaState,
-        applied_seq: u64,
-    ) -> ReplicaMember {
+    fn member(peer_id: &str, state: ReplicaState, applied_seq: u64) -> ReplicaMember {
         ReplicaMember {
             peer_id: peer_id.to_string(),
             state,

@@ -58,7 +58,9 @@ impl PreparedRotation {
             return Err("rotation signer epoch mismatch");
         }
         let signature = Signature::from_bytes(
-            self.bytes[SIGNED_LEN..].try_into().map_err(|_| "invalid rotation signature length")?,
+            self.bytes[SIGNED_LEN..]
+                .try_into()
+                .map_err(|_| "invalid rotation signature length")?,
         );
         current_authority.verify_rotation_preparation(&self.bytes[..SIGNED_LEN], &signature)?;
         let envelope = &self.bytes[ENVELOPE_START..SIGNED_LEN];

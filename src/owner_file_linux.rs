@@ -25,7 +25,10 @@ fn file_name(path: &Path) -> Result<CString, &'static str> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("owner paths must not contain parent traversal");
     }
-    name(path.file_name().ok_or("owner path needs a final file or directory name")?)
+    name(
+        path.file_name()
+            .ok_or("owner path needs a final file or directory name")?,
+    )
 }
 
 fn open_at(parent: &File, name: &CStr, flags: i32, mode: libc::mode_t) -> io::Result<File> {
@@ -40,7 +43,9 @@ fn open_at(parent: &File, name: &CStr, flags: i32, mode: libc::mode_t) -> io::Re
 }
 
 fn check_ancestor(dir: &File) -> Result<(), &'static str> {
-    let m = dir.metadata().map_err(|_| "cannot inspect owner path ancestor")?;
+    let m = dir
+        .metadata()
+        .map_err(|_| "cannot inspect owner path ancestor")?;
     if !m.is_dir() || (m.uid() != 0 && m.uid() != uid()) {
         return Err("owner path ancestor must belong to root or the current user");
     }
@@ -61,10 +66,15 @@ fn checked_walk(path: &Path) -> Result<File, &'static str> {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
-        std::env::current_dir().map_err(|_| "cannot locate current directory")?.join(path)
+        std::env::current_dir()
+            .map_err(|_| "cannot locate current directory")?
+            .join(path)
     };
-    let mut dir = OpenOptions::new().read(true).custom_flags(DIR_FLAGS)
-        .open("/").map_err(|_| "cannot open filesystem root")?;
+    let mut dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(DIR_FLAGS)
+        .open("/")
+        .map_err(|_| "cannot open filesystem root")?;
     check_ancestor(&dir)?;
     for part in absolute.components() {
         match part {
@@ -83,13 +93,17 @@ fn checked_walk(path: &Path) -> Result<File, &'static str> {
 
 fn parent(path: &Path) -> Result<(File, CString), &'static str> {
     let leaf = file_name(path)?;
-    let parent_path = path.parent().filter(|p| !p.as_os_str().is_empty())
+    let parent_path = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     Ok((checked_walk(parent_path)?, leaf))
 }
 
 fn check_private_directory(dir: &File) -> Result<(), &'static str> {
-    let m = dir.metadata().map_err(|_| "cannot inspect owner vault directory")?;
+    let m = dir
+        .metadata()
+        .map_err(|_| "cannot inspect owner vault directory")?;
     if !m.is_dir() || m.uid() != uid() || m.mode() & 0o777 != 0o700 {
         return Err("owner vault directory requires current owner and mode 0700");
     }
@@ -105,10 +119,16 @@ pub(super) fn private_parent(path: &Path) -> Result<File, &'static str> {
 pub(super) fn open_private(path: &Path) -> Result<File, &'static str> {
     let (dir, leaf) = parent(path)?;
     check_private_directory(&dir)?;
-    let file = open_at(&dir, &leaf,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC, 0)
-        .map_err(|_| "cannot open owner envelope without following links")?;
-    let m = file.metadata().map_err(|_| "cannot inspect owner envelope")?;
+    let file = open_at(
+        &dir,
+        &leaf,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|_| "cannot open owner envelope without following links")?;
+    let m = file
+        .metadata()
+        .map_err(|_| "cannot inspect owner envelope")?;
     if !m.is_file() || m.uid() != uid() || m.mode() & 0o077 != 0 {
         return Err("owner envelope requires a regular current-user owner-only file");
     }
@@ -119,9 +139,13 @@ pub(super) fn open_private(path: &Path) -> Result<File, &'static str> {
 pub(super) fn open_state_lock(path: &Path) -> Result<File, &'static str> {
     let (dir, leaf) = parent(path)?;
     check_private_directory(&dir)?;
-    let file = open_at(&dir, &leaf,
-        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC, 0)
-        .map_err(|_| "cannot open private state lock without following links")?;
+    let file = open_at(
+        &dir,
+        &leaf,
+        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|_| "cannot open private state lock without following links")?;
     let m = file.metadata().map_err(|_| "cannot inspect state lock")?;
     if !m.is_file() || m.uid() != uid() || m.mode() & 0o777 != 0o600 || m.nlink() != 1 {
         return Err("state lock must be a single-link current-user regular mode-0600 file");
@@ -132,12 +156,17 @@ pub(super) fn open_state_lock(path: &Path) -> Result<File, &'static str> {
 /// Service-manager credential reads allow searchable, non-listable
 /// ancestor directories; never follow links or read a writable secret.
 pub(super) fn open_service_credential(path: &Path) -> Result<File, &'static str> {
-    if !path.is_absolute() { return Err("credential path must be absolute"); }
+    if !path.is_absolute() {
+        return Err("credential path must be absolute");
+    }
     let leaf = file_name(path)?;
     let parent_path = path.parent().ok_or("missing credential directory")?;
     let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let mut dir = OpenOptions::new().read(true).custom_flags(flags)
-        .open("/").map_err(|_| "cannot open credential filesystem root")?;
+    let mut dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open("/")
+        .map_err(|_| "cannot open credential filesystem root")?;
     check_ancestor(&dir)?;
     for part in parent_path.components() {
         match part {
@@ -151,12 +180,22 @@ pub(super) fn open_service_credential(path: &Path) -> Result<File, &'static str>
             _ => return Err("unsupported credential path component"),
         }
     }
-    let file = open_at(&dir, &leaf,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC, 0)
-        .map_err(|_| "service credential missing or unreadable")?;
-    let m = file.metadata().map_err(|_| "cannot inspect service credential")?;
-    if !m.is_file() || (m.uid() != 0 && m.uid() != uid()) || m.mode() & 0o077 != 0
-        || m.mode() & 0o222 != 0 || m.nlink() != 1 {
+    let file = open_at(
+        &dir,
+        &leaf,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|_| "service credential missing or unreadable")?;
+    let m = file
+        .metadata()
+        .map_err(|_| "cannot inspect service credential")?;
+    if !m.is_file()
+        || (m.uid() != 0 && m.uid() != uid())
+        || m.mode() & 0o077 != 0
+        || m.mode() & 0o222 != 0
+        || m.nlink() != 1
+    {
         return Err("service credential must be a read-only, owner-only regular single-link file");
     }
     Ok(file)
@@ -167,16 +206,29 @@ pub(super) fn open_service_credential(path: &Path) -> Result<File, &'static str>
 /// read permissions until the independently pinned PeerId is verified.
 pub(super) fn open_identity_migration(path: &Path) -> Result<(File, File), &'static str> {
     let (dir, leaf) = parent(path)?;
-    let directory = dir.metadata().map_err(|_| "cannot inspect node identity directory")?;
+    let directory = dir
+        .metadata()
+        .map_err(|_| "cannot inspect node identity directory")?;
     if directory.uid() != uid() || directory.mode() & 0o022 != 0 {
-        return Err("node identity directory must be owned by this user and not writable by others");
+        return Err(
+            "node identity directory must be owned by this user and not writable by others",
+        );
     }
-    let file = open_at(&dir, &leaf,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC, 0)
-        .map_err(|_| "cannot open existing node identity")?;
-    let metadata = file.metadata().map_err(|_| "cannot inspect node identity")?;
-    if !metadata.is_file() || metadata.uid() != uid() || metadata.nlink() != 1
-        || metadata.mode() & 0o022 != 0 {
+    let file = open_at(
+        &dir,
+        &leaf,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|_| "cannot open existing node identity")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect node identity")?;
+    if !metadata.is_file()
+        || metadata.uid() != uid()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o022 != 0
+    {
         return Err("node identity must be a single-link regular file owned by this user and not writable by others");
     }
     Ok((dir, file))
@@ -190,10 +242,13 @@ pub(super) fn init_private_directory(path: &Path) -> Result<(), &'static str> {
     }
     let new_dir = open_at(&dir, &leaf, DIR_FLAGS, 0)
         .map_err(|_| "directory created but cannot open it; inspect before use")?;
-    new_dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+    new_dir
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
         .map_err(|_| "directory created but protection failed; inspect before use")?;
     check_private_directory(&new_dir)?;
-    new_dir.sync_all().and_then(|_| dir.sync_all())
+    new_dir
+        .sync_all()
+        .and_then(|_| dir.sync_all())
         .map_err(|_| "directory created but sync failed; inspect before use")
 }
 
@@ -223,28 +278,46 @@ fn publish_at(dir: &File, leaf: &CStr, bytes: &[u8]) -> Result<(), &'static str>
     check_private_directory(dir)?;
     use rand::RngCore;
     let mut random = [0u8; 16];
-    rand::rngs::OsRng.try_fill_bytes(&mut random)
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut random)
         .map_err(|_| "cannot generate temporary envelope name")?;
     let temp = CString::new(format!(".owner-{}.pending.dhwe", hex::encode(random)))
         .map_err(|_| "invalid temporary envelope name")?;
-    let mut file = open_at(dir, &temp,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600)
-        .map_err(|_| "cannot create temporary workload key envelope")?;
-    let mut pending = Pending { dir, leaf: temp, active: true };
+    let mut file = open_at(
+        dir,
+        &temp,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0o600,
+    )
+    .map_err(|_| "cannot create temporary workload key envelope")?;
+    let mut pending = Pending {
+        dir,
+        leaf: temp,
+        active: true,
+    };
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|_| "cannot set owner-only envelope permissions")?;
     #[cfg(test)]
     crate::owner_file_access::crash_checkpoint("temporary_created");
     #[cfg(test)]
     crate::owner_file_access::crash_during_write(&mut file, bytes);
-    file.write_all(bytes).and_then(|_| file.sync_all())
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
         .map_err(|_| "cannot write workload key envelope")?;
     #[cfg(test)]
     crate::owner_file_access::crash_checkpoint("data_synced");
     // SAFETY: both names resolve in the very same checked directory fd.
     // linkat without AT_SYMLINK_FOLLOW never replaces an existing leaf.
-    if unsafe { libc::linkat(dir.as_raw_fd(), pending.leaf.as_ptr(),
-        dir.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+    if unsafe {
+        libc::linkat(
+            dir.as_raw_fd(),
+            pending.leaf.as_ptr(),
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            0,
+        )
+    } != 0
+    {
         return Err(match io::Error::last_os_error().kind() {
             io::ErrorKind::AlreadyExists => "workload key envelope destination already exists",
             _ => "cannot publish workload key envelope (filesystem must support hard links)",

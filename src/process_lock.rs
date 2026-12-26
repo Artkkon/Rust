@@ -59,12 +59,18 @@ impl ProcessLock {
         let file = {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let _parent = crate::owner_file_access::check_private_parent(path)?;
-            let file = fs::OpenOptions::new().read(true).write(true)
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-                .open(path).map_err(|e| format!("cannot open state lock: {e}"))?;
+                .open(path)
+                .map_err(|e| format!("cannot open state lock: {e}"))?;
             let metadata = file.metadata().map_err(|e| e.to_string())?;
-            if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o777 != 0o600
+                || metadata.nlink() != 1
+            {
                 return Err("unsafe state lock file".into());
             }
             file
@@ -74,13 +80,21 @@ impl ProcessLock {
 
         match file.try_lock() {
             Ok(()) => (),
-            Err(TryLockError::WouldBlock) => return Err(format!("node state is already locked ({path:?}); another process holds the OS lock")),
-            Err(TryLockError::Error(e)) => return Err(format!("cannot acquire OS state lock {path:?}: {e}")),
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "node state is already locked ({path:?}); another process holds the OS lock"
+                ))
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("cannot acquire OS state lock {path:?}: {e}"))
+            }
         }
         // On Windows an exclusive lock can also block other handles' reads.
         // Validate only after acquiring, using the very same handle.
         let mut marker = Vec::with_capacity(MARKER.len() + 1);
-        (&file).take((MARKER.len() + 1) as u64).read_to_end(&mut marker)
+        (&file)
+            .take((MARKER.len() + 1) as u64)
+            .read_to_end(&mut marker)
             .map_err(|e| format!("cannot read state lock marker: {e}"))?;
         if marker.as_slice() != MARKER {
             return Err(format!("legacy or invalid state lock ({path:?}); stop ALL old and new processes using this directory before offline inspection/migration; no automatic removal"));
@@ -107,7 +121,11 @@ mod tests {
         let path = dir.path().join("host-offers.lock");
         let first = ProcessLock::acquire(&path).unwrap();
         assert!(ProcessLock::acquire(&path).is_err());
-        assert!(fs::OpenOptions::new().write(true).create_new(true).open(&path).is_err());
+        assert!(fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .is_err());
         drop(first);
         assert_eq!(fs::read(&path).unwrap(), MARKER);
         let second = ProcessLock::acquire(&path).unwrap();
@@ -161,7 +179,9 @@ mod tests {
 
     #[test]
     fn child_holds_lock() {
-        let Some(dir) = std::env::var_os(CHILD_DIR) else { return };
+        let Some(dir) = std::env::var_os(CHILD_DIR) else {
+            return;
+        };
         let dir = std::path::PathBuf::from(dir);
         let _lock = ProcessLock::acquire(&dir.join("host-offers.lock")).unwrap();
         fs::write(dir.join("ready"), b"ready").unwrap();
@@ -180,14 +200,26 @@ mod tests {
     fn abrupt_subprocess_exit_releases_lock_without_unlink() {
         let dir = crate::owner_file_access::private_test_dir();
         let path = dir.path().join("host-offers.lock");
-        let mut child = ChildGuard(Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "process_lock::tests::child_holds_lock", "--nocapture"])
-            .env(CHILD_DIR, dir.path())
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().unwrap());
+        let mut child = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process_lock::tests::child_holds_lock",
+                    "--nocapture",
+                ])
+                .env(CHILD_DIR, dir.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let deadline = Instant::now() + Duration::from_secs(15);
         while !dir.path().join("ready").exists() {
-            assert!(child.0.try_wait().unwrap().is_none(), "child exited before locking");
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "child exited before locking"
+            );
             assert!(Instant::now() < deadline, "child did not acquire lock");
             std::thread::sleep(Duration::from_millis(20));
         }

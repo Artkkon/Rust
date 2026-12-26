@@ -1,10 +1,10 @@
 //! Explicit private IPv4 only. Neither endpoint is taken from a received frame.
-use super::{Pending, Saved, Scope, VerifyingKey, context, query, receive};
+use super::{context, query, receive, Pending, Saved, Scope, VerifyingKey};
 use crate::{
     demo_payload_session::invalid,
-    demo_payload_transport::{EXCHANGE, Listener, bounded, dial_at, parse_lan_ip},
+    demo_payload_transport::{bounded, dial_at, parse_lan_ip, Listener, EXCHANGE},
 };
-use libp2p::{PeerId, identity::Keypair};
+use libp2p::{identity::Keypair, PeerId};
 use sha2::{Digest, Sha256};
 use std::{io, net::Ipv4Addr, path::Path};
 

@@ -59,7 +59,8 @@ where
     F: FnOnce(&Scope) -> Result<[u8; 64], &'static str>,
 {
     tokio::time::timeout(SESSION_LIMIT, async {
-        if actual_host != &approved.host || local_client != &approved.client
+        if actual_host != &approved.host
+            || local_client != &approved.client
             || approved.challenge != [0; 32]
         {
             return Err(invalid("demo client peer or local approval mismatch"));
@@ -103,13 +104,19 @@ where
                 Ok(Some(bytes))
             }
         }
-    }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "demo client session timed out"))?
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "demo client session timed out"))?
 }
 
 #[cfg(test)]
 pub(super) mod test_io {
     use futures::io::{AsyncRead, AsyncWrite};
-    use std::{io, pin::Pin, task::{Context, Poll}};
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
     use tokio::io::{AsyncRead as TokioRead, AsyncWrite as TokioWrite, DuplexStream, ReadBuf};
 
     #[tokio::test]
@@ -162,7 +169,11 @@ pub(super) mod test_io {
     pub(crate) struct Duplex(pub DuplexStream);
 
     impl AsyncRead for Duplex {
-        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
             let mut read = ReadBuf::new(buf);
             match TokioRead::poll_read(Pin::new(&mut self.0), cx, &mut read) {
                 Poll::Ready(Ok(())) => Poll::Ready(Ok(read.filled().len())),
@@ -172,7 +183,11 @@ pub(super) mod test_io {
         }
     }
     impl AsyncWrite for Duplex {
-        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
             TokioWrite::poll_write(Pin::new(&mut self.0), cx, buf)
         }
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

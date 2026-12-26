@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-const MAGIC: &[u8;6] = b"DHNR\x00\x01";
+const MAGIC: &[u8; 6] = b"DHNR\x00\x01";
 const MAX: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,29 +24,38 @@ pub(super) enum Mode {
 impl Mode {
     fn parse(value: u8) -> Result<Self, Error> {
         match value {
-            1 => Ok(Self::Dpapi), 2 => Ok(Self::SystemHost),
-            3 => Ok(Self::SystemTpm), 4 => Ok(Self::UserHost),
-            5 => Ok(Self::UserTpm), _ => Err("unknown restore protection mode".into()),
+            1 => Ok(Self::Dpapi),
+            2 => Ok(Self::SystemHost),
+            3 => Ok(Self::SystemTpm),
+            4 => Ok(Self::UserHost),
+            5 => Ok(Self::UserTpm),
+            _ => Err("unknown restore protection mode".into()),
         }
     }
 
     fn local(self) -> bool {
         #[cfg(windows)]
-        { self == Self::Dpapi }
+        {
+            self == Self::Dpapi
+        }
         #[cfg(target_os = "linux")]
-        { self != Self::Dpapi }
+        {
+            self != Self::Dpapi
+        }
     }
 }
 
 pub(super) struct Intent {
     pub(super) expected: PeerId,
     mode: Mode,
-    backup_hash: [u8;32],
+    backup_hash: [u8; 32],
 }
 
 fn path(root: &Path, instance: &str) -> Result<PathBuf, Error> {
     identity::validate_instance_id(instance)?;
-    if !root.is_absolute() { return Err("restore root must be absolute".into()); }
+    if !root.is_absolute() {
+        return Err("restore root must be absolute".into());
+    }
     Ok(root.join(format!("restore-node-{instance}.dhnr")))
 }
 
@@ -62,37 +71,68 @@ fn encode(instance: &str, intent: &Intent) -> Vec<u8> {
 
 pub(super) fn read(root: &Path, instance: &str) -> Result<Option<Intent>, Error> {
     let path = path(root, instance)?;
-    if !identity::exists_checked(&path)? { return Ok(None); }
+    if !identity::exists_checked(&path)? {
+        return Ok(None);
+    }
     let file = crate::owner_file_access::open_regular(&path, true)?;
     let mut bytes = Vec::new();
-    file.take((MAX+1) as u64).read_to_end(&mut bytes)?;
+    file.take((MAX + 1) as u64).read_to_end(&mut bytes)?;
     let start = 40;
     let end = start + instance.len();
-    if bytes.len() <= end || bytes.len() > MAX || !bytes.starts_with(MAGIC)
+    if bytes.len() <= end
+        || bytes.len() > MAX
+        || !bytes.starts_with(MAGIC)
         || bytes.get(39).copied() != Some(instance.len() as u8)
-        || bytes.get(start..end) != Some(instance.as_bytes()) {
+        || bytes.get(start..end) != Some(instance.as_bytes())
+    {
         return Err("invalid or cross-instance node restore intent".into());
     }
     let mode = Mode::parse(bytes[6])?;
-    if !mode.local() { return Err("restore intent belongs to another OS".into()); }
-    let backup_hash = bytes[7..39].try_into().map_err(|_| "invalid restore hash")?;
+    if !mode.local() {
+        return Err("restore intent belongs to another OS".into());
+    }
+    let backup_hash = bytes[7..39]
+        .try_into()
+        .map_err(|_| "invalid restore hash")?;
     let expected = std::str::from_utf8(&bytes[end..])?.parse()?;
-    let intent = Intent { expected, mode, backup_hash };
-    if encode(instance, &intent) != bytes { return Err("noncanonical restore intent".into()); }
+    let intent = Intent {
+        expected,
+        mode,
+        backup_hash,
+    };
+    if encode(instance, &intent) != bytes {
+        return Err("noncanonical restore intent".into());
+    }
     Ok(Some(intent))
 }
 
 /// Either publish the first intent, or verify exact retry context.
 /// No creation of a node directory occurs here.
-pub(super) fn reserve(root: &Path, instance: &str, record: &[u8],
-    expected: &PeerId, mode: Mode, legacy: &Path) -> Result<(), Error> {
+pub(super) fn reserve(
+    root: &Path,
+    instance: &str,
+    record: &[u8],
+    expected: &PeerId,
+    mode: Mode,
+    legacy: &Path,
+) -> Result<(), Error> {
     let destination = path(root, instance)?;
-    if !mode.local() { return Err("restore protection mode is not supported on this OS".into()); }
-    if identity::exists_checked(legacy)? { return Err("legacy key exists; restore refused".into()); }
-    let wanted = Intent { expected: expected.clone(), mode, backup_hash: *blake3::hash(record).as_bytes() };
+    if !mode.local() {
+        return Err("restore protection mode is not supported on this OS".into());
+    }
+    if identity::exists_checked(legacy)? {
+        return Err("legacy key exists; restore refused".into());
+    }
+    let wanted = Intent {
+        expected: expected.clone(),
+        mode,
+        backup_hash: *blake3::hash(record).as_bytes(),
+    };
     if let Some(old) = read(root, instance)? {
         if encode(instance, &old) != encode(instance, &wanted) {
-            return Err("restore retry requires original backup, trusted PeerId and protection mode".into());
+            return Err(
+                "restore retry requires original backup, trusted PeerId and protection mode".into(),
+            );
         }
         return Ok(());
     }
@@ -109,7 +149,9 @@ pub(super) fn reserve(root: &Path, instance: &str, record: &[u8],
 }
 
 pub(super) fn verify_key(key: &SigningKey, expected: &PeerId) -> Result<(), Error> {
-    let identity = NodeIdentity { signing_key: key.clone() };
+    let identity = NodeIdentity {
+        signing_key: key.clone(),
+    };
     if &PeerId::from(identity.to_libp2p_keypair()?.public()) != expected {
         return Err("restored key conflicts with durable expected PeerId".into());
     }
@@ -126,9 +168,13 @@ pub(super) fn load(root: &Path, instance: &str, intent: &Intent) -> Result<Signi
     let key = {
         let backend = std::env::var_os("DH_NODE_IDENTITY_BACKEND");
         let creds = std::env::var_os("CREDENTIALS_DIRECTORY");
-        crate::identity_systemd::load_if_bound(instance, &directory,
-            backend.as_deref(), creds.as_deref().map(Path::new))?
-            .ok_or("restored node requires bound systemd credential; no raw fallback")?
+        crate::identity_systemd::load_if_bound(
+            instance,
+            &directory,
+            backend.as_deref(),
+            creds.as_deref().map(Path::new),
+        )?
+        .ok_or("restored node requires bound systemd credential; no raw fallback")?
     };
     verify_key(&key, &intent.expected)?;
     Ok(key)
@@ -137,16 +183,25 @@ pub(super) fn load(root: &Path, instance: &str, intent: &Intent) -> Result<Signi
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     fn mode() -> Mode {
         #[cfg(windows)]
-        { Mode::Dpapi }
+        {
+            Mode::Dpapi
+        }
         #[cfg(target_os = "linux")]
-        { Mode::SystemHost }
+        {
+            Mode::SystemHost
+        }
     }
     fn peer() -> PeerId {
         let key = SigningKey::generate(&mut rand_crypto::rng());
-        PeerId::from(NodeIdentity { signing_key: key }.to_libp2p_keypair().unwrap().public())
+        PeerId::from(
+            NodeIdentity { signing_key: key }
+                .to_libp2p_keypair()
+                .unwrap()
+                .public(),
+        )
     }
 
     #[test]
@@ -164,7 +219,11 @@ mod tests {
         assert!(reserve(root.path(), "9001", b"backup", &peer(), mode(), &legacy).is_err());
         let directory = root.path().join("node-9001");
         crate::owner_file_access::init_private_directory(&directory).unwrap();
-        crate::owner_file_access::publish_new_private(&directory.join("identity.ed25519"), &[9;32]).unwrap();
+        crate::owner_file_access::publish_new_private(
+            &directory.join("identity.ed25519"),
+            &[9; 32],
+        )
+        .unwrap();
         assert!(load(root.path(), "9001", &intent).is_err());
     }
 
@@ -175,9 +234,14 @@ mod tests {
         let legacy = root.path().join("legacy.key");
         reserve(root.path(), "9001", b"backup", &expected, mode(), &legacy).unwrap();
         let bytes = std::fs::read(path(root.path(), "9001").unwrap()).unwrap();
-        crate::owner_file_access::publish_new_private(&path(root.path(), "9002").unwrap(), &bytes).unwrap();
+        crate::owner_file_access::publish_new_private(&path(root.path(), "9002").unwrap(), &bytes)
+            .unwrap();
         assert!(read(root.path(), "9002").is_err());
-        crate::owner_file_access::publish_new_private(&path(root.path(), "9003").unwrap(), b"broken").unwrap();
+        crate::owner_file_access::publish_new_private(
+            &path(root.path(), "9003").unwrap(),
+            b"broken",
+        )
+        .unwrap();
         assert!(read(root.path(), "9003").is_err());
         assert!(read(root.path(), "9004").unwrap().is_none());
     }

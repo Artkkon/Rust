@@ -29,7 +29,9 @@ fn address(ip: Ipv4Addr, port: u16) -> Multiaddr {
 // Restrict experimental LAN to literal RFC1918 addresses. Private IPs
 // are not authentication and may be reachable through NAT or routing.
 pub(super) fn parse_lan_ip(value: &str) -> Result<Ipv4Addr, &'static str> {
-    let ip: Ipv4Addr = value.parse().map_err(|_| "DHPF LAN requires a literal private IPv4 address")?;
+    let ip: Ipv4Addr = value
+        .parse()
+        .map_err(|_| "DHPF LAN requires a literal private IPv4 address")?;
     if !ip.is_private() {
         return Err("DHPF LAN requires an RFC1918 private IPv4 address");
     }
@@ -45,8 +47,14 @@ fn check_source(remote: &Multiaddr, expected: Ipv4Addr) -> io::Result<()> {
     let mut parts = remote.iter();
     match (parts.next(), parts.next(), parts.next()) {
         (Some(Protocol::Ip4(ip)), Some(Protocol::Tcp(port)), None)
-            if ip == expected && port != 0 => Ok(()),
-        _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, "DHPF TCP source differs from local address pin")),
+            if ip == expected && port != 0 =>
+        {
+            Ok(())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "DHPF TCP source differs from local address pin",
+        )),
     }
 }
 
@@ -87,10 +95,16 @@ impl Listener {
     }
 
     pub(super) async fn bind_at(
-        key: &Keypair, port: u16, ip: Ipv4Addr, client_ip: Ipv4Addr,
+        key: &Keypair,
+        port: u16,
+        ip: Ipv4Addr,
+        client_ip: Ipv4Addr,
     ) -> io::Result<Self> {
         if !allowed_pair(ip, client_ip) || (ip.is_private() && port == 0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid DHPF bind or client address"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid DHPF bind or client address",
+            ));
         }
         let mut tcp = transport(key)?;
         tcp.listen_on(ListenerId::next(), address(ip, port))
@@ -104,7 +118,9 @@ impl Listener {
             return Err(io::Error::other("DHPF listener has no TCP port"));
         };
         if addr != address(ip, port) {
-            return Err(io::Error::other("DHPF listener differs from approved bind address"));
+            return Err(io::Error::other(
+                "DHPF listener differs from approved bind address",
+            ));
         }
         Ok(Self {
             tcp,
@@ -117,11 +133,16 @@ impl Listener {
     // Consuming self and closing the listener BEFORE Noise bounds both pending
     // handshakes and established connections. A retry needs fresh local approval.
     pub(super) async fn accept(mut self, expected: PeerId) -> io::Result<Connection> {
-        let (incoming, source) = match poll_fn(|cx| Transport::poll(Pin::new(&mut self.tcp), cx)).await {
-            TransportEvent::Incoming { upgrade, send_back_addr, .. } => (upgrade, send_back_addr),
-            TransportEvent::ListenerError { error, .. } => return Err(error),
-            _ => return Err(io::Error::other("DHPF listener closed")),
-        };
+        let (incoming, source) =
+            match poll_fn(|cx| Transport::poll(Pin::new(&mut self.tcp), cx)).await {
+                TransportEvent::Incoming {
+                    upgrade,
+                    send_back_addr,
+                    ..
+                } => (upgrade, send_back_addr),
+                TransportEvent::ListenerError { error, .. } => return Err(error),
+                _ => return Err(io::Error::other("DHPF listener closed")),
+            };
         drop(self.tcp);
         check_source(&source, self.client_ip)?;
         Connection::pinned(self.local, incoming.await?, expected, Endpoint::Listener)
@@ -133,9 +154,17 @@ pub(super) async fn dial(key: &Keypair, port: u16, expected: PeerId) -> io::Resu
     dial_at(key, Ipv4Addr::LOCALHOST, port, expected).await
 }
 
-pub(super) async fn dial_at(key: &Keypair, ip: Ipv4Addr, port: u16, expected: PeerId) -> io::Result<Connection> {
+pub(super) async fn dial_at(
+    key: &Keypair,
+    ip: Ipv4Addr,
+    port: u16,
+    expected: PeerId,
+) -> io::Result<Connection> {
     if (ip != Ipv4Addr::LOCALHOST && !ip.is_private()) || port == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid DHPF destination"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid DHPF destination",
+        ));
     }
     let mut tcp = transport(key)?;
     let opts = DialOpts {
@@ -201,15 +230,19 @@ impl Connection {
     where
         F: Future<Output = io::Result<T>>,
     {
-        self.exchange_protocol(crate::replica_session::PROTOCOL, session).await
+        self.exchange_protocol(crate::replica_session::PROTOCOL, session)
+            .await
     }
 
-    pub(super) async fn exchange_replica_fetch<T,F>(
-        self,session:impl FnOnce(Stream,PeerId,PeerId)->F,
-    )->io::Result<T>
-    where F:Future<Output=io::Result<T>>,
+    pub(super) async fn exchange_replica_fetch<T, F>(
+        self,
+        session: impl FnOnce(Stream, PeerId, PeerId) -> F,
+    ) -> io::Result<T>
+    where
+        F: Future<Output = io::Result<T>>,
     {
-        self.exchange_protocol(crate::replica_fetch_session::PROTOCOL,session).await
+        self.exchange_protocol(crate::replica_fetch_session::PROTOCOL, session)
+            .await
     }
 
     pub(super) async fn exchange_protocol<T, F>(
@@ -374,9 +407,19 @@ mod address_tests {
         for valid in ["10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.10"] {
             assert!(parse_lan_ip(valid).is_ok());
         }
-        for invalid in ["0.0.0.0", "127.0.0.1", "8.8.8.8", "172.32.0.1",
-            "169.254.1.1", "100.64.0.1", "224.0.0.1", "255.255.255.255",
-            "localhost", "::1", "192.168.1.10:9000"] {
+        for invalid in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "localhost",
+            "::1",
+            "192.168.1.10:9000",
+        ] {
             assert!(parse_lan_ip(invalid).is_err());
         }
         let local = Ipv4Addr::LOCALHOST;
@@ -394,15 +437,32 @@ mod address_tests {
         assert!(check_source(&address(ip, 54321), ip).is_ok());
         assert!(check_source(&address(ip, 0), ip).is_err());
         assert!(check_source(&address(Ipv4Addr::new(192, 168, 1, 21), 54321), ip).is_err());
-        assert!(check_source(&address(ip, 54321).with(Protocol::P2p(Keypair::generate_ed25519().public().to_peer_id())), ip).is_err());
+        assert!(check_source(
+            &address(ip, 54321).with(Protocol::P2p(
+                Keypair::generate_ed25519().public().to_peer_id()
+            )),
+            ip
+        )
+        .is_err());
     }
 
     #[tokio::test]
     async fn transport_rejects_nonapproved_addresses_before_socket_io() {
         let key = Keypair::generate_ed25519();
         let private = Ipv4Addr::new(192, 168, 1, 10);
-        assert!(Listener::bind_at(&key, 9000, Ipv4Addr::UNSPECIFIED, private).await.is_err());
+        assert!(
+            Listener::bind_at(&key, 9000, Ipv4Addr::UNSPECIFIED, private)
+                .await
+                .is_err()
+        );
         assert!(Listener::bind_at(&key, 0, private, private).await.is_err());
-        assert!(dial_at(&key, Ipv4Addr::new(8, 8, 8, 8), 9000, key.public().to_peer_id()).await.is_err());
+        assert!(dial_at(
+            &key,
+            Ipv4Addr::new(8, 8, 8, 8),
+            9000,
+            key.public().to_peer_id()
+        )
+        .await
+        .is_err());
     }
 }

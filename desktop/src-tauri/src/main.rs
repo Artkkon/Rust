@@ -1,24 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::collections::VecDeque;
 use std::thread;
 use sysinfo::Disks;
 
 mod hardware;
 #[cfg(feature = "preview")]
-#[path = "../../../src/privacy_profile.rs"]
-mod privacy_profile;
+mod limits;
 #[cfg(feature = "preview")]
 #[path = "../../../src/manifest.rs"]
 mod manifest;
 #[cfg(feature = "preview")]
-mod limits;
+#[path = "../../../src/privacy_profile.rs"]
+mod privacy_profile;
 use tauri::{Manager, State};
 
 struct NodeProcess {
@@ -58,7 +58,11 @@ fn drive_label(mount: &std::path::Path) -> Option<String> {
         return Some("/".into());
     }
     let bytes = path.as_bytes();
-    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') {
+    if bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
         return Some(path[..2].to_ascii_uppercase());
     }
     None
@@ -114,7 +118,9 @@ fn node_binary_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     }
     let current = std::env::current_exe()
         .map_err(|error| format!("Cannot locate desktop executable: {error}"))?;
-    let directory = current.parent().ok_or("Desktop executable has no parent directory")?;
+    let directory = current
+        .parent()
+        .ok_or("Desktop executable has no parent directory")?;
     #[cfg(target_os = "windows")]
     let candidates = ["decentralhost.exe", "rust.exe"];
     #[cfg(not(target_os = "windows"))]
@@ -143,9 +149,13 @@ fn get_host_snapshot(
     process: State<'_, NodeProcess>,
     monitor: State<'_, Mutex<hardware::Monitor>>,
 ) -> Result<HostSnapshot, String> {
-    let readings = monitor.lock().map_err(|_| "Hardware monitor unavailable")?.sample();
+    let readings = monitor
+        .lock()
+        .map_err(|_| "Hardware monitor unavailable")?
+        .sample();
     let disks = Disks::new_with_refreshed_list();
-    let mut volumes: Vec<_> = disks.iter()
+    let mut volumes: Vec<_> = disks
+        .iter()
         .filter(|disk| disk.total_space() > 0 && disk.available_space() <= disk.total_space())
         .map(|disk| Volume {
             drive: drive_label(disk.mount_point()),
@@ -156,7 +166,10 @@ fn get_host_snapshot(
     volumes.sort_by_key(|volume| std::cmp::Reverse(volume.free_mib));
     let available_disk_mb = volumes.first().map_or(0, |volume| volume.free_mib);
 
-    let mut child = process.node.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut child = process
+        .node
+        .lock()
+        .map_err(|_| "Node process lock poisoned")?;
     let mut node_pid = None;
     let exited = match child.as_mut() {
         Some(running) => match running.child.try_wait() {
@@ -190,13 +203,25 @@ fn get_host_snapshot(
 }
 
 #[tauri::command]
-fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>) -> Result<u32, String> {
+fn start_node(
+    app: tauri::AppHandle,
+    port: u16,
+    process: State<'_, NodeProcess>,
+) -> Result<u32, String> {
     if port == 0 {
         return Err("Port must be between 1 and 65535".to_string());
     }
-    let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut slot = process
+        .node
+        .lock()
+        .map_err(|_| "Node process lock poisoned")?;
     if let Some(node) = slot.as_mut() {
-        if node.child.try_wait().map_err(|error| error.to_string())?.is_none() {
+        if node
+            .child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
             return Ok(node.child.id());
         }
         *slot = None;
@@ -210,21 +235,32 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
         ));
     }
     let log_path = node_log_path()?;
-    let log_dir = log_path.parent().ok_or("Node log path has no parent directory")?;
-    fs::create_dir_all(log_dir).map_err(|error| format!("Cannot create node log directory: {error}"))?;
-    if log_path.metadata().map(|metadata| metadata.len() > 10 * 1024 * 1024).unwrap_or(false) {
+    let log_dir = log_path
+        .parent()
+        .ok_or("Node log path has no parent directory")?;
+    fs::create_dir_all(log_dir)
+        .map_err(|error| format!("Cannot create node log directory: {error}"))?;
+    if log_path
+        .metadata()
+        .map(|metadata| metadata.len() > 10 * 1024 * 1024)
+        .unwrap_or(false)
+    {
         let rotated = log_path.with_extension("log.1");
         if rotated.exists() {
-            fs::remove_file(&rotated).map_err(|error| format!("Cannot rotate old node log: {error}"))?;
+            fs::remove_file(&rotated)
+                .map_err(|error| format!("Cannot rotate old node log: {error}"))?;
         }
-        fs::rename(&log_path, &rotated).map_err(|error| format!("Cannot rotate node log: {error}"))?;
+        fs::rename(&log_path, &rotated)
+            .map_err(|error| format!("Cannot rotate node log: {error}"))?;
     }
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_path)
         .map_err(|error| format!("Cannot open node log: {error}"))?;
-    let stderr_file = log_file.try_clone().map_err(|error| format!("Cannot clone node log handle: {error}"))?;
+    let stderr_file = log_file
+        .try_clone()
+        .map_err(|error| format!("Cannot clone node log handle: {error}"))?;
 
     let mut command = Command::new(executable);
     command
@@ -238,10 +274,18 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
             command.arg(bootstrap.trim());
         }
     }
-    let mut child = command.spawn().map_err(|error| format!("Cannot start node: {error}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Cannot start node: {error}"))?;
     let pid = child.id();
-    let control_stdin = child.stdin.take().ok_or("Node control pipe was not created")?;
-    let stdout: ChildStdout = child.stdout.take().ok_or("Node response pipe was not created")?;
+    let control_stdin = child
+        .stdin
+        .take()
+        .ok_or("Node control pipe was not created")?;
+    let stdout: ChildStdout = child
+        .stdout
+        .take()
+        .ok_or("Node response pipe was not created")?;
     let events = process.events.clone();
     let reader_log_path = log_path.clone();
     thread::spawn(move || {
@@ -256,11 +300,17 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
                     if let Some(payload) = trimmed.strip_prefix("DH_CONTROL_RESPONSE:") {
                         if let Ok(event) = serde_json::from_str::<ControlEvent>(payload) {
                             if let Ok(mut queue) = events.lock() {
-                                if queue.len() >= 1024 { queue.pop_front(); }
+                                if queue.len() >= 1024 {
+                                    queue.pop_front();
+                                }
                                 queue.push_back(event);
                             }
                         }
-                    } else if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(&reader_log_path) {
+                    } else if let Ok(mut log) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&reader_log_path)
+                    {
                         let _ = writeln!(log, "{}", trimmed);
                     }
                 }
@@ -268,7 +318,10 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
             }
         }
     });
-    *slot = Some(ManagedNode { child, control_stdin });
+    *slot = Some(ManagedNode {
+        child,
+        control_stdin,
+    });
     Ok(pid)
 }
 
@@ -287,7 +340,9 @@ fn validate_control_query(query: &str) -> Result<(), String> {
         }
         match key {
             "storage" | "bw" | "ram" | "vram" | "gpu_sec" => {
-                value.parse::<u64>().map_err(|_| "Price parameters must be unsigned integers")?;
+                value
+                    .parse::<u64>()
+                    .map_err(|_| "Price parameters must be unsigned integers")?;
             }
             _ => return Err(format!("Unsupported host-offer parameter: {key}")),
         }
@@ -309,35 +364,62 @@ fn send_node_control(
         "payload": { "query": query }
     });
     let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
-    let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut slot = process
+        .node
+        .lock()
+        .map_err(|_| "Node process lock poisoned")?;
     let node = slot.as_mut().ok_or("Node is not running")?;
-    if node.child.try_wait().map_err(|error| error.to_string())?.is_some() {
+    if node
+        .child
+        .try_wait()
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
         *slot = None;
         return Err("Node process has exited".to_string());
     }
-    node.control_stdin.write_all(&encoded).map_err(|error| format!("Cannot write to node control pipe: {error}"))?;
-    node.control_stdin.write_all(b"\n").map_err(|error| format!("Cannot delimit node control message: {error}"))?;
-    node.control_stdin.flush().map_err(|error| format!("Cannot flush node control pipe: {error}"))?;
+    node.control_stdin
+        .write_all(&encoded)
+        .map_err(|error| format!("Cannot write to node control pipe: {error}"))?;
+    node.control_stdin
+        .write_all(b"\n")
+        .map_err(|error| format!("Cannot delimit node control message: {error}"))?;
+    node.control_stdin
+        .flush()
+        .map_err(|error| format!("Cannot flush node control pipe: {error}"))?;
     Ok(command_id)
 }
 
 #[tauri::command]
-fn update_node_host_offer(query: String, process: State<'_, NodeProcess>) -> Result<String, String> {
+fn update_node_host_offer(
+    query: String,
+    process: State<'_, NodeProcess>,
+) -> Result<String, String> {
     send_node_control(process, "update_host_offer", query)
 }
 
 #[tauri::command]
 fn get_control_events(process: State<'_, NodeProcess>) -> Result<Vec<ControlEvent>, String> {
-    let events = process.events.lock().map_err(|_| "Control event queue lock poisoned")?;
+    let events = process
+        .events
+        .lock()
+        .map_err(|_| "Control event queue lock poisoned")?;
     Ok(events.iter().cloned().collect())
 }
 
 #[tauri::command]
 fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
-    let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
+    let mut slot = process
+        .node
+        .lock()
+        .map_err(|_| "Node process lock poisoned")?;
     if let Some(mut node) = slot.take() {
-        node.child.kill().map_err(|error| format!("Cannot stop node: {error}"))?;
-        node.child.wait().map_err(|error| format!("Cannot reap node process: {error}"))?;
+        node.child
+            .kill()
+            .map_err(|error| format!("Cannot stop node: {error}"))?;
+        node.child
+            .wait()
+            .map_err(|error| format!("Cannot reap node process: {error}"))?;
     }
     Ok(())
 }
@@ -345,7 +427,10 @@ fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
 fn main() {
     let builder = tauri::Builder::default()
         .manage(Mutex::new(hardware::Monitor::default()))
-        .manage(NodeProcess { node: Mutex::new(None), events: Arc::new(Mutex::new(VecDeque::new())) });
+        .manage(NodeProcess {
+            node: Mutex::new(None),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+        });
 
     // Keep the command boundary in Rust even if the webview is modified.
     #[cfg(feature = "preview")]
@@ -385,8 +470,12 @@ mod volume_tests {
     #[test]
     fn labels_do_not_leak_paths() {
         for (path, label) in [
-            ("c:\\", Some("C:")), ("/", Some("/")), ("D:/", Some("D:")),
-            ("/home/test", None), ("D:/data", None), ("\\\\server\\share", None),
+            ("c:\\", Some("C:")),
+            ("/", Some("/")),
+            ("D:/", Some("D:")),
+            ("/home/test", None),
+            ("D:/data", None),
+            ("\\\\server\\share", None),
         ] {
             assert_eq!(drive_label(std::path::Path::new(path)).as_deref(), label);
         }

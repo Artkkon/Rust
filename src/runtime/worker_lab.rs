@@ -235,11 +235,9 @@ fn fixed_guest_requires_complete_output_and_clean_exit() {
             supervise(dir.path(), mode, Duration::from_secs(15), || false).unwrap(),
             expected
         );
-        assert!(
-            fs::read(dir.path().join("reply"))
-                .unwrap()
-                .starts_with(RESPONSE)
-        );
+        assert!(fs::read(dir.path().join("reply"))
+            .unwrap()
+            .starts_with(RESPONSE));
     }
 }
 

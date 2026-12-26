@@ -32,9 +32,14 @@ pub(super) struct Scope {
 }
 
 pub(super) fn validate_record_scope(
-    workload: &[u8; 32], epoch: u32, hash: &[u8; 32], len: u32,
+    workload: &[u8; 32],
+    epoch: u32,
+    hash: &[u8; 32],
+    len: u32,
 ) -> Result<(), &'static str> {
-    if *workload == [0; 32] || !(1..(1u32 << 31)).contains(&epoch) || *hash == [0; 32]
+    if *workload == [0; 32]
+        || !(1..(1u32 << 31)).contains(&epoch)
+        || *hash == [0; 32]
         || !(HEADER_LEN + 16..=MAX_RECORD).contains(&(len as usize))
     {
         return Err("invalid demo payload authorization scope");
@@ -44,7 +49,12 @@ pub(super) fn validate_record_scope(
 
 impl Scope {
     pub(super) fn transcript(&self) -> Result<Vec<u8>, &'static str> {
-        validate_record_scope(&self.workload_id, self.key_epoch, &self.record_hash, self.record_len)?;
+        validate_record_scope(
+            &self.workload_id,
+            self.key_epoch,
+            &self.record_hash,
+            self.record_len,
+        )?;
         if self.client == self.host || self.challenge == [0; 32] {
             return Err("invalid demo payload authorization scope");
         }
@@ -73,7 +83,9 @@ impl Scope {
         if bytes.len() > MAX_TRANSCRIPT {
             return Err("demo scope exceeds transcript limit");
         }
-        let mut rest = bytes.strip_prefix(DOMAIN).ok_or("invalid demo scope domain")?;
+        let mut rest = bytes
+            .strip_prefix(DOMAIN)
+            .ok_or("invalid demo scope domain")?;
         fn take<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], &'static str> {
             if rest.len() < len {
                 return Err("truncated demo scope");
@@ -83,7 +95,9 @@ impl Scope {
             Ok(field)
         }
         fn array<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], &'static str> {
-            take(rest, N)?.try_into().map_err(|_| "invalid demo scope field")
+            take(rest, N)?
+                .try_into()
+                .map_err(|_| "invalid demo scope field")
         }
         fn peer(rest: &mut &[u8]) -> Result<PeerId, &'static str> {
             let len = usize::from(array::<1>(rest)?[0]);
@@ -152,12 +166,19 @@ impl PendingRequest {
         if authority.is_weak() {
             return Err("weak pinned demo workload authority");
         }
-        OsRng.try_fill_bytes(&mut scope.challenge)
+        OsRng
+            .try_fill_bytes(&mut scope.challenge)
             .map_err(|_| "demo challenge entropy unavailable")?;
         scope.transcript()?;
-        let deadline = Instant::now().checked_add(CHALLENGE_TTL)
+        let deadline = Instant::now()
+            .checked_add(CHALLENGE_TTL)
             .ok_or("demo challenge clock overflow")?;
-        Ok(Self { scope, authority, deadline, consumed: false })
+        Ok(Self {
+            scope,
+            authority,
+            deadline,
+            consumed: false,
+        })
     }
 
     pub(super) fn scope(&self) -> &Scope {
@@ -184,12 +205,14 @@ impl PendingRequest {
         {
             return Err("demo authorization scope or authenticated peer mismatch");
         }
-        self.authority.verify_strict(
-            &submitted.transcript()?,
-            &Signature::from_bytes(signature),
-        ).map_err(|_| "invalid demo workload authority signature")?;
+        self.authority
+            .verify_strict(&submitted.transcript()?, &Signature::from_bytes(signature))
+            .map_err(|_| "invalid demo workload authority signature")?;
         self.consumed = true;
-        Ok(AuthorizedRequest { scope: self.scope.clone(), deadline: self.deadline })
+        Ok(AuthorizedRequest {
+            scope: self.scope.clone(),
+            deadline: self.deadline,
+        })
     }
 }
 
@@ -259,9 +282,13 @@ mod tests {
         let mut pending = PendingRequest::issue(scope, key.verifying_key().as_bytes()).unwrap();
         let scope = pending.scope().clone();
         let signature = key.sign(&scope.transcript().unwrap()).to_bytes();
-        let token = pending.authorize(&scope.client, &scope.host, &scope, &signature).unwrap();
+        let token = pending
+            .authorize(&scope.client, &scope.host, &scope, &signature)
+            .unwrap();
         token.check(Operation::Store, &bytes).unwrap();
-        assert!(pending.authorize(&scope.client, &scope.host, &scope, &signature).is_err());
+        assert!(pending
+            .authorize(&scope.client, &scope.host, &scope, &signature)
+            .is_err());
     }
 
     #[test]
@@ -272,23 +299,57 @@ mod tests {
         let signature = key.sign(&scope.transcript().unwrap()).to_bytes();
         let attacker = SigningKey::generate(&mut rand_crypto::rng());
         let wrong_signature = attacker.sign(&scope.transcript().unwrap()).to_bytes();
-        assert!(pending.authorize(&scope.client, &scope.host, &scope, &wrong_signature).is_err());
-        assert!(pending.authorize(&peer(), &scope.host, &scope, &signature).is_err());
-        assert!(pending.authorize(&scope.client, &peer(), &scope, &signature).is_err());
+        assert!(pending
+            .authorize(&scope.client, &scope.host, &scope, &wrong_signature)
+            .is_err());
+        assert!(pending
+            .authorize(&peer(), &scope.host, &scope, &signature)
+            .is_err());
+        assert!(pending
+            .authorize(&scope.client, &peer(), &scope, &signature)
+            .is_err());
         for changed in [
-            Scope { operation: Operation::Fetch, ..scope.clone() },
-            Scope { workload_id: [9; 32], ..scope.clone() },
-            Scope { key_epoch: 2, ..scope.clone() },
-            Scope { record_hash: [9; 32], ..scope.clone() },
-            Scope { record_len: scope.record_len + 1, ..scope.clone() },
-            Scope { client: peer(), ..scope.clone() },
-            Scope { host: peer(), ..scope.clone() },
-            Scope { challenge: [9; 32], ..scope.clone() },
+            Scope {
+                operation: Operation::Fetch,
+                ..scope.clone()
+            },
+            Scope {
+                workload_id: [9; 32],
+                ..scope.clone()
+            },
+            Scope {
+                key_epoch: 2,
+                ..scope.clone()
+            },
+            Scope {
+                record_hash: [9; 32],
+                ..scope.clone()
+            },
+            Scope {
+                record_len: scope.record_len + 1,
+                ..scope.clone()
+            },
+            Scope {
+                client: peer(),
+                ..scope.clone()
+            },
+            Scope {
+                host: peer(),
+                ..scope.clone()
+            },
+            Scope {
+                challenge: [9; 32],
+                ..scope.clone()
+            },
         ] {
             let changed_signature = key.sign(&changed.transcript().unwrap()).to_bytes();
-            assert!(pending.authorize(&scope.client, &scope.host, &changed, &changed_signature).is_err());
+            assert!(pending
+                .authorize(&scope.client, &scope.host, &changed, &changed_signature)
+                .is_err());
         }
-        assert!(pending.authorize(&scope.client, &scope.host, &scope, &signature).is_ok());
+        assert!(pending
+            .authorize(&scope.client, &scope.host, &scope, &signature)
+            .is_ok());
     }
 
     #[test]
@@ -300,10 +361,14 @@ mod tests {
         let mut next = PendingRequest::issue(scope, key.verifying_key().as_bytes()).unwrap();
         let fresh = next.scope().clone();
         assert!(old_scope.challenge != fresh.challenge);
-        assert!(next.authorize(&fresh.client, &fresh.host, &old_scope, &old_signature).is_err());
+        assert!(next
+            .authorize(&fresh.client, &fresh.host, &old_scope, &old_signature)
+            .is_err());
         next.deadline = Instant::now();
         let signature = key.sign(&fresh.transcript().unwrap()).to_bytes();
-        assert!(next.authorize(&fresh.client, &fresh.host, &fresh, &signature).is_err());
+        assert!(next
+            .authorize(&fresh.client, &fresh.host, &fresh, &signature)
+            .is_err());
     }
 
     #[test]
@@ -313,17 +378,32 @@ mod tests {
             let mut pending = PendingRequest::issue(scope, key.verifying_key().as_bytes()).unwrap();
             let actual = pending.scope().clone();
             let signature = key.sign(&actual.transcript().unwrap()).to_bytes();
-            pending.authorize(&actual.client, &actual.host, &actual, &signature).unwrap()
+            pending
+                .authorize(&actual.client, &actual.host, &actual, &signature)
+                .unwrap()
         };
-        assert!(authorize(scope.clone()).check(Operation::Fetch, &bytes).is_err());
+        assert!(authorize(scope.clone())
+            .check(Operation::Fetch, &bytes)
+            .is_err());
         let mut altered = bytes.clone();
         *altered.last_mut().unwrap() ^= 1;
-        assert!(authorize(scope.clone()).check(Operation::Store, &altered).is_err());
-        let wrong = Scope { workload_id: [4; 32], ..scope.clone() };
+        assert!(authorize(scope.clone())
+            .check(Operation::Store, &altered)
+            .is_err());
+        let wrong = Scope {
+            workload_id: [4; 32],
+            ..scope.clone()
+        };
         assert!(authorize(wrong).check(Operation::Store, &bytes).is_err());
-        let wrong = Scope { key_epoch: 2, ..scope.clone() };
+        let wrong = Scope {
+            key_epoch: 2,
+            ..scope.clone()
+        };
         assert!(authorize(wrong).check(Operation::Store, &bytes).is_err());
-        let wrong = Scope { record_len: 1, ..scope.clone() };
+        let wrong = Scope {
+            record_len: 1,
+            ..scope.clone()
+        };
         assert!(PendingRequest::issue(wrong, key.verifying_key().as_bytes()).is_err());
         // Small-order identity point, encoded as Edwards y=1.
         let mut weak = [0; 32];
@@ -337,7 +417,9 @@ mod tests {
         let mut pending = PendingRequest::issue(scope, key.verifying_key().as_bytes()).unwrap();
         let scope = pending.scope().clone();
         let signature = key.sign(&scope.transcript().unwrap()).to_bytes();
-        let mut token = pending.authorize(&scope.client, &scope.host, &scope, &signature).unwrap();
+        let mut token = pending
+            .authorize(&scope.client, &scope.host, &scope, &signature)
+            .unwrap();
         token.deadline = Instant::now();
         assert!(token.record_hash(Operation::Store).is_err());
         assert!(token.check(Operation::Store, &bytes).is_err());

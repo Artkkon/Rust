@@ -24,9 +24,12 @@ fn handshake(
     ]
     .concat();
     let builder = Builder::new("Noise_KK_25519_ChaChaPoly_SHA256".parse().unwrap())
-        .prologue(&prologue).expect("valid local prologue")
-        .local_private_key(local.as_bytes()).expect("valid local private key")
-        .remote_public_key(pin).expect("valid pinned public key");
+        .prologue(&prologue)
+        .expect("valid local prologue")
+        .local_private_key(local.as_bytes())
+        .expect("valid local private key")
+        .remote_public_key(pin)
+        .expect("valid pinned public key");
     if initiator {
         builder.build_initiator()
     } else {

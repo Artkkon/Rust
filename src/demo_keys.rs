@@ -252,7 +252,8 @@ fn read_existing(path: &Path) -> Result<Option<DemoWorkloadKey>, String> {
         #[cfg(windows)]
         let file = open_windows_key_file(path)?;
         #[cfg(not(windows))]
-        let file = File::open(path).map_err(|_| "cannot open demo workload key file".to_string())?;
+        let file =
+            File::open(path).map_err(|_| "cannot open demo workload key file".to_string())?;
         file
     };
     #[cfg(windows)]
@@ -566,9 +567,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o644)).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o644))
+                .unwrap();
             assert!(matches!(read_existing(&path), Err(error) if error.contains("owner-only")));
-            file.set_permissions(fs::Permissions::from_mode(0o600)).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
         }
 
         fs::write(&path, b"corrupt").unwrap();

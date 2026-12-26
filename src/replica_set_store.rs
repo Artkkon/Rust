@@ -7,8 +7,7 @@
 //! tokens in the selected database adapter before enabling tenant writes.
 
 use crate::host_offer_store::{
-    atomic_replace, node_state_directory,
-    set_private_file_options, sync_state_directory,
+    atomic_replace, node_state_directory, set_private_file_options, sync_state_directory,
 };
 use crate::replica_scheduler::{HandoffPlan, ReplicaSet, ReplicaState};
 use std::collections::{BTreeMap, HashSet};
@@ -42,9 +41,9 @@ impl ReplicaSetStore {
     pub fn open_for_node(instance_id: &str) -> Result<Self, String> {
         if instance_id.is_empty()
             || instance_id.len() > 64
-            || !instance_id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-            })
+            || !instance_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         {
             return Err("invalid node state instance id".to_string());
         }
@@ -80,8 +79,9 @@ impl ReplicaSetStore {
             if encoded.len() as u64 > MAX_STORE_BYTES {
                 return Err("replica state exceeds the maximum supported size".to_string());
             }
-            serde_json::from_slice::<PersistedReplicaState>(&encoded)
-                .map_err(|error| format!("replica state is corrupt; refusing unsafe reset: {error}"))?
+            serde_json::from_slice::<PersistedReplicaState>(&encoded).map_err(|error| {
+                format!("replica state is corrupt; refusing unsafe reset: {error}")
+            })?
         } else {
             PersistedReplicaState {
                 schema_version: SCHEMA_VERSION,
@@ -103,7 +103,11 @@ impl ReplicaSetStore {
             validate_replica_set(replica_set)?;
         }
 
-        let store = Self { state_dir, state, _process_lock: process_lock };
+        let store = Self {
+            state_dir,
+            state,
+            _process_lock: process_lock,
+        };
         if first_run {
             store.persist()?;
         }
@@ -117,11 +121,7 @@ impl ReplicaSetStore {
 
     /// Register the initial writer and replica membership for a product.
     /// The initial epoch must be non-zero and exactly one member must be PRIMARY.
-    pub fn create(
-        &mut self,
-        product_id: &str,
-        replica_set: ReplicaSet,
-    ) -> Result<(), String> {
+    pub fn create(&mut self, product_id: &str, replica_set: ReplicaSet) -> Result<(), String> {
         validate_product_id(product_id)?;
         validate_replica_set(&replica_set)?;
         if self.state.replica_sets.contains_key(product_id) {
@@ -131,7 +131,8 @@ impl ReplicaSetStore {
             return Err("replica_set_store_full".to_string());
         }
         let mut next = clone_state(&self.state);
-        next.replica_sets.insert(product_id.to_string(), replica_set);
+        next.replica_sets
+            .insert(product_id.to_string(), replica_set);
         self.commit(next)
     }
 
@@ -144,7 +145,10 @@ impl ReplicaSetStore {
         plan: &HandoffPlan,
         next_set: ReplicaSet,
     ) -> Result<(), String> {
-        let current = self.state.replica_sets.get(product_id)
+        let current = self
+            .state
+            .replica_sets
+            .get(product_id)
             .ok_or_else(|| "replica_set_not_found".to_string())?;
         if !plan.is_current_for(current) {
             return Err("stale_or_invalid_handoff_plan".to_string());
@@ -152,7 +156,9 @@ impl ReplicaSetStore {
         if plan.new_writer_epoch != next_set.writer_epoch {
             return Err("handoff_epoch_mismatch".to_string());
         }
-        let next_primary = next_set.members.iter()
+        let next_primary = next_set
+            .members
+            .iter()
             .find(|member| member.state == ReplicaState::Primary)
             .ok_or_else(|| "next_primary_missing".to_string())?;
         if next_primary.peer_id != plan.new_primary_peer_id {
@@ -172,21 +178,29 @@ impl ReplicaSetStore {
         next_set: ReplicaSet,
     ) -> Result<(), String> {
         validate_product_id(product_id)?;
-        let current = self.state.replica_sets.get(product_id)
+        let current = self
+            .state
+            .replica_sets
+            .get(product_id)
             .ok_or_else(|| "replica_set_not_found".to_string())?;
         if current.writer_epoch != expected_epoch {
             return Err("stale_writer_epoch".to_string());
         }
-        let required_next_epoch = expected_epoch.checked_add(1)
+        let required_next_epoch = expected_epoch
+            .checked_add(1)
             .ok_or_else(|| "writer_epoch_exhausted".to_string())?;
         if next_set.writer_epoch != required_next_epoch {
             return Err("invalid_next_writer_epoch".to_string());
         }
         validate_replica_set(&next_set)?;
-        let old_primary = current.members.iter()
+        let old_primary = current
+            .members
+            .iter()
             .find(|member| member.state == ReplicaState::Primary)
             .ok_or_else(|| "current_primary_missing".to_string())?;
-        let new_primary = next_set.members.iter()
+        let new_primary = next_set
+            .members
+            .iter()
             .find(|member| member.state == ReplicaState::Primary)
             .ok_or_else(|| "next_primary_missing".to_string())?;
         if old_primary.peer_id == new_primary.peer_id {
@@ -230,7 +244,8 @@ impl ReplicaSetStore {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         set_private_file_options(&mut options);
-        let mut file = options.open(&temporary)
+        let mut file = options
+            .open(&temporary)
             .map_err(|error| format!("cannot create temporary replica state: {error}"))?;
         if let Err(error) = file.write_all(&encoded).and_then(|_| file.sync_all()) {
             let _ = fs::remove_file(&temporary);
@@ -256,9 +271,9 @@ fn clone_state(state: &PersistedReplicaState) -> PersistedReplicaState {
 fn validate_product_id(product_id: &str) -> Result<(), String> {
     if product_id.is_empty()
         || product_id.len() > 128
-        || !product_id.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-        })
+        || !product_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         return Err("invalid_product_id".to_string());
     }
@@ -298,7 +313,6 @@ fn validate_replica_set(replica_set: &ReplicaSet) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::replica_scheduler::ReplicaMember;
-
 
     fn member(peer_id: &str, state: ReplicaState, applied_seq: u64) -> ReplicaMember {
         ReplicaMember {
@@ -356,9 +370,14 @@ mod tests {
             let plan = crate::replica_scheduler::plan_handoff(
                 &initial_set(),
                 "host-b",
-                crate::replica_scheduler::HandoffPolicy { require_attestation: true },
-            ).unwrap();
-            store.commit_handoff("product-1", &plan, promoted_set()).unwrap();
+                crate::replica_scheduler::HandoffPolicy {
+                    require_attestation: true,
+                },
+            )
+            .unwrap();
+            store
+                .commit_handoff("product-1", &plan, promoted_set())
+                .unwrap();
         }
         {
             let store = ReplicaSetStore::open(dir.clone()).unwrap();
@@ -375,9 +394,14 @@ mod tests {
         let plan = crate::replica_scheduler::plan_handoff(
             &initial_set(),
             "host-b",
-            crate::replica_scheduler::HandoffPolicy { require_attestation: true },
-        ).unwrap();
-        store.commit_handoff("product-1", &plan, promoted_set()).unwrap();
+            crate::replica_scheduler::HandoffPolicy {
+                require_attestation: true,
+            },
+        )
+        .unwrap();
+        store
+            .commit_handoff("product-1", &plan, promoted_set())
+            .unwrap();
         assert_eq!(
             store.compare_and_swap_writer("product-1", 1, promoted_set()),
             Err("stale_writer_epoch".to_string())
@@ -437,8 +461,11 @@ mod tests {
         let plan = crate::replica_scheduler::plan_handoff(
             &initial_set(),
             "host-b",
-            crate::replica_scheduler::HandoffPolicy { require_attestation: true },
-        ).unwrap();
+            crate::replica_scheduler::HandoffPolicy {
+                require_attestation: true,
+            },
+        )
+        .unwrap();
         let mut unattested_next = promoted_set();
         unattested_next.members[1].attested = false;
         assert_eq!(

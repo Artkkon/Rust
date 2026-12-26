@@ -21,7 +21,10 @@ impl SignedOwnerEnvelope {
         authority: &WorkloadAuthoritySigner,
     ) -> Self {
         let signature = authority.sign_owner_envelope(&signed_bytes(&envelope));
-        Self { envelope, signature }
+        Self {
+            envelope,
+            signature,
+        }
     }
 
     /// The caller must derive the authority from the pinned descriptor,
@@ -42,17 +45,24 @@ impl SignedOwnerEnvelope {
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
         if bytes.len() != FILE_LEN {
-            return Err("invalid signed owner envelope length; unsigned envelopes are not accepted");
+            return Err(
+                "invalid signed owner envelope length; unsigned envelopes are not accepted",
+            );
         }
         if &bytes[..HEADER.len()] != HEADER {
             return Err("unsupported signed owner envelope format");
         }
         let envelope = OwnerWrappedWorkloadKey::from_bytes(&bytes[HEADER.len()..SIGNED_LEN])?;
         let signature = Signature::from_bytes(
-            bytes[SIGNED_LEN..].try_into().map_err(|_| "invalid owner envelope signature length")?,
+            bytes[SIGNED_LEN..]
+                .try_into()
+                .map_err(|_| "invalid owner envelope signature length")?,
         );
         // Structural parsing is not authentication; verify() is mandatory.
-        Ok(Self { envelope, signature })
+        Ok(Self {
+            envelope,
+            signature,
+        })
     }
 }
 
@@ -66,10 +76,7 @@ pub(crate) fn record_hash(bytes: &[u8]) -> Result<[u8; 32], &'static str> {
     Ok(*blake3::hash(bytes).as_bytes())
 }
 
-pub(crate) fn verify_record_hash(
-    bytes: &[u8],
-    expected: &[u8; 32],
-) -> Result<(), &'static str> {
+pub(crate) fn verify_record_hash(bytes: &[u8], expected: &[u8; 32]) -> Result<(), &'static str> {
     if &record_hash(bytes)? != expected {
         return Err("signed owner envelope does not match the trusted hash");
     }
@@ -98,11 +105,17 @@ mod tests {
         let passphrase = RecoveryPassphrase::empty();
         let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
         let id = WorkloadId::from_bytes([7; 32]);
-        let authority = owner.derive_workload_authority(&phrase, &passphrase, id, 1).unwrap();
+        let authority = owner
+            .derive_workload_authority(&phrase, &passphrase, id, 1)
+            .unwrap();
         let key = WorkloadKeyMaterial::generate(id).unwrap();
         let wrapped = OwnerWrappedWorkloadKey::seal(
-            &key, owner.tenant_encryption_public_key(), PrivacyProfile::Standard, [8; 32],
-        ).unwrap();
+            &key,
+            owner.tenant_encryption_public_key(),
+            PrivacyProfile::Standard,
+            [8; 32],
+        )
+        .unwrap();
         let signed = SignedOwnerEnvelope::sign(wrapped, &authority);
         let encoded = signed.to_bytes();
         assert_eq!(encoded.len(), FILE_LEN);
@@ -113,8 +126,12 @@ mod tests {
         // valid HPKE envelope, but cannot authenticate it as the owner.
         let attacker_key = WorkloadKeyMaterial::generate(id).unwrap();
         let replacement = OwnerWrappedWorkloadKey::seal(
-            &attacker_key, owner.tenant_encryption_public_key(), PrivacyProfile::Standard, [8; 32],
-        ).unwrap();
+            &attacker_key,
+            owner.tenant_encryption_public_key(),
+            PrivacyProfile::Standard,
+            [8; 32],
+        )
+        .unwrap();
         let mut forged = encoded.clone();
         forged[HEADER.len()..SIGNED_LEN].copy_from_slice(&replacement.to_bytes());
         let forged = SignedOwnerEnvelope::from_bytes(&forged).unwrap();
@@ -122,22 +139,34 @@ mod tests {
         assert!(SignedOwnerEnvelope::from_bytes(&replacement.to_bytes()).is_err());
 
         for (other_id, epoch) in [(WorkloadId::from_bytes([9; 32]), 1), (id, 2)] {
-            let other = owner.derive_workload_authority(&phrase, &passphrase, other_id, epoch).unwrap();
+            let other = owner
+                .derive_workload_authority(&phrase, &passphrase, other_id, epoch)
+                .unwrap();
             assert!(parsed.verify(&other).is_err());
         }
         let other_phrase = RecoveryPhrase::generate().unwrap();
         let other_owner = TenantRecoveryBundleV2::create(&other_phrase, &passphrase, 0).unwrap();
-        let other = other_owner.derive_workload_authority(&other_phrase, &passphrase, id, 1).unwrap();
+        let other = other_owner
+            .derive_workload_authority(&other_phrase, &passphrase, id, 1)
+            .unwrap();
         assert!(parsed.verify(&other).is_err());
 
         // An RPC-domain signature cannot be replayed as a vault signature.
         let rpc_signature = authority.sign_authorization(&encoded[..SIGNED_LEN]);
         let mut wrong_domain = encoded.clone();
         wrong_domain[SIGNED_LEN..].copy_from_slice(&rpc_signature.to_bytes());
-        assert!(SignedOwnerEnvelope::from_bytes(&wrong_domain).unwrap().verify(&authority).is_err());
+        assert!(SignedOwnerEnvelope::from_bytes(&wrong_domain)
+            .unwrap()
+            .verify(&authority)
+            .is_err());
         assert!(WorkloadAuthoritySigner::verify_authorization(
-            &id, 1, &authority.public_key(), &encoded[..SIGNED_LEN], &signed.signature,
-        ).is_err());
+            &id,
+            1,
+            &authority.public_key(),
+            &encoded[..SIGNED_LEN],
+            &signed.signature,
+        )
+        .is_err());
     }
 
     #[test]
@@ -147,10 +176,16 @@ mod tests {
         let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
         let id = WorkloadId::from_bytes([7; 32]);
         let key = WorkloadKeyMaterial::generate(id).unwrap();
-        let authority = owner.derive_workload_authority(&phrase, &passphrase, id, 1).unwrap();
+        let authority = owner
+            .derive_workload_authority(&phrase, &passphrase, id, 1)
+            .unwrap();
         let wrapped = OwnerWrappedWorkloadKey::seal(
-            &key, owner.tenant_encryption_public_key(), PrivacyProfile::Standard, [8; 32],
-        ).unwrap();
+            &key,
+            owner.tenant_encryption_public_key(),
+            PrivacyProfile::Standard,
+            [8; 32],
+        )
+        .unwrap();
         let mut bytes = SignedOwnerEnvelope::sign(wrapped, &authority).to_bytes();
         assert!(SignedOwnerEnvelope::from_bytes(&bytes[..FILE_LEN - 1]).is_err());
         bytes.push(0);

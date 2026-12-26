@@ -18,7 +18,10 @@ use libp2p::{
     multiaddr::Protocol,
     noise, ping, relay,
     request_response::{self, ProtocolSupport},
-    swarm::{dial_opts::{DialOpts, PeerCondition}, NetworkBehaviour, SwarmEvent},
+    swarm::{
+        dial_opts::{DialOpts, PeerCondition},
+        NetworkBehaviour, SwarmEvent,
+    },
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use serde::{Deserialize, Serialize};
@@ -206,7 +209,9 @@ fn store_host_offer(
         Some(current) if offer.offer_version == current.offer_version && *current == offer => {
             Ok(current.offer_version)
         }
-        Some(current) if offer.offer_version == current.offer_version => Err("conflicting_offer_version"),
+        Some(current) if offer.offer_version == current.offer_version => {
+            Err("conflicting_offer_version")
+        }
         _ => {
             let version = offer.offer_version;
             offers.insert(authenticated_publisher, offer);
@@ -224,8 +229,16 @@ fn update_host_offer_from_query(
     let value = |key: &str, fallback: u64| -> Result<u64, String> {
         query
             .split('&')
-            .find_map(|pair| pair.split_once('=').filter(|(name, _)| *name == key).map(|(_, value)| value))
-            .map(|value| value.parse::<u64>().map_err(|_| format!("invalid {key} value")))
+            .find_map(|pair| {
+                pair.split_once('=')
+                    .filter(|(name, _)| *name == key)
+                    .map(|(_, value)| value)
+            })
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid {key} value"))
+            })
             .unwrap_or(Ok(fallback))
     };
     let now = SystemTime::now()
@@ -263,7 +276,9 @@ fn validate_host_offer_query(query: &str) -> Result<(), String> {
         }
         match key {
             "storage" | "bw" | "ram" | "vram" | "gpu_sec" => {
-                value.parse::<u64>().map_err(|_| "Price parameters must be unsigned integers")?;
+                value
+                    .parse::<u64>()
+                    .map_err(|_| "Price parameters must be unsigned integers")?;
             }
             _ => return Err(format!("Unsupported host-offer parameter: {key}")),
         }
@@ -287,7 +302,10 @@ impl NodeAction {
     fn initiates_demo_placement(&self) -> bool {
         matches!(
             self,
-            Self::DemoDeployTestApp | Self::DemoDeploySavingPin(_) | Self::DemoDeployBotWithDb | Self::DemoDeployAiJob
+            Self::DemoDeployTestApp
+                | Self::DemoDeploySavingPin(_)
+                | Self::DemoDeployBotWithDb
+                | Self::DemoDeployAiJob
         )
     }
 
@@ -310,10 +328,7 @@ fn legacy_write_allowed(action: &NodeAction, namespace: WorkloadNamespace) -> bo
     namespace == WorkloadNamespace::Demo && deployment_allowed(action, namespace)
 }
 
-fn workload_dht_record_key(
-    workload: &SealedWorkload,
-    namespace: WorkloadNamespace,
-) -> Vec<u8> {
+fn workload_dht_record_key(workload: &SealedWorkload, namespace: WorkloadNamespace) -> Vec<u8> {
     dht_record_key(&workload.rendezvous_key, namespace)
 }
 
@@ -404,7 +419,8 @@ fn select_placement_peer(
     };
     let evaluation = select_host(&request, candidates, protocol_policy, now_unix);
     let selected = evaluation.decision?;
-    connected_peers.iter()
+    connected_peers
+        .iter()
         .find(|peer| peer.to_string() == selected.peer_id)
         .cloned()
 }
@@ -478,7 +494,10 @@ type HostingRpc = request_response::cbor::Behaviour<HostRpcRequest, HostRpcRespo
 
 fn hosting_rpc() -> HostingRpc {
     request_response::cbor::Behaviour::new(
-        [(StreamProtocol::new("/decentral-host/blind-rpc/1.0.0"), ProtocolSupport::Full)],
+        [(
+            StreamProtocol::new("/decentral-host/blind-rpc/1.0.0"),
+            ProtocolSupport::Full,
+        )],
         request_response::Config::default(),
     )
 }
@@ -518,7 +537,8 @@ async fn build_hosting_swarm(
                 key.public(),
             ));
 
-            let ping = ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_secs(15)));
+            let ping =
+                ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_secs(15)));
 
             let rpc = hosting_rpc();
 
@@ -556,13 +576,25 @@ pub async fn run_p2p_node(
         let config = bootstrap_addr.as_deref().ok_or_else(|| {
             std::io::Error::other("host-relay requires pinned bootstrap address(es)")
         })?;
-        (None, Some(RelayPool::new(config, local_peer_id, Instant::now())
-            .map_err(std::io::Error::other)?))
+        (
+            None,
+            Some(
+                RelayPool::new(config, local_peer_id, Instant::now())
+                    .map_err(std::io::Error::other)?,
+            ),
+        )
     } else {
-        (bootstrap_addr.as_ref().map(|addr| addr.parse::<Multiaddr>()).transpose()?, None)
+        (
+            bootstrap_addr
+                .as_ref()
+                .map(|addr| addr.parse::<Multiaddr>())
+                .transpose()?,
+            None,
+        )
     };
 
-    let mut host_offer_store = HostOfferStore::open_for_node(&listen_port.to_string()).map_err(std::io::Error::other)?;
+    let mut host_offer_store =
+        HostOfferStore::open_for_node(&listen_port.to_string()).map_err(std::io::Error::other)?;
     let demo_workload_key = if action.uses_demo_workload_key() {
         Some(DemoWorkloadKey::load_or_create().map_err(std::io::Error::other)?)
     } else {
@@ -609,7 +641,13 @@ pub async fn run_p2p_node(
     let mut connected_peers: HashSet<PeerId> = HashSet::new();
     let tee_policy = tee::TeePolicy::from_env();
     let challenge_store = tee::AttestationChallengeStore::new();
-    let mut pending_admission: HashMap<PeerId, (request_response::OutboundRequestId, tee::AttestationChallenge)> = HashMap::new();
+    let mut pending_admission: HashMap<
+        PeerId,
+        (
+            request_response::OutboundRequestId,
+            tee::AttestationChallenge,
+        ),
+    > = HashMap::new();
     let mut admitted_peers: HashSet<PeerId> = HashSet::new();
     let mut attested_peers: HashSet<PeerId> = HashSet::new();
     let mut pending_demo_placement: Option<SealedWorkload> = None;
@@ -621,9 +659,13 @@ pub async fn run_p2p_node(
     let mut gateway_bound = false;
     let mut control_lines = crate::node_shutdown::control_reader()?;
     let mut control_stdin_open = true;
-    let mut control_cache: HashMap<String, (String, LocalControlResponse, Instant)> = HashMap::new();
+    let mut control_cache: HashMap<String, (String, LocalControlResponse, Instant)> =
+        HashMap::new();
     let mut control_cache_order: VecDeque<String> = VecDeque::new();
-    let mut pending_host_offer_peers: HashMap<request_response::OutboundRequestId, PendingHostOfferPeer> = HashMap::new();
+    let mut pending_host_offer_peers: HashMap<
+        request_response::OutboundRequestId,
+        PendingHostOfferPeer,
+    > = HashMap::new();
     let mut remote_capacity: HashMap<PeerId, HostCapacitySnapshot> = HashMap::new();
     let mut last_capacity_broadcast = Instant::now();
     let mut policy_peer_timeout = tokio::time::interval_at(
@@ -1739,7 +1781,9 @@ mod privacy_placement_tests {
         let other = PeerId::random();
         let now = Instant::now();
         let unpinned: Multiaddr = "/ip4/127.0.0.1/tcp/19001".parse().unwrap();
-        assert!(BootstrapRetry::new(&unpinned, local, now).unwrap().is_none());
+        assert!(BootstrapRetry::new(&unpinned, local, now)
+            .unwrap()
+            .is_none());
         let self_addr: Multiaddr = format!("{}/p2p/{}", unpinned, local).parse().unwrap();
         assert!(BootstrapRetry::new(&self_addr, local, now).is_err());
         let remote: Multiaddr = format!("{}/p2p/{}", unpinned, other).parse().unwrap();
@@ -1751,9 +1795,13 @@ mod privacy_placement_tests {
     #[test]
     fn bootstrap_retry_is_bounded_and_resets_after_connection_loss() {
         let peer = PeerId::random();
-        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/19001/p2p/{peer}").parse().unwrap();
+        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/19001/p2p/{peer}")
+            .parse()
+            .unwrap();
         let start = Instant::now();
-        let mut retry = BootstrapRetry::new(&addr, PeerId::random(), start).unwrap().unwrap();
+        let mut retry = BootstrapRetry::new(&addr, PeerId::random(), start)
+            .unwrap()
+            .unwrap();
         let mut now = start;
         for seconds in [2, 4, 8, 16, 32, 60, 60, 60] {
             assert!(retry.take_attempt(now, false).is_some());
@@ -1764,7 +1812,9 @@ mod privacy_placement_tests {
         assert!(retry.take_attempt(now, true).is_none());
         retry.connection_lost(now);
         assert!(retry.take_attempt(now, false).is_none());
-        assert!(retry.take_attempt(now + Duration::from_secs(2), false).is_some());
+        assert!(retry
+            .take_attempt(now + Duration::from_secs(2), false)
+            .is_some());
         assert_eq!(retry.delay, Duration::from_secs(4));
     }
 
@@ -1807,20 +1857,48 @@ mod privacy_placement_tests {
 
     #[test]
     fn demo_rpc_namespace_is_rejected_by_production_nodes_and_is_opt_in() {
-        assert!(!deployment_allowed(&NodeAction::ListenOnly, WorkloadNamespace::Demo));
-        assert!(!deployment_allowed(&NodeAction::HostViaRelay, WorkloadNamespace::Demo));
-        assert!(deployment_allowed(&NodeAction::DemoDeployTestApp, WorkloadNamespace::Demo));
-        assert!(!deployment_allowed(&NodeAction::DemoDeployTestApp, WorkloadNamespace::Production));
-        assert!(deployment_allowed(&NodeAction::ListenOnly, WorkloadNamespace::Production));
+        assert!(!deployment_allowed(
+            &NodeAction::ListenOnly,
+            WorkloadNamespace::Demo
+        ));
+        assert!(!deployment_allowed(
+            &NodeAction::HostViaRelay,
+            WorkloadNamespace::Demo
+        ));
+        assert!(deployment_allowed(
+            &NodeAction::DemoDeployTestApp,
+            WorkloadNamespace::Demo
+        ));
+        assert!(!deployment_allowed(
+            &NodeAction::DemoDeployTestApp,
+            WorkloadNamespace::Production
+        ));
+        assert!(deployment_allowed(
+            &NodeAction::ListenOnly,
+            WorkloadNamespace::Production
+        ));
     }
 
     #[test]
     fn legacy_write_paths_fail_closed_for_production_nodes_and_slots() {
-        for action in [NodeAction::ListenOnly, NodeAction::HostViaRelay, NodeAction::DemoDeployTestApp] {
-            assert!(!legacy_write_allowed(&action, WorkloadNamespace::Production));
+        for action in [
+            NodeAction::ListenOnly,
+            NodeAction::HostViaRelay,
+            NodeAction::DemoDeployTestApp,
+        ] {
+            assert!(!legacy_write_allowed(
+                &action,
+                WorkloadNamespace::Production
+            ));
         }
-        assert!(!legacy_write_allowed(&NodeAction::ListenOnly, WorkloadNamespace::Demo));
-        assert!(legacy_write_allowed(&NodeAction::DemoDeployTestApp, WorkloadNamespace::Demo));
+        assert!(!legacy_write_allowed(
+            &NodeAction::ListenOnly,
+            WorkloadNamespace::Demo
+        ));
+        assert!(legacy_write_allowed(
+            &NodeAction::DemoDeployTestApp,
+            WorkloadNamespace::Demo
+        ));
     }
 
     #[test]
@@ -1859,7 +1937,10 @@ mod privacy_placement_tests {
         assert!(parse_local_control_command(valid).is_ok());
         let unknown_field = r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"update_host_offer","payload":{"query":"storage=1"},"extra":true}"#;
         assert!(parse_local_control_command(unknown_field).is_err());
-        assert!(parse_local_control_command(r#"{"command":"update_host_offer","payload":{"query":"storage=1"}}"#).is_err());
+        assert!(parse_local_control_command(
+            r#"{"command":"update_host_offer","payload":{"query":"storage=1"}}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -1910,12 +1991,24 @@ mod privacy_placement_tests {
     fn host_offer_versions_are_monotonic_idempotent_and_conflict_checked() {
         let publisher = peer();
         let mut offers = HashMap::new();
-        assert_eq!(store_host_offer(&mut offers, publisher, test_offer(2, 1_000), 1_000), Ok(2));
-        assert_eq!(store_host_offer(&mut offers, publisher, test_offer(2, 1_000), 1_000), Ok(2));
+        assert_eq!(
+            store_host_offer(&mut offers, publisher, test_offer(2, 1_000), 1_000),
+            Ok(2)
+        );
+        assert_eq!(
+            store_host_offer(&mut offers, publisher, test_offer(2, 1_000), 1_000),
+            Ok(2)
+        );
         let mut conflict = test_offer(2, 1_000);
         conflict.price_per_mb_storage += 1;
-        assert_eq!(store_host_offer(&mut offers, publisher, conflict, 1_000), Err("conflicting_offer_version"));
-        assert_eq!(store_host_offer(&mut offers, publisher, test_offer(1, 1_000), 1_000), Err("stale_offer_version"));
+        assert_eq!(
+            store_host_offer(&mut offers, publisher, conflict, 1_000),
+            Err("conflicting_offer_version")
+        );
+        assert_eq!(
+            store_host_offer(&mut offers, publisher, test_offer(1, 1_000), 1_000),
+            Err("stale_offer_version")
+        );
     }
 
     #[test]
@@ -1938,7 +2031,10 @@ mod privacy_placement_tests {
         let mut offers = HashMap::new();
         let mut expired = test_offer(1, 1_000);
         expired.expires_at_unix = 1_100;
-        assert_eq!(store_host_offer(&mut offers, publisher, expired, 1_101), Err("offer_expired_or_invalid_lifetime"));
+        assert_eq!(
+            store_host_offer(&mut offers, publisher, expired, 1_101),
+            Err("offer_expired_or_invalid_lifetime")
+        );
         assert!(!offers.contains_key(&publisher));
     }
     #[test]
@@ -1953,14 +2049,20 @@ mod privacy_placement_tests {
     #[test]
     fn public_gateway_blocks_management_routes() {
         for path in ["/dashboard", "/api/update-policy", "/api/deploy"] {
-            assert!(is_reserved_management_path(path), "{path} must stay private");
+            assert!(
+                is_reserved_management_path(path),
+                "{path} must stay private"
+            );
         }
     }
 
     #[test]
     fn public_gateway_allows_application_paths() {
         for path in ["/", "/index.html", "/health", "/api/public"] {
-            assert!(!is_reserved_management_path(path), "{path} is an application path");
+            assert!(
+                !is_reserved_management_path(path),
+                "{path} is an application path"
+            );
         }
     }
 

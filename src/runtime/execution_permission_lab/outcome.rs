@@ -1,7 +1,7 @@
 //! Local fixed-demo supervisor reports. A digest detects accidental changes,
 //! but cannot authenticate a host or prove execution to a remote client.
 use super::super::worker_lab::{Outcome, RESPONSE};
-use super::{LocalEvidence, Scope, VerifyingKey, consumption_id, inspect_local};
+use super::{consumption_id, inspect_local, LocalEvidence, Scope, VerifyingKey};
 use crate::owner_file_access::{init_private_directory, open_regular, publish_new_private};
 use sha2::{Digest, Sha256};
 use std::io::Read;

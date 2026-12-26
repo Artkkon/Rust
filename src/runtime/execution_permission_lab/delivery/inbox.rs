@@ -1,5 +1,5 @@
 //! Optional client-side retention for the fixed public response only.
-use super::{QUERY_SIZE, RESPONSE, confirmation, receipt};
+use super::{confirmation, receipt, QUERY_SIZE, RESPONSE};
 use crate::owner_file_access::{open_regular, publish_new_private};
 use std::{
     io::{self, Read},

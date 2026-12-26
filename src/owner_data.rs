@@ -3,17 +3,23 @@
 use crate::privacy_profile::PrivacyProfile;
 use crate::tenant_identity::WorkloadId;
 use crate::workload_keys::WorkloadKeyMaterial;
-use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
 use rand::{rngs::OsRng, RngCore};
+use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::dhdr_format::{MAGIC, CONTEXT_LEN, HEADER_LEN};
+use crate::dhdr_format::{CONTEXT_LEN, HEADER_LEN, MAGIC};
 pub(super) use crate::dhdr_format::{MAX_PLAINTEXT, MAX_RECORD};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DataKind { Payload, State }
+pub(super) enum DataKind {
+    Payload,
+    State,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct DataContext {
@@ -29,10 +35,13 @@ pub(super) struct DataContext {
 
 impl DataContext {
     fn encode(&self, key: &WorkloadKeyMaterial) -> Result<Vec<u8>, &'static str> {
-        if key.workload_id() != self.workload_id || key.key_epoch() != self.epoch
+        if key.workload_id() != self.workload_id
+            || key.key_epoch() != self.epoch
             || !(1..(1u64 << 31)).contains(&self.epoch)
-            || self.record_id == [0; 32] || self.envelope_hash == [0; 32]
-            || (self.kind == DataKind::State && self.sequence == 0) {
+            || self.record_id == [0; 32]
+            || self.envelope_hash == [0; 32]
+            || (self.kind == DataKind::State && self.sequence == 0)
+        {
             return Err("invalid owner data context");
         }
         let mut bytes = Vec::with_capacity(CONTEXT_LEN);
@@ -40,11 +49,15 @@ impl DataContext {
         bytes.extend_from_slice(self.workload_id.as_bytes());
         bytes.extend_from_slice(&self.epoch.to_be_bytes());
         bytes.push(match self.profile {
-            PrivacyProfile::Standard => 0, PrivacyProfile::Preferred => 1,
+            PrivacyProfile::Standard => 0,
+            PrivacyProfile::Preferred => 1,
             PrivacyProfile::Confidential => 2,
         });
         bytes.extend_from_slice(&self.manifest_hash);
-        bytes.push(match self.kind { DataKind::Payload => 1, DataKind::State => 2 });
+        bytes.push(match self.kind {
+            DataKind::Payload => 1,
+            DataKind::State => 2,
+        });
         bytes.extend_from_slice(&self.sequence.to_be_bytes());
         bytes.extend_from_slice(&self.record_id);
         bytes.extend_from_slice(&self.envelope_hash);
@@ -57,7 +70,9 @@ impl DataContext {
 // and envelope pin are in the versioned info. Nonces are also random.
 // No raw DEK is used as the AEAD key.
 fn record_key(
-    dek: &[u8; 32], salt: &[u8], context: &[u8],
+    dek: &[u8; 32],
+    salt: &[u8],
+    context: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, &'static str> {
     let mut extract = <Hmac<Sha256> as Mac>::new_from_slice(salt)
         .map_err(|_| "HKDF extract initialization failed")?;
@@ -77,28 +92,45 @@ fn record_key(
 }
 
 pub(super) fn seal(
-    key: &WorkloadKeyMaterial, context: DataContext, plaintext: &[u8],
+    key: &WorkloadKeyMaterial,
+    context: DataContext,
+    plaintext: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    if plaintext.len() > MAX_PLAINTEXT { return Err("owner data record too large"); }
+    if plaintext.len() > MAX_PLAINTEXT {
+        return Err("owner data record too large");
+    }
     let mut header = context.encode(key)?;
     let mut salt = [0; 32];
     let mut nonce = [0; 12];
-    OsRng.try_fill_bytes(&mut salt).map_err(|_| "record salt generation failed")?;
-    OsRng.try_fill_bytes(&mut nonce).map_err(|_| "record nonce generation failed")?;
+    OsRng
+        .try_fill_bytes(&mut salt)
+        .map_err(|_| "record salt generation failed")?;
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| "record nonce generation failed")?;
     let derived = record_key(key.as_bytes(), &salt, &header)?;
     header.extend_from_slice(&salt);
     header.extend_from_slice(&nonce);
     header.extend_from_slice(&(plaintext.len() as u32).to_be_bytes());
     let cipher = ChaCha20Poly1305::new_from_slice(&derived[..])
         .map_err(|_| "record cipher initialization failed")?;
-    let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &header })
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &header,
+            },
+        )
         .map_err(|_| "owner data encryption failed")?;
     header.extend_from_slice(&ciphertext);
     Ok(header)
 }
 
 pub(super) fn open(
-    key: &WorkloadKeyMaterial, context: DataContext, bytes: &[u8],
+    key: &WorkloadKeyMaterial,
+    context: DataContext,
+    bytes: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     if !(HEADER_LEN + 16..=MAX_RECORD).contains(&bytes.len()) {
         return Err("invalid owner data record length");
@@ -107,8 +139,11 @@ pub(super) fn open(
     if bytes[..CONTEXT_LEN] != expected[..] {
         return Err("owner data context mismatch");
     }
-    let len = u32::from_be_bytes(bytes[HEADER_LEN - 4..HEADER_LEN].try_into()
-        .map_err(|_| "invalid owner data size")?) as usize;
+    let len = u32::from_be_bytes(
+        bytes[HEADER_LEN - 4..HEADER_LEN]
+            .try_into()
+            .map_err(|_| "invalid owner data size")?,
+    ) as usize;
     if len > MAX_PLAINTEXT || bytes.len() != HEADER_LEN + len + 16 {
         return Err("invalid owner data record size");
     }
@@ -117,15 +152,24 @@ pub(super) fn open(
     let derived = record_key(key.as_bytes(), salt, &expected)?;
     let cipher = ChaCha20Poly1305::new_from_slice(&derived[..])
         .map_err(|_| "record cipher initialization failed")?;
-    let plain = cipher.decrypt(Nonce::from_slice(nonce), Payload {
-        msg: &bytes[HEADER_LEN..], aad: &bytes[..HEADER_LEN],
-    }).map_err(|_| "owner data authentication failed")?;
+    let plain = cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: &bytes[HEADER_LEN..],
+                aad: &bytes[..HEADER_LEN],
+            },
+        )
+        .map_err(|_| "owner data authentication failed")?;
     Ok(Zeroizing::new(plain))
 }
 
 // Read at most limit + 1 bytes from a checked private regular file. The
 // fixed-size zeroizing buffer avoids growth/reallocation of plaintext.
-pub(super) fn read_private_bounded(path: &std::path::Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+pub(super) fn read_private_bounded(
+    path: &std::path::Path,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     use std::io::Read;
     let mut file = crate::owner_file_access::open_regular(path, true)?;
     let mut bytes = Zeroizing::new(vec![0u8; limit + 1]);
@@ -204,21 +248,33 @@ pub(super) fn transform_payload_file(
 /// current key are borrowed, never altered. Logical record identity and
 /// sequence stay unchanged; the new epoch and envelope pin are bound in AAD.
 pub(super) fn stage(
-    old: &WorkloadKeyMaterial, next: &WorkloadKeyMaterial, current: DataContext,
-    next_envelope_hash: [u8; 32], expected_source_hash: &[u8; 32], bytes: &[u8],
+    old: &WorkloadKeyMaterial,
+    next: &WorkloadKeyMaterial,
+    current: DataContext,
+    next_envelope_hash: [u8; 32],
+    expected_source_hash: &[u8; 32],
+    bytes: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
     if bytes.len() > MAX_RECORD || blake3::hash(bytes).as_bytes() != expected_source_hash {
         return Err("owner data does not match trusted source hash");
     }
     if current.epoch.checked_add(1) != Some(next.key_epoch())
-        || old.as_bytes() == next.as_bytes() || current.envelope_hash == next_envelope_hash {
+        || old.as_bytes() == next.as_bytes()
+        || current.envelope_hash == next_envelope_hash
+    {
         return Err("invalid owner data rotation transition");
     }
     let plain = open(old, current, bytes)?;
-    let updated = DataContext { epoch: next.key_epoch(), envelope_hash: next_envelope_hash, ..current };
+    let updated = DataContext {
+        epoch: next.key_epoch(),
+        envelope_hash: next_envelope_hash,
+        ..current
+    };
     let output = seal(next, updated, &plain)?;
     let checked = open(next, updated, &output)?;
-    if checked.as_slice() != plain.as_slice() { return Err("staged data self-check failed"); }
+    if checked.as_slice() != plain.as_slice() {
+        return Err("staged data self-check failed");
+    }
     Ok(output)
 }
 
@@ -229,9 +285,14 @@ mod tests {
         let id = WorkloadId::from_bytes([1; 32]);
         let key = WorkloadKeyMaterial::generate(id).unwrap();
         let context = DataContext {
-            workload_id: id, epoch: 1, profile: PrivacyProfile::Confidential,
-            manifest_hash: [2; 32], kind: DataKind::State, sequence: 17,
-            record_id: [3; 32], envelope_hash: [4; 32],
+            workload_id: id,
+            epoch: 1,
+            profile: PrivacyProfile::Confidential,
+            manifest_hash: [2; 32],
+            kind: DataKind::State,
+            sequence: 17,
+            record_id: [3; 32],
+            envelope_hash: [4; 32],
         };
         (key, context)
     }
@@ -242,21 +303,47 @@ mod tests {
         let bytes = seal(&key, c, b"private state").unwrap();
         assert_eq!(open(&key, c, &bytes).unwrap().as_slice(), b"private state");
         for changed in [
-            DataContext { kind: DataKind::Payload, ..c },
+            DataContext {
+                kind: DataKind::Payload,
+                ..c
+            },
             DataContext { sequence: 18, ..c },
-            DataContext { record_id: [9; 32], ..c },
-            DataContext { manifest_hash: [9; 32], ..c },
-            DataContext { profile: PrivacyProfile::Standard, ..c },
-            DataContext { envelope_hash: [9; 32], ..c },
+            DataContext {
+                record_id: [9; 32],
+                ..c
+            },
+            DataContext {
+                manifest_hash: [9; 32],
+                ..c
+            },
+            DataContext {
+                profile: PrivacyProfile::Standard,
+                ..c
+            },
+            DataContext {
+                envelope_hash: [9; 32],
+                ..c
+            },
             DataContext { epoch: 2, ..c },
-            DataContext { workload_id: WorkloadId::from_bytes([9; 32]), ..c },
-        ] { assert!(open(&key, changed, &bytes).is_err()); }
-        for offset in [CONTEXT_LEN, CONTEXT_LEN + 32, HEADER_LEN - 1, HEADER_LEN, bytes.len() - 1] {
+            DataContext {
+                workload_id: WorkloadId::from_bytes([9; 32]),
+                ..c
+            },
+        ] {
+            assert!(open(&key, changed, &bytes).is_err());
+        }
+        for offset in [
+            CONTEXT_LEN,
+            CONTEXT_LEN + 32,
+            HEADER_LEN - 1,
+            HEADER_LEN,
+            bytes.len() - 1,
+        ] {
             let mut altered = bytes.clone();
             altered[offset] ^= 1;
             assert!(open(&key, c, &altered).is_err());
         }
-        assert!(open(&key, c, &bytes[..bytes.len()-1]).is_err());
+        assert!(open(&key, c, &bytes[..bytes.len() - 1]).is_err());
         assert!(seal(&key, c, &vec![0; MAX_PLAINTEXT + 1]).is_err());
         let mut extended = bytes.clone();
         extended.push(0);
@@ -271,14 +358,21 @@ mod tests {
         let alternative = seal(&old, c, b"private state").unwrap();
         assert_ne!(bytes, alternative);
         let pin = *blake3::hash(&bytes).as_bytes();
-        let out = stage(&old, &next, c, [5;32], &pin, &bytes).unwrap();
-        let updated = DataContext { epoch: 2, envelope_hash: [5;32], ..c };
-        assert_eq!(open(&next, updated, &out).unwrap().as_slice(), b"private state");
+        let out = stage(&old, &next, c, [5; 32], &pin, &bytes).unwrap();
+        let updated = DataContext {
+            epoch: 2,
+            envelope_hash: [5; 32],
+            ..c
+        };
+        assert_eq!(
+            open(&next, updated, &out).unwrap().as_slice(),
+            b"private state"
+        );
         assert_eq!(open(&old, c, &bytes).unwrap().as_slice(), b"private state");
         assert!(open(&old, c, &out).is_err());
         assert!(open(&next, updated, &bytes).is_err());
-        assert!(stage(&old, &next, c, [5;32], &pin, &alternative).is_err());
-        assert!(stage(&old, &old, c, [5;32], &pin, &bytes).is_err());
+        assert!(stage(&old, &next, c, [5; 32], &pin, &alternative).is_err());
+        assert!(stage(&old, &old, c, [5; 32], &pin, &bytes).is_err());
         assert!(stage(&old, &next, c, c.envelope_hash, &pin, &bytes).is_err());
     }
 
@@ -289,7 +383,11 @@ mod tests {
         let sealed = dir.path().join("payload.dhdr");
         let restored = dir.path().join("restored.wasm");
         let (key, c) = context();
-        let c = DataContext { kind: DataKind::Payload, sequence: 0, ..c };
+        let c = DataContext {
+            kind: DataKind::Payload,
+            sequence: 0,
+            ..c
+        };
         let wasm = b"\0asm\x01\0\0\0";
         crate::owner_file_access::publish_new_private(&source, wasm).unwrap();
         let pin = transform_payload_file(&key, c, &source, &sealed, None).unwrap();
@@ -300,7 +398,10 @@ mod tests {
         assert!(transform_payload_file(&key, c, &sealed, &source, Some(&pin)).is_err());
         assert_eq!(std::fs::read(&sealed).unwrap(), saved);
         assert_eq!(std::fs::read(&source).unwrap(), wasm);
-        assert_eq!(transform_payload_file(&key, c, &sealed, &restored, Some(&pin)).unwrap(), pin);
+        assert_eq!(
+            transform_payload_file(&key, c, &sealed, &restored, Some(&pin)).unwrap(),
+            pin
+        );
         assert_eq!(std::fs::read(&restored).unwrap(), wasm);
     }
 
@@ -312,14 +413,23 @@ mod tests {
         let changed = dir.path().join("changed.dhdr");
         let restored = dir.path().join("restored.wasm");
         let (key, c) = context();
-        let c = DataContext { kind: DataKind::Payload, sequence: 0, ..c };
+        let c = DataContext {
+            kind: DataKind::Payload,
+            sequence: 0,
+            ..c
+        };
         crate::owner_file_access::publish_new_private(&source, b"test payload").unwrap();
         let pin = transform_payload_file(&key, c, &source, &sealed, None).unwrap();
         let mut wrong_pin = pin;
         wrong_pin[0] ^= 1;
         assert!(transform_payload_file(&key, c, &sealed, &restored, Some(&wrong_pin)).is_err());
-        let wrong_context = DataContext { record_id: [9; 32], ..c };
-        assert!(transform_payload_file(&key, wrong_context, &sealed, &restored, Some(&pin)).is_err());
+        let wrong_context = DataContext {
+            record_id: [9; 32],
+            ..c
+        };
+        assert!(
+            transform_payload_file(&key, wrong_context, &sealed, &restored, Some(&pin)).is_err()
+        );
         let wrong_key = WorkloadKeyMaterial::generate(c.workload_id).unwrap();
         assert!(transform_payload_file(&wrong_key, c, &sealed, &restored, Some(&pin)).is_err());
         let mut bytes = std::fs::read(&sealed).unwrap();
@@ -337,7 +447,10 @@ mod tests {
         let large = dir.path().join("large.bin");
         crate::owner_file_access::publish_new_private(&exact, b"12345678").unwrap();
         crate::owner_file_access::publish_new_private(&large, b"123456789").unwrap();
-        assert_eq!(read_private_bounded(&exact, 8).unwrap().as_slice(), b"12345678");
+        assert_eq!(
+            read_private_bounded(&exact, 8).unwrap().as_slice(),
+            b"12345678"
+        );
         assert!(read_private_bounded(&large, 8).is_err());
     }
 }

@@ -39,7 +39,10 @@ impl Scope {
             return Err("invalid replica grant scope");
         }
         if not_before == 0
-            || expires.checked_sub(not_before).filter(|n| (1..=MAX_VALIDITY).contains(n)).is_none()
+            || expires
+                .checked_sub(not_before)
+                .filter(|n| (1..=MAX_VALIDITY).contains(n))
+                .is_none()
         {
             return Err("invalid replica grant validity");
         }
@@ -96,8 +99,7 @@ pub(super) fn verify(
     authority: &[u8; 32],
     now: u64,
 ) -> Result<(), &'static str> {
-    if bytes.len() <= HEADER + SIGNATURE_LEN || bytes.len() > MAX_GRANT
-        || !bytes.starts_with(MAGIC)
+    if bytes.len() <= HEADER + SIGNATURE_LEN || bytes.len() > MAX_GRANT || !bytes.starts_with(MAGIC)
     {
         return Err("invalid replica grant length or version");
     }
@@ -154,7 +156,10 @@ mod tests {
         for now in [0, 99, 200, u64::MAX] {
             assert!(verify(&grant, &scope, &scope.replica, &public, now).is_err());
         }
-        let catch_up = Scope { permission: Permission::CatchUp, ..scope.clone() };
+        let catch_up = Scope {
+            permission: Permission::CatchUp,
+            ..scope.clone()
+        };
         let grant = issue(&catch_up, 100, 200, &key).unwrap();
         verify(&grant, &catch_up, &catch_up.replica, &public, 150).unwrap();
         assert!(verify(&grant, &scope, &scope.replica, &public, 150).is_err());
@@ -166,12 +171,30 @@ mod tests {
         let public = key.verifying_key().to_bytes();
         let other = Keypair::generate_ed25519().public().to_peer_id();
         for wrong in [
-            Scope { workload: [9; 32], ..scope.clone() },
-            Scope { key_epoch: 3, ..scope.clone() },
-            Scope { replica_epoch: 4, ..scope.clone() },
-            Scope { membership: [9; 32], ..scope.clone() },
-            Scope { replica: other, ..scope.clone() },
-            Scope { permission: Permission::CatchUp, ..scope.clone() },
+            Scope {
+                workload: [9; 32],
+                ..scope.clone()
+            },
+            Scope {
+                key_epoch: 3,
+                ..scope.clone()
+            },
+            Scope {
+                replica_epoch: 4,
+                ..scope.clone()
+            },
+            Scope {
+                membership: [9; 32],
+                ..scope.clone()
+            },
+            Scope {
+                replica: other,
+                ..scope.clone()
+            },
+            Scope {
+                permission: Permission::CatchUp,
+                ..scope.clone()
+            },
         ] {
             assert!(verify(&grant, &wrong, &wrong.replica, &public, 150).is_err());
         }
@@ -191,37 +214,82 @@ mod tests {
         let mut extra = grant;
         extra.push(0);
         assert!(verify(&extra, &scope, &scope.replica, &public, 150).is_err());
-        assert!(verify(&vec![0; MAX_GRANT + 1], &scope, &scope.replica, &public, 150).is_err());
+        assert!(verify(
+            &vec![0; MAX_GRANT + 1],
+            &scope,
+            &scope.replica,
+            &public,
+            150
+        )
+        .is_err());
     }
 
     #[test]
     fn reject_wrong_key_weak_key_and_other_signature_domain() {
         let (scope, key, grant) = fixture();
         let other = SigningKey::generate(&mut rand_crypto::rng());
-        assert!(verify(&grant, &scope, &scope.replica, &other.verifying_key().to_bytes(), 150).is_err());
+        assert!(verify(
+            &grant,
+            &scope,
+            &scope.replica,
+            &other.verifying_key().to_bytes(),
+            150
+        )
+        .is_err());
         let mut weak = [0; 32];
         weak[0] = 1; // identity point
         assert!(verify(&grant, &scope, &scope.replica, &weak, 150).is_err());
         let mut raw = scope.body(100, 200).unwrap();
         let signature = key.sign(&raw);
         raw.extend_from_slice(&signature.to_bytes());
-        assert!(verify(&raw, &scope, &scope.replica, &key.verifying_key().to_bytes(), 150).is_err());
+        assert!(verify(
+            &raw,
+            &scope,
+            &scope.replica,
+            &key.verifying_key().to_bytes(),
+            150
+        )
+        .is_err());
     }
 
     #[test]
     fn reject_invalid_scope_and_unbounded_validity_at_issuance() {
         let (scope, key, _) = fixture();
         for wrong in [
-            Scope { workload: [0; 32], ..scope.clone() },
-            Scope { membership: [0; 32], ..scope.clone() },
-            Scope { key_epoch: 0, ..scope.clone() },
-            Scope { key_epoch: 0x8000_0000, ..scope.clone() },
-            Scope { replica_epoch: 0, ..scope.clone() },
-            Scope { replica_epoch: 0x8000_0000, ..scope.clone() },
+            Scope {
+                workload: [0; 32],
+                ..scope.clone()
+            },
+            Scope {
+                membership: [0; 32],
+                ..scope.clone()
+            },
+            Scope {
+                key_epoch: 0,
+                ..scope.clone()
+            },
+            Scope {
+                key_epoch: 0x8000_0000,
+                ..scope.clone()
+            },
+            Scope {
+                replica_epoch: 0,
+                ..scope.clone()
+            },
+            Scope {
+                replica_epoch: 0x8000_0000,
+                ..scope.clone()
+            },
         ] {
             assert!(issue(&wrong, 100, 200, &key).is_err());
         }
-        for (start, end) in [(0, 1), (100, 100), (100, 99), (100, 100 + MAX_VALIDITY + 1), (u64::MAX, 0)] {
+        for (start, end) in [
+            (0, 1),
+            (100, 100),
+            (100, 99),
+            (100, 100 + MAX_VALIDITY + 1),
+            (u64::MAX, 0),
+        ] {
             assert!(issue(&scope, start, end, &key).is_err());
         }
         assert!(issue(&scope, 100, 100 + MAX_VALIDITY, &key).is_ok());

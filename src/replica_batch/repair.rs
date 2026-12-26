@@ -57,7 +57,11 @@ struct Review {
 }
 
 impl Review {
-    fn draft(&self, plan: &RepairPlan, owner: &crate::tenant_identity_recovery::TenantRecoveryBundleV2) -> Result<String, &'static str> {
+    fn draft(
+        &self,
+        plan: &RepairPlan,
+        owner: &crate::tenant_identity_recovery::TenantRecoveryBundleV2,
+    ) -> Result<String, &'static str> {
         if plan.pin().as_bytes() != &self.plan {
             return Err("replacement differs from independently reviewed repair plan");
         }
@@ -145,55 +149,58 @@ pub(super) struct CheckedDraft {
 }
 
 impl DraftInputs {
-#[cfg(any(windows, target_os = "linux"))]
-pub(super) fn check_state_location(&self, state:&std::path::Path) -> Result<(), &'static str> {
-    let resolve = |path:&std::path::Path| std::fs::canonicalize(path).map_err(|_| "cannot resolve private repair paths");
-    let state=resolve(state)?;
-    let source = resolve(std::path::Path::new(self.evidence.first().ok_or(USAGE)?))?;
-    let record = resolve(std::path::Path::new(self.evidence.get(3).ok_or(USAGE)?))?;
-    let membership = resolve(&self.review.membership)?;
-    let descriptor = resolve(&self.review.descriptor)?;
-    let journal = resolve(&self.review.journal)?;
-    let freshness = resolve(&self.review.freshness)?;
-    // The source is one of the target directories in a dedicated batch.
-    // Keep authorization publication outside the entire batch, not merely
-    // outside the selected source: another retained replica may be a sibling.
-    let batch = source.parent().ok_or("repair source has no batch parent")?;
-    for input in [
-        batch,
-        source.as_path(),
-        record.as_path(),
-        membership.as_path(),
-        descriptor.as_path(),
-        journal.as_path(),
-        freshness.as_path(),
-    ] {
-        if input.starts_with(&state) || state.starts_with(input) {
-            return Err("device state overlaps repair evidence or journal");
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn check_state_location(&self, state: &std::path::Path) -> Result<(), &'static str> {
+        let resolve = |path: &std::path::Path| {
+            std::fs::canonicalize(path).map_err(|_| "cannot resolve private repair paths")
+        };
+        let state = resolve(state)?;
+        let source = resolve(std::path::Path::new(self.evidence.first().ok_or(USAGE)?))?;
+        let record = resolve(std::path::Path::new(self.evidence.get(3).ok_or(USAGE)?))?;
+        let membership = resolve(&self.review.membership)?;
+        let descriptor = resolve(&self.review.descriptor)?;
+        let journal = resolve(&self.review.journal)?;
+        let freshness = resolve(&self.review.freshness)?;
+        // The source is one of the target directories in a dedicated batch.
+        // Keep authorization publication outside the entire batch, not merely
+        // outside the selected source: another retained replica may be a sibling.
+        let batch = source.parent().ok_or("repair source has no batch parent")?;
+        for input in [
+            batch,
+            source.as_path(),
+            record.as_path(),
+            membership.as_path(),
+            descriptor.as_path(),
+            journal.as_path(),
+            freshness.as_path(),
+        ] {
+            if input.starts_with(&state) || state.starts_with(input) {
+                return Err("device state overlaps repair evidence or journal");
+            }
         }
+        Ok(())
     }
-    Ok(())
-}
-pub(super) fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Self, &'static str> {
-    let evidence: Vec<_> = args.by_ref().take(PLAN_ARGS).collect();
-    let review = Review {
-        plan: digest(args, "--expect-plan")?,
-        membership: field(args, "--membership")?.into(),
-        journal: field(args, "--membership-journal")?.into(),
-        current_membership: digest(args, "--expect-current-membership")?,
-        descriptor: field(args, "--descriptor")?.into(),
-        fingerprint: digest(args, "--expect-fingerprint")?,
-        freshness: field(args, "--freshness")?.into(),
-        checkpoint: digest(args, "--expect-checkpoint-hash")?,
-    };
-    Ok(Self { evidence, review })
-}
-pub(super) fn check(&self) -> Result<CheckedDraft, &'static str> {
-    let plan = load_repair_plan(self.evidence.iter().cloned())?;
-    let owner = crate::owner_vault::load_descriptor(&self.review.descriptor, &self.review.fingerprint)?;
-    let text = self.review.draft(&plan, &owner)?;
-    Ok(CheckedDraft {owner, plan, text})
-}
+    pub(super) fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Self, &'static str> {
+        let evidence: Vec<_> = args.by_ref().take(PLAN_ARGS).collect();
+        let review = Review {
+            plan: digest(args, "--expect-plan")?,
+            membership: field(args, "--membership")?.into(),
+            journal: field(args, "--membership-journal")?.into(),
+            current_membership: digest(args, "--expect-current-membership")?,
+            descriptor: field(args, "--descriptor")?.into(),
+            fingerprint: digest(args, "--expect-fingerprint")?,
+            freshness: field(args, "--freshness")?.into(),
+            checkpoint: digest(args, "--expect-checkpoint-hash")?,
+        };
+        Ok(Self { evidence, review })
+    }
+    pub(super) fn check(&self) -> Result<CheckedDraft, &'static str> {
+        let plan = load_repair_plan(self.evidence.iter().cloned())?;
+        let owner =
+            crate::owner_vault::load_descriptor(&self.review.descriptor, &self.review.fingerprint)?;
+        let text = self.review.draft(&plan, &owner)?;
+        Ok(CheckedDraft { owner, plan, text })
+    }
 }
 
 pub(super) fn diagnose(
@@ -234,8 +241,7 @@ mod location_tests {
 
     #[test]
     fn device_state_must_be_disjoint_from_entire_batch_and_pinned_evidence() {
-        let owner =
-            hex::decode(include_str!("../../tests/fixtures/dhti-v2.hex").trim()).unwrap();
+        let owner = hex::decode(include_str!("../../tests/fixtures/dhti-v2.hex").trim()).unwrap();
         let case = Case::with_owner(2, &owner, None, [1; 32]);
         let root = case.dir.path();
         let inputs = DraftInputs::parse(&mut case.args.iter().cloned()).unwrap();

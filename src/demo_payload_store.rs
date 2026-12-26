@@ -1,10 +1,10 @@
 //! Explicit offline demo storage. No network listener, tenant keys, runtime,
 //! DHT, production namespace, or automatic admission. The local operator
 //! supplies an independently trusted exact record hash for each operation.
-use crate::dhdr_format::{validate_payload, HEADER_LEN, MAX_RECORD};
-use crate::process_lock::ProcessLock;
 use crate::demo_payload_auth::{AuthorizedRequest, Operation};
+use crate::dhdr_format::{validate_payload, HEADER_LEN, MAX_RECORD};
 use crate::owner_file_access::{init_private_directory, open_regular, publish_new_private};
+use crate::process_lock::ProcessLock;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -65,7 +65,11 @@ struct Usage {
 impl Usage {
     fn check_add(&self, len: u64) -> Result<(), &'static str> {
         if self.records >= MAX_RECORDS
-            || self.bytes.checked_add(len).filter(|n| *n <= MAX_STORE_BYTES).is_none()
+            || self
+                .bytes
+                .checked_add(len)
+                .filter(|n| *n <= MAX_STORE_BYTES)
+                .is_none()
         {
             return Err("offline demo store quota exceeded");
         }
@@ -97,12 +101,21 @@ fn measure(root: &Path) -> Result<Usage, &'static str> {
             continue;
         }
         let name = name.to_str().ok_or("invalid demo store filename")?;
-        let digest = name.strip_suffix(".dhdr").ok_or("unexpected demo store entry")?;
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        let digest = name
+            .strip_suffix(".dhdr")
+            .ok_or("unexpected demo store entry")?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err("invalid demo store record filename");
         }
         let file = open_regular(&entry.path(), true)?;
-        let len = file.metadata().map_err(|_| "cannot inspect demo record size")?.len();
+        let len = file
+            .metadata()
+            .map_err(|_| "cannot inspect demo record size")?
+            .len();
         if !(HEADER_LEN as u64 + 16..=MAX_RECORD as u64).contains(&len) {
             return Err("invalid stored demo record size");
         }
@@ -126,7 +139,9 @@ fn lock_store(root: &Path, pin: &[u8; 32]) -> Result<(ProcessLock, PathBuf, Usag
 /// bounded record bytes, never a remote-selected filesystem path.
 /// This consumes the token even if publication fails.
 pub(super) fn authorized_store(
-    root: &Path, token: AuthorizedRequest, bytes: &[u8],
+    root: &Path,
+    token: AuthorizedRequest,
+    bytes: &[u8],
 ) -> Result<(), &'static str> {
     let pin = token.record_hash(Operation::Store)?;
     if bytes.len() > MAX_RECORD {
@@ -141,7 +156,8 @@ pub(super) fn authorized_store(
 /// Read an exact pinned record only under a valid fetch token. The returned
 /// bytes are the same buffer checked against the signature scope.
 pub(super) fn authorized_fetch(
-    root: &Path, token: AuthorizedRequest,
+    root: &Path,
+    token: AuthorizedRequest,
 ) -> Result<Vec<u8>, &'static str> {
     let pin = token.record_hash(Operation::Fetch)?;
     let (_lock, slot, _usage) = lock_store(root, &pin)?;
@@ -152,12 +168,21 @@ pub(super) fn authorized_fetch(
 
 fn transfer(root: &Path, file: &Path, pin: &[u8; 32], store: bool) -> Result<(), &'static str> {
     let (_lock, slot, usage) = lock_store(root, pin)?;
-    let (source, output) = if store { (file, slot.as_path()) } else { (slot.as_path(), file) };
+    let (source, output) = if store {
+        (file, slot.as_path())
+    } else {
+        (slot.as_path(), file)
+    };
     if !store {
         let _parent = crate::owner_file_access::check_private_parent(output)?;
-        let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let parent = std::fs::canonicalize(parent).map_err(|_| "cannot resolve demo output directory")?;
-        let root = std::fs::canonicalize(root).map_err(|_| "cannot resolve demo store directory")?;
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent =
+            std::fs::canonicalize(parent).map_err(|_| "cannot resolve demo output directory")?;
+        let root =
+            std::fs::canonicalize(root).map_err(|_| "cannot resolve demo store directory")?;
         if parent.starts_with(&root) {
             return Err("demo fetch output must be outside the store");
         }
@@ -172,11 +197,16 @@ fn transfer(root: &Path, file: &Path, pin: &[u8; 32], store: bool) -> Result<(),
     Ok(())
 }
 
-pub(super) fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+pub(super) fn run(
+    command: &str,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<(), &'static str> {
     let root = args.next().ok_or(USAGE)?;
     let root = Path::new(&root);
     if command == "init-demo-payload-store" {
-        if args.next().is_some() { return Err(USAGE); }
+        if args.next().is_some() {
+            return Err(USAGE);
+        }
         init(root)?;
         println!("Offline demo payload store initialized.");
         return Ok(());
@@ -194,7 +224,9 @@ pub(super) fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Re
     let mut pin = [0; 32];
     hex::decode_to_slice(raw.to_str().ok_or("invalid record hash")?, &mut pin)
         .map_err(|_| "expected 64 hex characters")?;
-    if args.next().is_some() { return Err(USAGE); }
+    if args.next().is_some() {
+        return Err(USAGE);
+    }
     transfer(root, Path::new(&file), &pin, store)?;
     println!("Pinned DHDR payload copied to new private file. No execution or key release.");
     Ok(())
@@ -233,7 +265,10 @@ mod tests {
         transfer(&root, &output, &pin, false).unwrap();
         assert!(transfer(&root, &output, &pin, false).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), bytes);
-        assert_eq!(std::fs::read(record_path(&root, &pin).unwrap()).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(record_path(&root, &pin).unwrap()).unwrap(),
+            bytes
+        );
         assert_eq!(std::fs::read(source).unwrap(), bytes);
     }
 
@@ -248,7 +283,7 @@ mod tests {
         publish_new_private(&source, &bytes).unwrap();
         assert!(transfer(dir.path(), &source, &pin, true).is_err());
         init(&root).unwrap();
-        assert!(transfer(&root, &source, &[0;32], true).is_err());
+        assert!(transfer(&root, &source, &[0; 32], true).is_err());
         assert!(transfer(&root, &output, &pin, false).is_err());
         transfer(&root, &source, &pin, true).unwrap();
         let mut bad = bytes.clone();
@@ -264,7 +299,10 @@ mod tests {
         let root = dir.path().join("demo");
         init(&root).unwrap();
         let original = framed();
-        for (i, offset) in [0, 5, 38, 46, 79, 87, HEADER_LEN-1].into_iter().enumerate() {
+        for (i, offset) in [0, 5, 38, 46, 79, 87, HEADER_LEN - 1]
+            .into_iter()
+            .enumerate()
+        {
             let mut bad = original.clone();
             bad[offset] ^= 0xff;
             let file = dir.path().join(format!("{i}.dhdr"));
@@ -276,7 +314,7 @@ mod tests {
         let mut trailing = original;
         trailing.push(0);
         assert!(validate_payload(&trailing).is_err());
-        assert!(validate_payload(&trailing[..HEADER_LEN-1]).is_err());
+        assert!(validate_payload(&trailing[..HEADER_LEN - 1]).is_err());
         assert_eq!(root.read_dir().unwrap().count(), 2);
     }
 
@@ -287,7 +325,13 @@ mod tests {
         publish_new_private(&path, b"123").unwrap();
         assert_eq!(read_bounded(&path, 3).unwrap(), b"123");
         assert!(read_bounded(&path, 2).is_err());
-        assert_eq!(run("demo-store-payload", ["missing", "missing"].into_iter().map(OsString::from)), Err(USAGE));
+        assert_eq!(
+            run(
+                "demo-store-payload",
+                ["missing", "missing"].into_iter().map(OsString::from)
+            ),
+            Err(USAGE)
+        );
     }
 
     #[test]
@@ -299,7 +343,10 @@ mod tests {
         assert_eq!(usage.bytes, MAX_STORE_BYTES);
         assert!(usage.check_add(1).is_err());
         assert!(Usage::default().check_add(u64::MAX).is_err());
-        let usage = Usage { records: MAX_RECORDS, bytes: 0 };
+        let usage = Usage {
+            records: MAX_RECORDS,
+            bytes: 0,
+        };
         assert!(usage.check_add(1).is_err());
     }
 
@@ -315,7 +362,9 @@ mod tests {
             let source = dir.path().join(format!("source-{i}.dhdr"));
             publish_new_private(&source, &bytes).unwrap();
             let pin = *blake3::hash(&bytes).as_bytes();
-            if i == 0 { first = Some(pin); }
+            if i == 0 {
+                first = Some(pin);
+            }
             let result = transfer(&root, &source, &pin, true);
             if i < MAX_RECORDS {
                 result.unwrap();
@@ -359,7 +408,7 @@ mod tests {
         use crate::demo_payload_auth::{PendingRequest, Scope};
         use ed25519_dalek::{Signer, SigningKey};
         use libp2p::{identity::Keypair, PeerId};
-        
+
         let key = SigningKey::generate(&mut rand_crypto::rng());
         let scope = Scope {
             operation,
@@ -374,7 +423,9 @@ mod tests {
         let mut pending = PendingRequest::issue(scope, key.verifying_key().as_bytes()).unwrap();
         let scope = pending.scope().clone();
         let signature = key.sign(&scope.transcript().unwrap()).to_bytes();
-        pending.authorize(&scope.client, &scope.host, &scope, &signature).unwrap()
+        pending
+            .authorize(&scope.client, &scope.host, &scope, &signature)
+            .unwrap()
     }
 
     fn scoped_record() -> Vec<u8> {
@@ -406,7 +457,12 @@ mod tests {
         *altered.last_mut().unwrap() ^= 1;
         assert!(authorized_store(&root, authorized(&bytes, Operation::Store), &altered).is_err());
         let wrong_scope = framed(); // zero workload ID differs from approved scope
-        assert!(authorized_store(&root, authorized(&wrong_scope, Operation::Store), &wrong_scope).is_err());
+        assert!(authorized_store(
+            &root,
+            authorized(&wrong_scope, Operation::Store),
+            &wrong_scope
+        )
+        .is_err());
         let pin = *blake3::hash(&bytes).as_bytes();
         let slot = record_path(&root, &pin).unwrap();
         assert!(!slot.exists());
@@ -441,6 +497,9 @@ mod tests {
         );
         let mut first = bytes;
         *first.last_mut().unwrap() = 0;
-        assert_eq!(authorized_fetch(&root, authorized(&first, Operation::Fetch)).unwrap(), first);
+        assert_eq!(
+            authorized_fetch(&root, authorized(&first, Operation::Fetch)).unwrap(),
+            first
+        );
     }
 }

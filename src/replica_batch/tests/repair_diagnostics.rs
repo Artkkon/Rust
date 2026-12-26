@@ -24,17 +24,27 @@ impl Case {
     fn new(count: usize) -> Self {
         let owner =
             hex::decode(include_str!("../../../tests/fixtures/dhti-v2.hex").trim()).unwrap();
-        Self::with_owner(count, &owner, None, [1;32])
+        Self::with_owner(count, &owner, None, [1; 32])
     }
 
-    pub(in crate::replica_batch) fn with_owner(count:usize, owner:&[u8], authority:Option<SigningKey>, workload:[u8;32]) -> Self {
+    pub(in crate::replica_batch) fn with_owner(
+        count: usize,
+        owner: &[u8],
+        authority: Option<SigningKey>,
+        workload: [u8; 32],
+    ) -> Self {
         let dir = private_test_dir();
         let root = dir.path();
         let descriptor = TenantRecoveryBundleV2::from_bytes(owner).unwrap();
         publish_new_private(&root.join("owner.dhti"), owner).unwrap();
         let mut batch = Fixture::new(count);
-        if let Some(key)=authority {batch.key=key;}
-        let ctx = Context { workload, ..batch.membership.context() };
+        if let Some(key) = authority {
+            batch.key = key;
+        }
+        let ctx = Context {
+            workload,
+            ..batch.membership.context()
+        };
         let id = WorkloadId::from_bytes(ctx.workload);
         let mut members = batch.membership.members().to_vec();
         members
@@ -119,7 +129,7 @@ impl Case {
         }
     }
 
-    pub(in crate::replica_batch) fn voter_keys(&self)->&[Keypair] {
+    pub(in crate::replica_batch) fn voter_keys(&self) -> &[Keypair] {
         &self.batch.nodes
     }
 

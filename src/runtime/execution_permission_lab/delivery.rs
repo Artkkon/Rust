@@ -2,13 +2,13 @@
 //! independently retained scope and pins. No ticket, path or execution request
 //! is accepted from the network.
 use super::super::worker_lab::RESPONSE;
-use super::{Scope, VerifyingKey, outcome};
+use super::{outcome, Scope, VerifyingKey};
 use crate::{
     demo_payload_session::{expect_eof, invalid},
-    demo_payload_transport::{EXCHANGE, Listener, bounded, dial},
+    demo_payload_transport::{bounded, dial, Listener, EXCHANGE},
 };
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use libp2p::{PeerId, identity::Keypair};
+use libp2p::{identity::Keypair, PeerId};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::{io, path::Path};

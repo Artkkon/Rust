@@ -7,12 +7,19 @@ use futures::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use libp2p::PeerId;
 use std::{io, path::Path};
 
-pub(super) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>)
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use crate::demo_payload_transport::{bounded, hex_field, parse_lan_ip, Approval, Listener, EXCHANGE};
+pub(super) async fn run(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::demo_payload_transport::{
+        bounded, hex_field, parse_lan_ip, Approval, Listener, EXCHANGE,
+    };
     use libp2p::identity::Keypair;
     let root = std::path::PathBuf::from(args.next().ok_or("missing private demo store")?);
-    let mut next = || args.next().and_then(|v| v.into_string().ok()).ok_or("missing DHPF host argument");
+    let mut next = || {
+        args.next()
+            .and_then(|v| v.into_string().ok())
+            .ok_or("missing DHPF host argument")
+    };
     let port = next()?.parse()?;
     let client = next()?.parse()?;
     let authority = hex_field(&next()?)?;
@@ -20,11 +27,21 @@ pub(super) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>)
     let (bind_ip, client_ip) = match args.next() {
         None => (std::net::Ipv4Addr::LOCALHOST, std::net::Ipv4Addr::LOCALHOST),
         Some(flag) if flag == "--lan-ip" => {
-            let ip = parse_lan_ip(&args.next().and_then(|v| v.into_string().ok()).ok_or("missing DHPF LAN bind IP")?)?;
+            let ip = parse_lan_ip(
+                &args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or("missing DHPF LAN bind IP")?,
+            )?;
             if args.next().as_deref() != Some(std::ffi::OsStr::new("--client-ip")) {
                 return Err("DHPF LAN requires --client-ip".into());
             }
-            let client_ip = parse_lan_ip(&args.next().and_then(|v| v.into_string().ok()).ok_or("missing DHPF client IP")?)?;
+            let client_ip = parse_lan_ip(
+                &args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or("missing DHPF client IP")?,
+            )?;
             if args.next().is_some() || port == 0 {
                 return Err("invalid DHPF LAN host arguments".into());
             }
@@ -36,16 +53,27 @@ pub(super) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>)
     let host = host_key.public().to_peer_id();
     let scope = approval.scope(client, host);
     let listener = Listener::bind_at(&host_key, port, bind_ip, client_ip).await?;
-    println!("DHPF listening on {bind_ip}:{}; host PeerId {host}", listener.port);
+    println!(
+        "DHPF listening on {bind_ip}:{}; host PeerId {host}",
+        listener.port
+    );
     bounded(EXCHANGE, serve_one(listener, &root, scope, authority)).await?;
     Ok(())
 }
 
-async fn serve_one(listener: crate::demo_payload_transport::Listener, root: &Path,
-    scope: Scope, authority: [u8; 32]) -> io::Result<()> {
-    listener.accept(scope.client).await?.exchange(|mut stream, remote, local| async move {
-        serve(&mut stream, root, scope, &authority, &remote, &local).await
-    }).await
+async fn serve_one(
+    listener: crate::demo_payload_transport::Listener,
+    root: &Path,
+    scope: Scope,
+    authority: [u8; 32],
+) -> io::Result<()> {
+    listener
+        .accept(scope.client)
+        .await?
+        .exchange(|mut stream, remote, local| async move {
+            serve(&mut stream, root, scope, &authority, &remote, &local).await
+        })
+        .await
 }
 
 /// The root, approved scope and public key come exclusively from trusted
@@ -63,7 +91,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     local_host: &PeerId,
 ) -> io::Result<()> {
     tokio::time::timeout(SESSION_LIMIT, async {
-        if actual_client != &approved.client || local_host != &approved.host
+        if actual_client != &approved.client
+            || local_host != &approved.host
             || approved.challenge != [0; 32]
         {
             return Err(invalid("demo server peer or local approval mismatch"));
@@ -72,10 +101,19 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let mut pending = PendingRequest::issue(approved, authority).map_err(invalid)?;
         let scope = pending.scope().clone();
         read_frame(stream, Expected::Control(&[begin(operation)])).await?;
-        write_frame(stream, Kind::Challenge, &scope.transcript().map_err(invalid)?).await?;
+        write_frame(
+            stream,
+            Kind::Challenge,
+            &scope.transcript().map_err(invalid)?,
+        )
+        .await?;
         let (_, proof) = read_frame(stream, Expected::Control(&[Kind::Proof])).await?;
-        let signature: [u8; 64] = proof.try_into().map_err(|_| invalid("invalid demo signature size"))?;
-        let token = pending.authorize(actual_client, local_host, &scope, &signature).map_err(invalid)?;
+        let signature: [u8; 64] = proof
+            .try_into()
+            .map_err(|_| invalid("invalid demo signature size"))?;
+        let token = pending
+            .authorize(actual_client, local_host, &scope, &signature)
+            .map_err(invalid)?;
         match operation {
             Operation::Store => {
                 write_frame(stream, Kind::Ready, &[]).await?;
@@ -93,7 +131,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         stream.close().await
-    }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "demo server session timed out"))?
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "demo server session timed out"))?
 }
 
 async fn expect_request_end<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<()> {
@@ -108,11 +148,16 @@ static FILE_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 async fn file_job<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
 ) -> io::Result<T> {
-    let permit = FILE_JOBS.acquire().await.map_err(|_| invalid("demo store closed"))?;
+    let permit = FILE_JOBS
+        .acquire()
+        .await
+        .map_err(|_| invalid("demo store closed"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work().map_err(invalid)
-    }).await.map_err(|_| io::Error::other("demo storage worker stopped"))?
+    })
+    .await
+    .map_err(|_| io::Error::other("demo storage worker stopped"))?
 }
 
 #[cfg(test)]
@@ -122,10 +167,16 @@ mod tests {
     use crate::dhdr_format::{HEADER_LEN, MAGIC};
     use ed25519_dalek::{Signer, SigningKey};
     use libp2p::identity::Keypair;
-    
+
     use std::path::PathBuf;
 
-    pub(super) fn fixture() -> (crate::owner_file_access::PrivateTestDir, PathBuf, Vec<u8>, Scope, SigningKey) {
+    pub(super) fn fixture() -> (
+        crate::owner_file_access::PrivateTestDir,
+        PathBuf,
+        Vec<u8>,
+        Scope,
+        SigningKey,
+    ) {
         let dir = crate::owner_file_access::private_test_dir();
         let root = dir.path().join("demo");
         crate::demo_payload_store::init(&root).unwrap();
@@ -147,7 +198,13 @@ mod tests {
             host: PeerId::from(Keypair::generate_ed25519().public()),
             challenge: [0; 32],
         };
-        (dir, root, bytes, scope, SigningKey::generate(&mut rand_crypto::rng()))
+        (
+            dir,
+            root,
+            bytes,
+            scope,
+            SigningKey::generate(&mut rand_crypto::rng()),
+        )
     }
 
     fn pair() -> (Duplex, Duplex) {
@@ -166,13 +223,33 @@ mod tests {
         let (_dir, root, bytes, scope, key) = fixture();
         let authority = key.verifying_key().to_bytes();
         for operation in [Operation::Store, Operation::Fetch] {
-            let scope = Scope { operation, ..scope.clone() };
+            let scope = Scope {
+                operation,
+                ..scope.clone()
+            };
             let (mut c, mut s) = pair();
-            let input = if operation == Operation::Store { Some(bytes.as_slice()) } else { None };
+            let input = if operation == Operation::Store {
+                Some(bytes.as_slice())
+            } else {
+                None
+            };
             let (client_result, server_result) = tokio::join!(
-                client(&mut c, scope.clone(), &scope.host, &scope.client, input,
-                    |challenge| Ok(key.sign(&challenge.transcript()?).to_bytes())),
-                serve(&mut s, &root, scope.clone(), &authority, &scope.client, &scope.host),
+                client(
+                    &mut c,
+                    scope.clone(),
+                    &scope.host,
+                    &scope.client,
+                    input,
+                    |challenge| Ok(key.sign(&challenge.transcript()?).to_bytes())
+                ),
+                serve(
+                    &mut s,
+                    &root,
+                    scope.clone(),
+                    &authority,
+                    &scope.client,
+                    &scope.host
+                ),
             );
             server_result.unwrap();
             if operation == Operation::Store {
@@ -190,12 +267,27 @@ mod tests {
         let authority = key.verifying_key().to_bytes();
         let (mut c, mut s) = pair();
         let server = async {
-            let result = serve(&mut s, &root, scope.clone(), &authority, &scope.client, &scope.host).await;
+            let result = serve(
+                &mut s,
+                &root,
+                scope.clone(),
+                &authority,
+                &scope.client,
+                &scope.host,
+            )
+            .await;
             drop(s);
             result
         };
         let (a, b) = tokio::join!(
-            client(&mut c, scope.clone(), &scope.host, &scope.client, Some(&bytes), |_| Ok([0; 64])),
+            client(
+                &mut c,
+                scope.clone(),
+                &scope.host,
+                &scope.client,
+                Some(&bytes),
+                |_| Ok([0; 64])
+            ),
             server,
         );
         assert!(a.is_err());
@@ -210,16 +302,29 @@ mod tests {
         let (mut c, mut s) = pair();
         let malicious = async {
             write_frame(&mut c, Kind::BeginStore, &[]).await.unwrap();
-            let (_, challenge) = read_frame(&mut c, Expected::Control(&[Kind::Challenge])).await.unwrap();
+            let (_, challenge) = read_frame(&mut c, Expected::Control(&[Kind::Challenge]))
+                .await
+                .unwrap();
             let signature = key.sign(&challenge).to_bytes();
             write_frame(&mut c, Kind::Proof, &signature).await.unwrap();
-            read_frame(&mut c, Expected::Control(&[Kind::Ready])).await.unwrap();
+            read_frame(&mut c, Expected::Control(&[Kind::Ready]))
+                .await
+                .unwrap();
             write_frame(&mut c, Kind::Payload, &bytes).await.unwrap();
             write_frame(&mut c, Kind::Ready, &[]).await.unwrap();
             c.close().await.unwrap();
         };
-        let (_, result) = tokio::join!(malicious,
-            serve(&mut s, &root, scope.clone(), &authority, &scope.client, &scope.host));
+        let (_, result) = tokio::join!(
+            malicious,
+            serve(
+                &mut s,
+                &root,
+                scope.clone(),
+                &authority,
+                &scope.client,
+                &scope.host
+            )
+        );
         assert!(result.is_err());
         assert!(!slot(&root, &scope).exists());
     }
@@ -229,15 +334,27 @@ mod tests {
         let (_dir, root, bytes, scope, key) = fixture();
         let authority = key.verifying_key().to_bytes();
         let (mut c, mut s) = pair();
-        let wrong = Scope { workload_id: [9; 32], ..scope.clone() };
+        let wrong = Scope {
+            workload_id: [9; 32],
+            ..scope.clone()
+        };
         let caller = async {
-            let result = client(&mut c, scope.clone(), &scope.host, &scope.client, Some(&bytes),
-                |_| panic!("unapproved challenge reached signer")).await;
+            let result = client(
+                &mut c,
+                scope.clone(),
+                &scope.host,
+                &scope.client,
+                Some(&bytes),
+                |_| panic!("unapproved challenge reached signer"),
+            )
+            .await;
             drop(c);
             result
         };
-        let (a, b) = tokio::join!(caller,
-            serve(&mut s, &root, wrong, &authority, &scope.client, &scope.host));
+        let (a, b) = tokio::join!(
+            caller,
+            serve(&mut s, &root, wrong, &authority, &scope.client, &scope.host)
+        );
         assert!(a.is_err());
         assert!(b.is_err());
         assert!(!slot(&root, &scope).exists());

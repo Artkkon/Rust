@@ -10,9 +10,7 @@ pub(super) const MAX_RECORD: usize = HEADER_LEN + MAX_PLAINTEXT + 16;
 /// Accept only the immutable payload subset emitted by seal-owner-payload.
 /// The owner must still verify the trusted context and AEAD tag.
 pub(super) fn validate_payload(bytes: &[u8]) -> Result<(), &'static str> {
-    if !(HEADER_LEN + 16..=MAX_RECORD).contains(&bytes.len())
-        || !bytes.starts_with(MAGIC)
-    {
+    if !(HEADER_LEN + 16..=MAX_RECORD).contains(&bytes.len()) || !bytes.starts_with(MAGIC) {
         return Err("invalid DHDR v1 payload framing");
     }
     let epoch = u64::from_be_bytes(bytes[38..46].try_into().map_err(|_| "invalid epoch")?);
@@ -26,7 +24,9 @@ pub(super) fn validate_payload(bytes: &[u8]) -> Result<(), &'static str> {
         return Err("invalid DHDR payload context");
     }
     let len = u32::from_be_bytes(
-        bytes[HEADER_LEN - 4..HEADER_LEN].try_into().map_err(|_| "invalid length")?,
+        bytes[HEADER_LEN - 4..HEADER_LEN]
+            .try_into()
+            .map_err(|_| "invalid length")?,
     ) as usize;
     if len > MAX_PLAINTEXT || bytes.len() != HEADER_LEN + len + 16 {
         return Err("invalid DHDR payload length");

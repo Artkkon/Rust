@@ -29,7 +29,11 @@ fn send(stream: &mut TcpStream, data: &[u8], end: Instant) -> io::Result<()> {
     stream.write_all(data)
 }
 
-fn finish<const N: usize>(from: &mut TcpStream, to: &mut TcpStream, end: Instant) -> io::Result<()> {
+fn finish<const N: usize>(
+    from: &mut TcpStream,
+    to: &mut TcpStream,
+    end: Instant,
+) -> io::Result<()> {
     let frame = receive::<N>(from, end)?;
     from.set_read_timeout(Some(remaining(end)?))?;
     if from.read(&mut [0])? != 0 {
@@ -117,7 +121,11 @@ pub(super) fn rounds(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "COUNT must be 1..32"))?;
     let (left, right) = bind(observer, client)?;
     let mut failed = 0;
-    let label = if gate.is_some_and(|g| g.is_snapshot()) { "snapshot" } else { "probe" };
+    let label = if gate.is_some_and(|g| g.is_snapshot()) {
+        "snapshot"
+    } else {
+        "probe"
+    };
     for n in 1..=limit {
         println!("ROUND {n}/{limit} WAITING OBSERVER");
         io::stdout().flush()?;
@@ -200,10 +208,15 @@ mod tests {
             let gate = admission::Gate::load_snapshot(public, &digest, 0).unwrap();
             let left = TcpListener::bind("127.0.0.1:0").unwrap();
             let right = TcpListener::bind("127.0.0.1:0").unwrap();
-            let std::net::SocketAddr::V4(a) = left.local_addr().unwrap() else { unreachable!() };
-            let std::net::SocketAddr::V4(b) = right.local_addr().unwrap() else { unreachable!() };
+            let std::net::SocketAddr::V4(a) = left.local_addr().unwrap() else {
+                unreachable!()
+            };
+            let std::net::SocketAddr::V4(b) = right.local_addr().unwrap() else {
+                unreachable!()
+            };
             std::thread::scope(|scope| {
-                let relay = scope.spawn(|| exchange(&left, &right, Instant::now() + TIME, Some(&gate)));
+                let relay =
+                    scope.spawn(|| exchange(&left, &right, Instant::now() + TIME, Some(&gate)));
                 if case == 1 {
                     let st = Station::load(&homes[0], None).unwrap();
                     assert!(admission::join(&st, a, false).is_err());

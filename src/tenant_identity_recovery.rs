@@ -316,9 +316,11 @@ impl TenantRecoveryBundleV2 {
 
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn sign_repair_device_event(
-        &self, phrase: &RecoveryPhrase, passphrase: &RecoveryPassphrase,
+        &self,
+        phrase: &RecoveryPhrase,
+        passphrase: &RecoveryPassphrase,
         event: &crate::repair_device_state::Event,
-    ) -> Result<[u8;64], &'static str> {
+    ) -> Result<[u8; 64], &'static str> {
         let message = event.message(self)?;
         let seed = self.checked_seed(phrase, passphrase)?;
         let root = derive_root_signing_key(seed.as_bytes(), self.tenant_slot)?;
@@ -338,7 +340,8 @@ impl WorkloadAuthoritySigner {
     /// Experimental demo-transfer signature; separate from vault, rotation
     /// and production RPC domains. Caller must independently approve scope.
     pub(crate) fn sign_demo_payload(
-        &self, scope: &crate::demo_payload_auth::Scope,
+        &self,
+        scope: &crate::demo_payload_auth::Scope,
     ) -> Result<Signature, &'static str> {
         if self.workload_id.as_bytes() != &scope.workload_id || self.key_epoch != scope.key_epoch {
             return Err("demo request does not match scoped workload authority");
@@ -348,13 +351,18 @@ impl WorkloadAuthoritySigner {
 
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn sign_local_review(&self, grant: &crate::local_consent::Grant) -> Signature {
-        self.key.sign(&grant.message(self.workload_id.as_bytes(), self.key_epoch))
+        self.key
+            .sign(&grant.message(self.workload_id.as_bytes(), self.key_epoch))
     }
 
     // Separate signature domain: a vault envelope signature is not a
     // workload RPC authorization, even though the scoped key is shared.
     pub(crate) fn sign_owner_envelope(&self, encoded: &[u8]) -> Signature {
-        self.key.sign(&owner_envelope_transcript(&self.workload_id, self.key_epoch, encoded))
+        self.key.sign(&owner_envelope_transcript(
+            &self.workload_id,
+            self.key_epoch,
+            encoded,
+        ))
     }
 
     pub(crate) fn verify_owner_envelope(
@@ -362,7 +370,8 @@ impl WorkloadAuthoritySigner {
         encoded: &[u8],
         signature: &Signature,
     ) -> Result<(), &'static str> {
-        self.key.verifying_key()
+        self.key
+            .verifying_key()
             .verify_strict(
                 &owner_envelope_transcript(&self.workload_id, self.key_epoch, encoded),
                 signature,
@@ -371,36 +380,68 @@ impl WorkloadAuthoritySigner {
     }
 
     pub(crate) fn sign_rotation_inventory(&self, encoded: &[u8]) -> Signature {
-        self.key.sign(&rotation_inventory_transcript(&self.workload_id, self.key_epoch, encoded))
+        self.key.sign(&rotation_inventory_transcript(
+            &self.workload_id,
+            self.key_epoch,
+            encoded,
+        ))
     }
 
     pub(crate) fn verify_rotation_inventory(
-        &self, encoded: &[u8], signature: &Signature,
+        &self,
+        encoded: &[u8],
+        signature: &Signature,
     ) -> Result<(), &'static str> {
-        self.key.verifying_key()
-            .verify_strict(&rotation_inventory_transcript(&self.workload_id, self.key_epoch, encoded), signature)
+        self.key
+            .verifying_key()
+            .verify_strict(
+                &rotation_inventory_transcript(&self.workload_id, self.key_epoch, encoded),
+                signature,
+            )
             .map_err(|_| "rotation inventory signature is invalid")
     }
 
     pub(crate) fn sign_rotation_preparation(&self, encoded: &[u8]) -> Signature {
-        self.key.sign(&rotation_preparation_transcript(&self.workload_id, self.key_epoch, encoded))
+        self.key.sign(&rotation_preparation_transcript(
+            &self.workload_id,
+            self.key_epoch,
+            encoded,
+        ))
     }
 
     pub(crate) fn verify_rotation_preparation(
-        &self, encoded: &[u8], signature: &Signature,
+        &self,
+        encoded: &[u8],
+        signature: &Signature,
     ) -> Result<(), &'static str> {
-        self.key.verifying_key()
-            .verify_strict(&rotation_preparation_transcript(&self.workload_id, self.key_epoch, encoded), signature)
+        self.key
+            .verifying_key()
+            .verify_strict(
+                &rotation_preparation_transcript(&self.workload_id, self.key_epoch, encoded),
+                signature,
+            )
             .map_err(|_| "rotation preparation signature is invalid")
     }
 
     pub(crate) fn sign_rotation_decision(&self, encoded: &[u8]) -> Signature {
-        self.key.sign(&rotation_decision_transcript(&self.workload_id, self.key_epoch, encoded))
+        self.key.sign(&rotation_decision_transcript(
+            &self.workload_id,
+            self.key_epoch,
+            encoded,
+        ))
     }
 
-    pub(crate) fn verify_rotation_decision(&self, encoded: &[u8], signature: &Signature) -> Result<(), &'static str> {
-        self.key.verifying_key()
-            .verify_strict(&rotation_decision_transcript(&self.workload_id, self.key_epoch, encoded), signature)
+    pub(crate) fn verify_rotation_decision(
+        &self,
+        encoded: &[u8],
+        signature: &Signature,
+    ) -> Result<(), &'static str> {
+        self.key
+            .verifying_key()
+            .verify_strict(
+                &rotation_decision_transcript(&self.workload_id, self.key_epoch, encoded),
+                signature,
+            )
             .map_err(|_| "rotation decision signature is invalid")
     }
 
@@ -461,7 +502,11 @@ fn rotation_inventory_transcript(workload_id: &WorkloadId, epoch: u32, encoded: 
     transcript
 }
 
-fn rotation_preparation_transcript(workload_id: &WorkloadId, epoch: u32, encoded: &[u8]) -> Vec<u8> {
+fn rotation_preparation_transcript(
+    workload_id: &WorkloadId,
+    epoch: u32,
+    encoded: &[u8],
+) -> Vec<u8> {
     let mut transcript = b"DecentralHost/OwnerRotation/prepare/v1\0".to_vec();
     transcript.extend_from_slice(workload_id.as_bytes());
     transcript.extend_from_slice(&epoch.to_be_bytes());
@@ -490,12 +535,16 @@ impl ReplicationAuthorizationSigner {
     /// ticket. Callers must verify the owner-local current checkpoint before
     /// signing; this primitive alone does not establish freshness.
     pub(super) fn sign_replica_fetch(
-        &self, scope:&crate::replica_fetch_auth::Scope, challenge:&[u8;32],
-    )->Result<[u8;64],&'static str>{
-        if self.workload_id.as_bytes()!=scope.workload() || self.replica_epoch!=scope.replica_epoch(){
+        &self,
+        scope: &crate::replica_fetch_auth::Scope,
+        challenge: &[u8; 32],
+    ) -> Result<[u8; 64], &'static str> {
+        if self.workload_id.as_bytes() != scope.workload()
+            || self.replica_epoch != scope.replica_epoch()
+        {
             return Err("fetch request differs from derived replication signer scope");
         }
-        scope.sign(challenge,&self.key)
+        scope.sign(challenge, &self.key)
     }
 
     /// Issue a storage roster only for this derived workload and replica epoch.
@@ -505,7 +554,9 @@ impl ReplicationAuthorizationSigner {
         context: &crate::replica_membership::Context,
         members: &[crate::replica_membership::Member],
     ) -> Result<Vec<u8>, &'static str> {
-        if self.workload_id.as_bytes() != &context.workload || self.replica_epoch != context.replica_epoch {
+        if self.workload_id.as_bytes() != &context.workload
+            || self.replica_epoch != context.replica_epoch
+        {
             return Err("replica membership differs from signer scope");
         }
         crate::replica_membership::issue(context, members, &self.key)
@@ -523,7 +574,8 @@ impl ReplicationAuthorizationSigner {
     ) -> Result<Vec<u8>, &'static str> {
         let a = old.context();
         let b = next.context();
-        if self.workload_id.as_bytes() != &a.workload || self.replica_epoch != a.replica_epoch
+        if self.workload_id.as_bytes() != &a.workload
+            || self.replica_epoch != a.replica_epoch
             || next_signer.workload_id.as_bytes() != &b.workload
             || next_signer.replica_epoch != b.replica_epoch
         {
@@ -727,8 +779,7 @@ mod tests {
         let bundle =
             TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
                 .unwrap();
-        let expected = hex::decode(include_str!("../tests/fixtures/dhti-v2.hex").trim())
-        .unwrap();
+        let expected = hex::decode(include_str!("../tests/fixtures/dhti-v2.hex").trim()).unwrap();
         let encoded = bundle.to_bytes();
         assert!(encoded.len() == BUNDLE_LEN, "DHTI v2 length mismatch");
         assert!(
@@ -900,7 +951,6 @@ mod tests {
 
     #[test]
     fn root_authorizes_random_device_key_without_exposing_root_private_key() {
-        
         let (phrase, passphrase, tenant_id) = vector_recovery();
         let bundle =
             TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)
@@ -1009,7 +1059,9 @@ fn recovered_workload_authority_signs_only_its_demo_scope() {
     let passphrase = RecoveryPassphrase::empty();
     let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
     let workload_id = WorkloadId::from_bytes([7; 32]);
-    let authority = owner.derive_workload_authority(&phrase, &passphrase, workload_id, 1).unwrap();
+    let authority = owner
+        .derive_workload_authority(&phrase, &passphrase, workload_id, 1)
+        .unwrap();
     let scope = Scope {
         operation: Operation::Fetch,
         workload_id: [7; 32],
@@ -1022,12 +1074,28 @@ fn recovered_workload_authority_signs_only_its_demo_scope() {
     };
     let mut pending = PendingRequest::issue(scope, &authority.public_key()).unwrap();
     let scope = pending.scope().clone();
-    assert!(authority.sign_demo_payload(&Scope { key_epoch: 2, ..scope.clone() }).is_err());
-    assert!(authority.sign_demo_payload(&Scope { workload_id: [9; 32], ..scope.clone() }).is_err());
-    let wrong_domain = authority.sign_authorization(&scope.transcript().unwrap()).to_bytes();
-    assert!(pending.authorize(&scope.client, &scope.host, &scope, &wrong_domain).is_err());
+    assert!(authority
+        .sign_demo_payload(&Scope {
+            key_epoch: 2,
+            ..scope.clone()
+        })
+        .is_err());
+    assert!(authority
+        .sign_demo_payload(&Scope {
+            workload_id: [9; 32],
+            ..scope.clone()
+        })
+        .is_err());
+    let wrong_domain = authority
+        .sign_authorization(&scope.transcript().unwrap())
+        .to_bytes();
+    assert!(pending
+        .authorize(&scope.client, &scope.host, &scope, &wrong_domain)
+        .is_err());
     let signature = authority.sign_demo_payload(&scope).unwrap().to_bytes();
-    assert!(pending.authorize(&scope.client, &scope.host, &scope, &signature).is_ok());
+    assert!(pending
+        .authorize(&scope.client, &scope.host, &scope, &signature)
+        .is_ok());
 }
 
 #[cfg(test)]
@@ -1040,27 +1108,71 @@ fn recovered_replication_signer_issues_only_its_grant_scope() {
     let passphrase = RecoveryPassphrase::empty();
     let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
     let workload = WorkloadId::from_bytes([7; 32]);
-    let signer = owner.derive_replication_authority(&phrase, &passphrase, workload, 3).unwrap();
-    let context = Context { workload: [7;32], key_epoch: 1, replica_epoch: 3 };
+    let signer = owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 3)
+        .unwrap();
+    let context = Context {
+        workload: [7; 32],
+        key_epoch: 1,
+        replica_epoch: 3,
+    };
     let peer = Keypair::generate_ed25519().public().to_peer_id();
-    let members = [Member { peer, store: true, catch_up: false }];
-    assert!(signer.issue_replica_membership(&Context { workload: [9;32], ..context }, &members).is_err());
-    assert!(signer.issue_replica_membership(&Context { replica_epoch: 4, ..context }, &members).is_err());
-    let bytes = signer.issue_replica_membership(&context,&members).unwrap();
+    let members = [Member {
+        peer,
+        store: true,
+        catch_up: false,
+    }];
+    assert!(signer
+        .issue_replica_membership(
+            &Context {
+                workload: [9; 32],
+                ..context
+            },
+            &members
+        )
+        .is_err());
+    assert!(signer
+        .issue_replica_membership(
+            &Context {
+                replica_epoch: 4,
+                ..context
+            },
+            &members
+        )
+        .is_err());
+    let bytes = signer.issue_replica_membership(&context, &members).unwrap();
     let hash = *blake3::hash(&bytes).as_bytes();
-    let roster = VerifiedMembership::verify(&bytes,context,&hash,&signer.public_key()).unwrap();
-    let grant = signer.issue_replica_grant(&roster,&peer,Permission::Store,100,200).unwrap();
-    roster.verify_grant(&grant,&peer,Permission::Store,150).unwrap();
-    assert!(signer.issue_replica_grant(&roster,&peer,Permission::CatchUp,100,200).is_err());
+    let roster = VerifiedMembership::verify(&bytes, context, &hash, &signer.public_key()).unwrap();
+    let grant = signer
+        .issue_replica_grant(&roster, &peer, Permission::Store, 100, 200)
+        .unwrap();
+    roster
+        .verify_grant(&grant, &peer, Permission::Store, 150)
+        .unwrap();
+    assert!(signer
+        .issue_replica_grant(&roster, &peer, Permission::CatchUp, 100, 200)
+        .is_err());
     let outsider = Keypair::generate_ed25519().public().to_peer_id();
-    assert!(signer.issue_replica_grant(&roster,&outsider,Permission::Store,100,200).is_err());
-    let next = owner.derive_replication_authority(&phrase,&passphrase,workload,4).unwrap();
-    assert!(next.issue_replica_grant(&roster,&peer,Permission::Store,100,200).is_err());
-    let authority = owner.derive_workload_authority(&phrase,&passphrase,workload,1).unwrap();
-    assert!(VerifiedMembership::verify(&bytes,context,&hash,&authority.public_key()).is_err());
-    let other_owner = TenantRecoveryBundleV2::create(&phrase,&passphrase,1).unwrap();
-    let other = other_owner.derive_replication_authority(&phrase,&passphrase,workload,3).unwrap();
-    assert!(other.issue_replica_grant(&roster,&peer,Permission::Store,100,200).is_err());
+    assert!(signer
+        .issue_replica_grant(&roster, &outsider, Permission::Store, 100, 200)
+        .is_err());
+    let next = owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 4)
+        .unwrap();
+    assert!(next
+        .issue_replica_grant(&roster, &peer, Permission::Store, 100, 200)
+        .is_err());
+    let authority = owner
+        .derive_workload_authority(&phrase, &passphrase, workload, 1)
+        .unwrap();
+    assert!(VerifiedMembership::verify(&bytes, context, &hash, &authority.public_key()).is_err());
+    let other_owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 1).unwrap();
+    let other = other_owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 3)
+        .unwrap();
+    assert!(other
+        .issue_replica_grant(&roster, &peer, Permission::Store, 100, 200)
+        .is_err());
 }
 
 #[cfg(test)]
@@ -1070,92 +1182,233 @@ fn recovered_replication_signers_prepare_exact_successor() {
     use libp2p::identity::Keypair;
     let phrase = RecoveryPhrase::generate().unwrap();
     let passphrase = RecoveryPassphrase::empty();
-    let owner = TenantRecoveryBundleV2::create(&phrase,&passphrase,0).unwrap();
-    let workload = WorkloadId::from_bytes([7;32]);
-    let a = owner.derive_replication_authority(&phrase,&passphrase,workload,1).unwrap();
-    let b = owner.derive_replication_authority(&phrase,&passphrase,workload,2).unwrap();
-    let members = [Member { peer: Keypair::generate_ed25519().public().to_peer_id(),store:true,catch_up:true }];
-    let context = Context { workload:[7;32],key_epoch:1,replica_epoch:1 };
-    let successor = Context { replica_epoch:2,..context };
-    let old_bytes = a.issue_replica_membership(&context,&members).unwrap();
-    let new_bytes = b.issue_replica_membership(&successor,&members).unwrap();
-    let old = VerifiedMembership::verify(&old_bytes,context,blake3::hash(&old_bytes).as_bytes(),&a.public_key()).unwrap();
-    let next = VerifiedMembership::verify(&new_bytes,successor,blake3::hash(&new_bytes).as_bytes(),&b.public_key()).unwrap();
-    let package = a.prepare_replica_transition(&old,&next,&new_bytes,&b).unwrap();
-    assert_eq!(crate::replica_transition::verify(&old,&package).unwrap().hash(),next.hash());
-    assert!(a.prepare_replica_transition(&old,&next,&new_bytes,&a).is_err());
-    assert!(b.prepare_replica_transition(&old,&next,&new_bytes,&b).is_err());
+    let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
+    let workload = WorkloadId::from_bytes([7; 32]);
+    let a = owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 1)
+        .unwrap();
+    let b = owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 2)
+        .unwrap();
+    let members = [Member {
+        peer: Keypair::generate_ed25519().public().to_peer_id(),
+        store: true,
+        catch_up: true,
+    }];
+    let context = Context {
+        workload: [7; 32],
+        key_epoch: 1,
+        replica_epoch: 1,
+    };
+    let successor = Context {
+        replica_epoch: 2,
+        ..context
+    };
+    let old_bytes = a.issue_replica_membership(&context, &members).unwrap();
+    let new_bytes = b.issue_replica_membership(&successor, &members).unwrap();
+    let old = VerifiedMembership::verify(
+        &old_bytes,
+        context,
+        blake3::hash(&old_bytes).as_bytes(),
+        &a.public_key(),
+    )
+    .unwrap();
+    let next = VerifiedMembership::verify(
+        &new_bytes,
+        successor,
+        blake3::hash(&new_bytes).as_bytes(),
+        &b.public_key(),
+    )
+    .unwrap();
+    let package = a
+        .prepare_replica_transition(&old, &next, &new_bytes, &b)
+        .unwrap();
+    assert_eq!(
+        crate::replica_transition::verify(&old, &package)
+            .unwrap()
+            .hash(),
+        next.hash()
+    );
+    assert!(a
+        .prepare_replica_transition(&old, &next, &new_bytes, &a)
+        .is_err());
+    assert!(b
+        .prepare_replica_transition(&old, &next, &new_bytes, &b)
+        .is_err());
 }
 
 #[cfg(test)]
 #[test]
 fn recovered_replication_signer_authorizes_exact_payload_transfer() {
-    use crate::replica_membership::{Context,Member,VerifiedMembership};
     use crate::replica_grant::Permission;
-    use crate::replica_operation::{self,Head,Policy,Transfer};
+    use crate::replica_membership::{Context, Member, VerifiedMembership};
+    use crate::replica_operation::{self, Head, Policy, Transfer};
     use libp2p::identity::Keypair;
-    let phrase=RecoveryPhrase::generate().unwrap();
-    let passphrase=RecoveryPassphrase::empty();
-    let owner=TenantRecoveryBundleV2::create(&phrase,&passphrase,0).unwrap();
-    let workload=WorkloadId::from_bytes([7;32]);
-    let signer=owner.derive_replication_authority(&phrase,&passphrase,workload,1).unwrap();
-    let wrong=owner.derive_replication_authority(&phrase,&passphrase,workload,2).unwrap();
-    let receiver=Keypair::generate_ed25519().public().to_peer_id();
-    let sender=Keypair::generate_ed25519().public().to_peer_id();
-    let context=Context {workload:[7;32],key_epoch:1,replica_epoch:1};
-    let bytes=signer.issue_replica_membership(&context,&[Member {peer:receiver,store:true,catch_up:false}]).unwrap();
-    let membership=VerifiedMembership::verify(&bytes,context,blake3::hash(&bytes).as_bytes(),&signer.public_key()).unwrap();
-    let grant=signer.issue_replica_grant(&membership,&receiver,Permission::Store,100,200).unwrap();
-    let head=Head::initial(&membership,receiver,Policy {profile:0,manifest:[2;32],envelope:[3;32]}).unwrap();
-    let mut record=vec![0;crate::dhdr_format::HEADER_LEN+16];
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let passphrase = RecoveryPassphrase::empty();
+    let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
+    let workload = WorkloadId::from_bytes([7; 32]);
+    let signer = owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 1)
+        .unwrap();
+    let wrong = owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 2)
+        .unwrap();
+    let receiver = Keypair::generate_ed25519().public().to_peer_id();
+    let sender = Keypair::generate_ed25519().public().to_peer_id();
+    let context = Context {
+        workload: [7; 32],
+        key_epoch: 1,
+        replica_epoch: 1,
+    };
+    let bytes = signer
+        .issue_replica_membership(
+            &context,
+            &[Member {
+                peer: receiver,
+                store: true,
+                catch_up: false,
+            }],
+        )
+        .unwrap();
+    let membership = VerifiedMembership::verify(
+        &bytes,
+        context,
+        blake3::hash(&bytes).as_bytes(),
+        &signer.public_key(),
+    )
+    .unwrap();
+    let grant = signer
+        .issue_replica_grant(&membership, &receiver, Permission::Store, 100, 200)
+        .unwrap();
+    let head = Head::initial(
+        &membership,
+        receiver,
+        Policy {
+            profile: 0,
+            manifest: [2; 32],
+            envelope: [3; 32],
+        },
+    )
+    .unwrap();
+    let mut record = vec![0; crate::dhdr_format::HEADER_LEN + 16];
     record[..6].copy_from_slice(crate::dhdr_format::MAGIC);
     record[6..38].fill(7);
     record[38..46].copy_from_slice(&1u64.to_be_bytes());
     record[47..79].fill(2);
-    record[79]=1;
+    record[79] = 1;
     record[88..120].fill(4);
     record[120..152].fill(3);
-    let input=Transfer {sender:&sender,permission:Permission::Store,grant:&grant,record:&record};
-    let operation=signer.issue_replica_operation(&head,&membership,&input,110,150).unwrap();
-    assert_eq!(replica_operation::verify(&head,&membership,&input,&receiver,120,&operation).unwrap().sequence(),1);
-    assert!(wrong.issue_replica_operation(&head,&membership,&input,110,150).is_err());
+    let input = Transfer {
+        sender: &sender,
+        permission: Permission::Store,
+        grant: &grant,
+        record: &record,
+    };
+    let operation = signer
+        .issue_replica_operation(&head, &membership, &input, 110, 150)
+        .unwrap();
+    assert_eq!(
+        replica_operation::verify(&head, &membership, &input, &receiver, 120, &operation)
+            .unwrap()
+            .sequence(),
+        1
+    );
+    assert!(wrong
+        .issue_replica_operation(&head, &membership, &input, 110, 150)
+        .is_err());
 }
 
 #[cfg(test)]
 #[test]
-fn recovered_replication_signer_proves_read_scope_without_upload_key_or_dek_release(){
-    use crate::{replica_membership::{Context,Member},replica_operation::Policy,
-        replica_grant::Permission,replica_session::Approval,replica_lab::Ticket,
-        replica_fetch_auth::{Scope,Pending}};
+fn recovered_replication_signer_proves_read_scope_without_upload_key_or_dek_release() {
+    use crate::{
+        replica_fetch_auth::{Pending, Scope},
+        replica_grant::Permission,
+        replica_lab::Ticket,
+        replica_membership::{Context, Member},
+        replica_operation::Policy,
+        replica_session::Approval,
+    };
     use libp2p::identity::Keypair;
-    let phrase=RecoveryPhrase::generate().unwrap();
-    let passphrase=RecoveryPassphrase::empty();
-    let owner=TenantRecoveryBundleV2::create(&phrase,&passphrase,0).unwrap();
-    let workload=WorkloadId::from_bytes([7;32]);
-    let signer=owner.derive_replication_authority(&phrase,&passphrase,workload,1).unwrap();
-    let wrong=owner.derive_replication_authority(&phrase,&passphrase,workload,2).unwrap();
-    let wrong_workload=owner.derive_replication_authority(&phrase,&passphrase,WorkloadId::from_bytes([8;32]),1).unwrap();
-    let host=Keypair::generate_ed25519().public().to_peer_id();
-    let client=Keypair::generate_ed25519().public().to_peer_id();
-    let context=Context{workload:[7;32],key_epoch:1,replica_epoch:1};
-    let roster=signer.issue_replica_membership(&context,&[Member{peer:host,store:true,catch_up:false}]).unwrap();
-    let mut record=vec![0;crate::dhdr_format::HEADER_LEN+16];
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let passphrase = RecoveryPassphrase::empty();
+    let owner = TenantRecoveryBundleV2::create(&phrase, &passphrase, 0).unwrap();
+    let workload = WorkloadId::from_bytes([7; 32]);
+    let signer = owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 1)
+        .unwrap();
+    let wrong = owner
+        .derive_replication_authority(&phrase, &passphrase, workload, 2)
+        .unwrap();
+    let wrong_workload = owner
+        .derive_replication_authority(&phrase, &passphrase, WorkloadId::from_bytes([8; 32]), 1)
+        .unwrap();
+    let host = Keypair::generate_ed25519().public().to_peer_id();
+    let client = Keypair::generate_ed25519().public().to_peer_id();
+    let context = Context {
+        workload: [7; 32],
+        key_epoch: 1,
+        replica_epoch: 1,
+    };
+    let roster = signer
+        .issue_replica_membership(
+            &context,
+            &[Member {
+                peer: host,
+                store: true,
+                catch_up: false,
+            }],
+        )
+        .unwrap();
+    let mut record = vec![0; crate::dhdr_format::HEADER_LEN + 16];
     record[..6].copy_from_slice(crate::dhdr_format::MAGIC);
     record[6..38].fill(7);
     record[38..46].copy_from_slice(&1u64.to_be_bytes());
     record[47..79].fill(2);
-    record[79]=1;
+    record[79] = 1;
     record[88..120].fill(4);
     record[120..152].fill(3);
-    let ticket=Ticket{context,policy:Policy{profile:0,manifest:[2;32],envelope:[3;32]},
-        authority:signer.public_key(),membership_hash:*blake3::hash(&roster).as_bytes(),roster,
-        approval:Approval{sender:Keypair::generate_ed25519().public().to_peer_id(),receiver:host,
-            permission:Permission::Store,operation_hash:[8;32],grant_hash:[9;32],
-            record_hash:*blake3::hash(&record).as_bytes(),record_len:record.len() as u32,sequence:1}};
-    let scope=Scope::from_ticket(&ticket,blake3::hash(ticket.text().as_bytes()).as_bytes(),client).unwrap();
-    let pending=Pending::issue(scope.clone(),&client,&host).unwrap();
-    assert!(wrong.sign_replica_fetch(&scope,pending.challenge()).is_err());
-    assert!(wrong_workload.sign_replica_fetch(&scope,pending.challenge()).is_err());
-    let proof=signer.sign_replica_fetch(&scope,pending.challenge()).unwrap();
-    pending.authorize(&client,&host,&proof).unwrap().check(&record).unwrap();
+    let ticket = Ticket {
+        context,
+        policy: Policy {
+            profile: 0,
+            manifest: [2; 32],
+            envelope: [3; 32],
+        },
+        authority: signer.public_key(),
+        membership_hash: *blake3::hash(&roster).as_bytes(),
+        roster,
+        approval: Approval {
+            sender: Keypair::generate_ed25519().public().to_peer_id(),
+            receiver: host,
+            permission: Permission::Store,
+            operation_hash: [8; 32],
+            grant_hash: [9; 32],
+            record_hash: *blake3::hash(&record).as_bytes(),
+            record_len: record.len() as u32,
+            sequence: 1,
+        },
+    };
+    let scope = Scope::from_ticket(
+        &ticket,
+        blake3::hash(ticket.text().as_bytes()).as_bytes(),
+        client,
+    )
+    .unwrap();
+    let pending = Pending::issue(scope.clone(), &client, &host).unwrap();
+    assert!(wrong
+        .sign_replica_fetch(&scope, pending.challenge())
+        .is_err());
+    assert!(wrong_workload
+        .sign_replica_fetch(&scope, pending.challenge())
+        .is_err());
+    let proof = signer
+        .sign_replica_fetch(&scope, pending.challenge())
+        .unwrap();
+    pending
+        .authorize(&client, &host, &proof)
+        .unwrap()
+        .check(&record)
+        .unwrap();
 }

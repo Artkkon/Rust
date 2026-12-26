@@ -8,11 +8,11 @@
 //! to the previously checked directory handle. Privileged and same-account
 //! changes, drive mappings and already-authorized handles remain out of scope.
 
-use std::fs::{File, OpenOptions};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::ffi::{c_void, OsStr};
+use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -42,17 +42,29 @@ impl LockedPath {
 fn check_component(component: &std::ffi::OsStr) -> Result<(), &'static str> {
     let units: Vec<u16> = component.encode_wide().collect();
     if units.is_empty()
-        || units.iter().any(|&u| u < 32 || matches!(u, 34 | 42 | 47 | 58 | 60 | 62 | 63 | 92 | 124))
+        || units
+            .iter()
+            .any(|&u| u < 32 || matches!(u, 34 | 42 | 47 | 58 | 60 | 62 | 63 | 92 | 124))
         || matches!(units.last().copied(), Some(32 | 46))
     {
         return Err("unsupported owner vault path component");
     }
     // Reject DOS device aliases even though operations use verbatim paths.
     let text = component.to_string_lossy();
-    let stem = text.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(stem.get(3..), Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    let stem = text
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(
+            stem.get(3..),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
     {
         return Err("DOS device aliases are not allowed in owner vault paths");
     }
@@ -69,7 +81,9 @@ fn checked_absolute(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), &
         if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
             return Err("drive-relative and root-relative owner paths are unsupported");
         }
-        std::env::current_dir().map_err(|_| "cannot locate current directory")?.join(path)
+        std::env::current_dir()
+            .map_err(|_| "cannot locate current directory")?
+            .join(path)
     };
     let mut parts = absolute.components();
     let drive = match parts.next() {
@@ -124,7 +138,9 @@ fn lock_directory(path: &Path) -> Result<File, &'static str> {
         .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
         .open(path)
         .map_err(|_| "cannot lock owner vault ancestor")?;
-    let metadata = file.metadata().map_err(|_| "cannot inspect owner vault ancestor")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect owner vault ancestor")?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err("owner vault ancestor must be a non-reparse directory");
     }
@@ -144,7 +160,10 @@ pub(super) fn lock_parent(path: &Path) -> Result<LockedPath, &'static str> {
         directories.push(child);
     }
     current.push(leaf);
-    Ok(LockedPath { path: current, directories })
+    Ok(LockedPath {
+        path: current,
+        directories,
+    })
 }
 
 // Native NT structures use pointer alignment on both 32- and 64-bit Windows.
@@ -175,14 +194,24 @@ struct IoStatusBlock {
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtCreateFile(
-        handle: *mut *mut c_void, access: u32, attributes: *mut ObjectAttributes,
-        status: *mut IoStatusBlock, allocation_size: *mut i64, file_attributes: u32,
-        share_access: u32, disposition: u32, options: u32,
-        ea_buffer: *mut c_void, ea_length: u32,
+        handle: *mut *mut c_void,
+        access: u32,
+        attributes: *mut ObjectAttributes,
+        status: *mut IoStatusBlock,
+        allocation_size: *mut i64,
+        file_attributes: u32,
+        share_access: u32,
+        disposition: u32,
+        options: u32,
+        ea_buffer: *mut c_void,
+        ea_length: u32,
     ) -> i32;
     fn NtSetInformationFile(
-        file: *mut c_void, status: *mut IoStatusBlock, information: *mut c_void,
-        length: u32, class: i32,
+        file: *mut c_void,
+        status: *mut IoStatusBlock,
+        information: *mut c_void,
+        length: u32,
+        class: i32,
     ) -> i32;
 }
 
@@ -204,7 +233,9 @@ fn relative_file(parent: &File, leaf: &OsStr, mode: RelativeMode) -> Result<File
     let byte_len = (name.len() * 2) as u16;
     name.push(0);
     let mut unicode = UnicodeString {
-        length: byte_len, maximum_length: byte_len + 2, buffer: name.as_mut_ptr(),
+        length: byte_len,
+        maximum_length: byte_len + 2,
+        buffer: name.as_mut_ptr(),
     };
     let (directory, create, access, sharing) = match mode {
         // FILE_LIST_DIRECTORY | FILE_TRAVERSE | READ_ATTRIBUTES | READ_CONTROL.
@@ -213,32 +244,57 @@ fn relative_file(parent: &File, leaf: &OsStr, mode: RelativeMode) -> Result<File
         RelativeMode::FileRead => (false, false, 0x8000_0000 | 0x0002_0000, 0x1),
         // GENERIC_READ | GENERIC_WRITE | READ_CONTROL, allow competing lock
         // handles but not deletion or replacement while any is open.
-        RelativeMode::FileLock => (false, false, 0x8000_0000 | 0x4000_0000 | 0x0002_0000, 0x1 | 0x2),
-        RelativeMode::FileCreate => (false, true, 0x4000_0000 | 0x0001_0000 | 0x0002_0000 | 0x80, 0),
+        RelativeMode::FileLock => (
+            false,
+            false,
+            0x8000_0000 | 0x4000_0000 | 0x0002_0000,
+            0x1 | 0x2,
+        ),
+        RelativeMode::FileCreate => (
+            false,
+            true,
+            0x4000_0000 | 0x0001_0000 | 0x0002_0000 | 0x80,
+            0,
+        ),
     };
     let descriptor = if create {
         Some(crate::private_file_windows::CreationDescriptor::new()?)
-    } else { None };
+    } else {
+        None
+    };
     let mut attributes = ObjectAttributes {
         length: std::mem::size_of::<ObjectAttributes>() as u32,
         root_directory: parent.as_raw_handle().cast(),
         object_name: &mut unicode,
         attributes: 0x40, // OBJ_CASE_INSENSITIVE; not inheritable.
-        security_descriptor: descriptor.as_ref().map_or(core::ptr::null_mut(), |d| d.as_ptr()),
+        security_descriptor: descriptor
+            .as_ref()
+            .map_or(core::ptr::null_mut(), |d| d.as_ptr()),
         security_quality_of_service: core::ptr::null_mut(),
     };
     let mut handle = core::ptr::null_mut();
-    let mut status = IoStatusBlock { status_or_pointer: 0, information: 0 };
+    let mut status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
     // SYNCHRONIZE; FILE_CREATE or FILE_OPEN; FILE_SYNCHRONOUS_IO_NONALERT;
     // FILE_DIRECTORY_FILE or FILE_NON_DIRECTORY_FILE; FILE_OPEN_REPARSE_POINT.
     // SAFETY: all pointers reference live storage for the synchronous call.
-    let result = unsafe { NtCreateFile(
-        &mut handle, access | 0x0010_0000,
-        &mut attributes, &mut status, core::ptr::null_mut(), if create && !directory { 0x80 } else { 0 },
-        sharing, if create { 2 } else { 1 },
-        0x20 | (if directory { 0x1 } else { 0x40 }) | 0x0020_0000,
-        core::ptr::null_mut(), 0,
-    ) };
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | 0x0010_0000,
+            &mut attributes,
+            &mut status,
+            core::ptr::null_mut(),
+            if create && !directory { 0x80 } else { 0 },
+            sharing,
+            if create { 2 } else { 1 },
+            0x20 | (if directory { 0x1 } else { 0x40 }) | 0x0020_0000,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
     if result < 0 || handle.is_null() || handle as isize == -1 {
         return Err("cannot open or create directory-relative Windows vault object");
     }
@@ -248,9 +304,16 @@ fn relative_file(parent: &File, leaf: &OsStr, mode: RelativeMode) -> Result<File
     if result != 0 || status.information != (if create { 2 } else { 1 }) {
         return Err("unexpected Windows vault open/create result");
     }
-    let metadata = file.metadata().map_err(|_| "cannot inspect Windows vault object")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect Windows vault object")?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || (if directory { !metadata.is_dir() } else { !metadata.is_file() }) {
+        || (if directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        })
+    {
         return Err("Windows vault object has wrong type or is a reparse point");
     }
     Ok(file)
@@ -293,8 +356,10 @@ struct RenameInfo {
 #[link(name = "Kernel32")]
 unsafe extern "system" {
     fn SetFileInformationByHandle(
-        file: *mut core::ffi::c_void, class: i32,
-        information: *mut core::ffi::c_void, size: u32,
+        file: *mut core::ffi::c_void,
+        class: i32,
+        information: *mut core::ffi::c_void,
+        size: u32,
     ) -> i32;
 }
 
@@ -318,15 +383,29 @@ pub(super) fn rename_new(file: &File, parent: &File, leaf: &OsStr) -> Result<(),
         (*info).flags = 0;
         (*info).root_directory = parent.as_raw_handle().cast();
         (*info).name_length = (name.len() * 2) as u32;
-        core::ptr::copy_nonoverlapping(name.as_ptr(),
-            buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(), name.len());
+        core::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+            name.len(),
+        );
     }
     // Native FileRenameInformation = 10. DELETE access is acquired at
     // exclusive creation. The synchronous handle ensures completion before
     // the stack and name buffer are released.
-    let mut status = IoStatusBlock { status_or_pointer: 0, information: 0 };
-    if unsafe { NtSetInformationFile(file.as_raw_handle().cast(), &mut status,
-        buffer.as_mut_ptr().cast(), bytes as u32, 10) } != 0 {
+    let mut status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    if unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle().cast(),
+            &mut status,
+            buffer.as_mut_ptr().cast(),
+            bytes as u32,
+            10,
+        )
+    } != 0
+    {
         return Err("cannot publish private Windows file without replacement");
     }
     Ok(())
@@ -338,8 +417,14 @@ pub(super) fn discard_temporary(file: &File) {
     // FILE_DISPOSITION_INFO contains one BOOLEAN (not a Win32 BOOL).
     let mut delete_file = 1u8;
     // SAFETY: valid open handle and one-byte FileDispositionInfo structure.
-    let _ = unsafe { SetFileInformationByHandle(file.as_raw_handle().cast(), 4,
-        (&mut delete_file as *mut u8).cast(), 1) };
+    let _ = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            4,
+            (&mut delete_file as *mut u8).cast(),
+            1,
+        )
+    };
 }
 
 #[cfg(test)]
@@ -376,8 +461,20 @@ mod tests {
         let other = crate::owner_file_access::private_test_dir();
         let guard = lock_parent(&root.path().join("final.dhwe")).unwrap();
         let other_guard = lock_parent(&other.path().join("final.dhwe")).unwrap();
-        for bad in ["", ".", "..", "../escape", r"..\escape", r"C:\escape", "key:stream", "NUL"] {
-            assert!(create_private_at(guard.parent(), OsStr::new(bad)).is_err(), "{bad}");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            r"..\escape",
+            r"C:\escape",
+            "key:stream",
+            "NUL",
+        ] {
+            assert!(
+                create_private_at(guard.parent(), OsStr::new(bad)).is_err(),
+                "{bad}"
+            );
         }
         let mut first = create_private_at(guard.parent(), OsStr::new("pending")).unwrap();
         crate::private_file_windows::verify_private_handle(&first).unwrap();
@@ -395,7 +492,10 @@ mod tests {
         drop(first);
         drop(second);
         assert_eq!(fs::read(root.path().join("final.dhwe")).unwrap(), b"first");
-        assert_eq!(fs::read(other.path().join("final.dhwe")).unwrap(), b"second");
+        assert_eq!(
+            fs::read(other.path().join("final.dhwe")).unwrap(),
+            b"second"
+        );
         assert!(!root.path().join("pending").exists());
         assert!(!other.path().join("pending").exists());
     }
@@ -437,7 +537,13 @@ mod tests {
     #[test]
     fn rejects_parent_traversal_and_ambiguous_names() {
         let root = crate::owner_file_access::private_test_dir();
-        for leaf in ["../outside.dhwe", "key.dhwe:stream", "NUL", "key.dhwe.", "key.dhwe "] {
+        for leaf in [
+            "../outside.dhwe",
+            "key.dhwe:stream",
+            "NUL",
+            "key.dhwe.",
+            "key.dhwe ",
+        ] {
             assert!(lock_parent(&root.path().join(leaf)).is_err(), "{leaf}");
         }
         assert!(lock_parent(Path::new(r"\\server\share\key.dhwe")).is_err());
