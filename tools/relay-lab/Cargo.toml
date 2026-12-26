@@ -15,9 +15,3 @@ libp2p = { version = "=0.57.1", default-features = false, features = [
 rand = "0.8"
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "time", "sync"] }
-
-[profile.dev]
-debug = 0
-
-[profile.release]
-strip = "symbols"

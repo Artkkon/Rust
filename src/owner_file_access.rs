@@ -3,7 +3,9 @@
 //! Windows pins the directory chain without delete sharing; ancestor ACLs
 //! still require trust. Privileged and same-account processes are outside this boundary.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
+#[cfg(test)]
+use std::fs;
 #[cfg(not(target_os = "linux"))]
 use std::io::Write;
 use std::path::Path;

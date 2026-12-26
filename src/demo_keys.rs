@@ -19,7 +19,7 @@ const MAX_STORED_KEY_BYTES: usize = 4096;
 
 /// Local key for explicitly selected P2P demonstration actions only.
 /// It has no Debug, Clone, or serialization implementation.
-pub(crate) struct DemoWorkloadKey(Zeroizing<[u8; 32]>);
+pub struct DemoWorkloadKey(Zeroizing<[u8; 32]>);
 
 impl DemoWorkloadKey {
     pub(crate) fn generate() -> Result<Self, &'static str> {

@@ -10,7 +10,7 @@ use crate::host_offer_store::{
     atomic_replace, node_state_directory,
     set_private_file_options, sync_state_directory,
 };
-use crate::replica_scheduler::{HandoffPlan, ReplicaMember, ReplicaSet, ReplicaState};
+use crate::replica_scheduler::{HandoffPlan, ReplicaSet, ReplicaState};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -297,6 +297,7 @@ fn validate_replica_set(replica_set: &ReplicaSet) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replica_scheduler::ReplicaMember;
 
 
     fn member(peer_id: &str, state: ReplicaState, applied_seq: u64) -> ReplicaMember {

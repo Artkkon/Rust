@@ -3,7 +3,6 @@ use crate::local_consent::{fixed, now, read, Grant, Ticket, TTL};
 use crate::tenant_identity::WorkloadId;
 use crate::tenant_identity_recovery::WorkloadAuthoritySigner;
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};

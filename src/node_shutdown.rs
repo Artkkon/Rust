@@ -4,7 +4,7 @@
 use std::io::{self, BufRead, Read};
 use tokio::sync::mpsc;
 
-pub(super) struct Signals {
+pub struct Signals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
