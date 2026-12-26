@@ -622,3 +622,21 @@ test("fractional GPU temperature follows the locale and clears independently", a
   assert.equal(get("tempGPU").textContent, "—");
   assert.equal(get("powerGPU").textContent, "28,9 Вт");
 });
+
+test("WAN status requires a running node and suppresses arbitrary text", async () => {
+  const data = { node_running: true, wan_status: "verified" };
+  const { get, timers } = openConsole(false, false, undefined, "ru", data);
+  await new Promise(setImmediate);
+  assert.equal(get("wan-row").hidden, false);
+  assert.equal(get("wan-status").textContent, "Связь подтверждена");
+  for (const [status, label] of [["reconnecting", "Восстанавливаем связь"], ["stale", "Нет свежего ответа"], ["unexpected contact", "Нет данных"]]) {
+    data.wan_status = status;
+    for (const tick of timers) await tick();
+    assert.equal(get("wan-status").textContent, label);
+  }
+  data.wan_status = "verified";
+  data.node_running = false;
+  for (const tick of timers) await tick();
+  assert.equal(get("wan-row").hidden, true);
+  assert.equal(get("wan-status").textContent, "—");
+});

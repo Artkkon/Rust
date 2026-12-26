@@ -13,6 +13,7 @@ function configureAccess(enabled, message) {
   if (!enabled) {
     setText("node-state", "● Нет управления");
     setText("process-status", "Нет данных");
+    renderWan({});
     setText("node-port", "—");
     setText("node-note", "В этом режиме узел не запускается.");
     setText("policy-status", "Публикация отключена.");
@@ -77,6 +78,17 @@ function showHardware(data, locale, translate) {
 }
 function setText(id, value) { const el = $(id); if (el) el.textContent = value; }
 
+function renderWan(data) {
+  const links = new Map([
+    ["waiting", "Ждём адрес"], ["connecting", "Подключаемся"],
+    ["verified", "Связь подтверждена"], ["reconnecting", "Восстанавливаем связь"],
+    ["rejected", "Контакт отклонён"], ["stale", "Нет свежего ответа"]
+  ]);
+  const active = data.node_running === true && typeof data.wan_status === "string";
+  $("wan-row").hidden = !active;
+  setText("wan-status", active ? links.get(data.wan_status) ?? "Нет данных" : "—");
+}
+
 function render(data) {
   if (data.preview !== false || preview.isOpen()) return preview.open(data);
   if (!controlsEnabled) configureAccess(true, "");
@@ -89,6 +101,7 @@ function render(data) {
   if (!controlsEnabled) return;
   setText("process-status", data.node_running ? "Работает" : "Остановлен");
   setText("process-pid", data.node_pid ?? "—");
+  renderWan(data);
   const state = $("node-state");
   state.textContent = data.node_running ? "● Работает" : "● Остановлен";
   state.className = "state " + (data.node_running ? "running" : "stopped");
@@ -102,6 +115,7 @@ async function refresh(manual = false) {
     render(await invoke("get_host_snapshot"));
     if (manual && preview.isOpen()) showToast(preview.t("refreshed"));
   } catch (error) {
+    renderWan({});
     if (preview.isOpen()) return preview.open(null, true);
     if (!controlsEnabled) setText("access-note", "Телеметрия недоступна. Управление отключено. Повторяем подключение…");
     showToast("Ошибка получения состояния: " + error);

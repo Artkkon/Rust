@@ -11,6 +11,7 @@ use std::thread;
 use sysinfo::Disks;
 
 mod hardware;
+mod wan;
 #[cfg(feature = "preview")]
 #[path = "../../../src/privacy_profile.rs"]
 mod privacy_profile;
@@ -42,6 +43,7 @@ struct ControlEvent {
 struct ManagedNode {
     child: Child,
     control_stdin: ChildStdin,
+    wan: Arc<Mutex<wan::WanState>>,
 }
 
 #[derive(Serialize)]
@@ -75,6 +77,7 @@ struct HostSnapshot {
     volumes: Vec<Volume>,
     node_running: bool,
     node_pid: Option<u32>,
+    wan_status: Option<&'static str>,
     cpu_model: Option<String>,
     cpu_usage: Option<f32>,
     gpu: Option<hardware::Gpu>,
@@ -158,10 +161,13 @@ fn get_host_snapshot(
 
     let mut child = process.node.lock().map_err(|_| "Node process lock poisoned")?;
     let mut node_pid = None;
+    let mut wan_status = None;
     let exited = match child.as_mut() {
         Some(running) => match running.child.try_wait() {
             Ok(None) => {
                 node_pid = Some(running.child.id());
+                wan_status = running.wan.lock().ok()
+                    .and_then(|state| state.snapshot(std::time::Instant::now()));
                 false
             }
             Ok(Some(_)) => true,
@@ -183,6 +189,7 @@ fn get_host_snapshot(
         volumes,
         node_running: node_pid.is_some(),
         node_pid,
+        wan_status,
         cpu_model: readings.model,
         cpu_usage: readings.usage,
         gpu: readings.gpu,
@@ -244,6 +251,8 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
     let stdout: ChildStdout = child.stdout.take().ok_or("Node response pipe was not created")?;
     let events = process.events.clone();
     let reader_log_path = log_path.clone();
+    let wan = Arc::new(Mutex::new(wan::WanState::default()));
+    let wan_reader = Arc::clone(&wan);
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -253,7 +262,13 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
                 Ok(0) => break,
                 Ok(_) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if let Some(payload) = trimmed.strip_prefix("DH_CONTROL_RESPONSE:") {
+                    if trimmed.starts_with("DH_WAN_CONTACT:") {
+                        continue;
+                    } else if let Some(name) = trimmed.strip_prefix("DH_WAN_STATUS:") {
+                        if let Ok(mut state) = wan_reader.lock() {
+                            state.observe(name, std::time::Instant::now());
+                        }
+                    } else if let Some(payload) = trimmed.strip_prefix("DH_CONTROL_RESPONSE:") {
                         if let Ok(event) = serde_json::from_str::<ControlEvent>(payload) {
                             if let Ok(mut queue) = events.lock() {
                                 if queue.len() >= 1024 { queue.pop_front(); }
@@ -268,7 +283,7 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
             }
         }
     });
-    *slot = Some(ManagedNode { child, control_stdin });
+    *slot = Some(ManagedNode { child, control_stdin, wan });
     Ok(pid)
 }
 

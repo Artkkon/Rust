@@ -594,6 +594,13 @@ pub async fn run_p2p_node(
     println!("Запуск цензуроустойчивого P2P-роя (TCP + WS + Noise + Circuit Relay + Kademlia)...");
     println!("libp2p PeerId: {}", local_peer_id);
 
+    // The pinned WAN control plane owns a separate swarm. No hosting or
+    // relay protocol is exposed on its UDP listener. Drop it with this loop.
+    #[cfg(all(feature = "demo-quic", any(windows, target_os = "linux")))]
+    let wan = demo_reprovide::quic::link::for_node(&action, &keypair, listen_port);
+    #[cfg(not(all(feature = "demo-quic", any(windows, target_os = "linux"))))]
+    let wan = std::future::pending::<()>();
+    tokio::pin!(wan);
     let mut swarm = build_hosting_swarm(keypair).await?;
 
     let tcp_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port).parse()?;
@@ -643,6 +650,7 @@ pub async fn run_p2p_node(
 
     loop {
         tokio::select! {
+            _ = &mut wan => return Err("WAN supervisor ended unexpectedly".into()),
             signal = shutdown.wait() => {
                 let signal = signal?;
                 println!("[SHUTDOWN] Получен {signal}; прекращаем сетевую обработку");

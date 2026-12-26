@@ -1,6 +1,7 @@
 //! One pinned demo exchange. Signed v2 can opt in to one bounded fallback.
 //! No DHT, hosting RPC, payment or execution.
 pub(crate) mod hub;
+pub(crate) mod link;
 mod path;
 #[cfg(feature = "demo-quic-fixture")]
 pub(crate) mod session;
