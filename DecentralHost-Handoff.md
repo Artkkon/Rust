@@ -1,6 +1,6 @@
 # DecentralHost · Передача контекста между GPT и Codex
 
-Обновлено 21 декабря 2026 года. Рабочая ветка [feat/multi-replica-foundation](https://github.com/Artkkon/Rust/tree/feat/multi-replica-foundation).
+Обновлено 26 декабря 2026 года. Рабочая ветка [feat/multi-replica-foundation](https://github.com/Artkkon/Rust/tree/feat/multi-replica-foundation).
 
 ## Откуда продолжить
 
