@@ -1,0 +1,234 @@
+use super::super::{connected, relay_mode, Backup, Candidate, Mode};
+use super::*;
+use tokio::time::{sleep, timeout};
+
+fn peer() -> PeerId {
+    Keypair::generate_ed25519().public().to_peer_id()
+}
+fn local(socket: SocketAddrV4) -> Local {
+    Local {
+        bind: socket,
+        public: socket,
+    }
+}
+fn pin(key: &Keypair, socket: SocketAddrV4) -> Pin {
+    Pin {
+        peer: key.public().to_peer_id(),
+        addr: path::quic_addr(socket),
+    }
+}
+
+#[test]
+fn explicit_opt_in_and_public_candidates_only() {
+    assert_eq!(relay_mode(Some("meet".as_ref()), false), None);
+    assert_eq!(
+        relay_mode(Some("meet".as_ref()), true),
+        Some(Some(Backup::Meet))
+    );
+    let id = peer();
+    for ip in [
+        "0.0.0.0",
+        "10.0.0.1",
+        "127.0.0.1",
+        "169.254.1.1",
+        "100.64.0.1",
+        "100.127.255.255",
+        "172.16.0.1",
+        "192.168.9.9",
+        "192.0.2.1",
+        "198.18.1.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+    ] {
+        assert!(checked_pin(id, SocketAddrV4::new(ip.parse().unwrap(), 3001), false).is_err());
+    }
+    assert!(checked_pin(id, "127.0.0.1:1024".parse().unwrap(), true).is_ok());
+    assert!(checked_pin(id, "127.0.0.1:1023".parse().unwrap(), true).is_err());
+}
+
+#[test]
+fn proof_binds_both_nodes_broker_challenge_epoch_and_socket() {
+    let signer = Keypair::generate_ed25519();
+    let socket = "127.0.0.1:32001".parse().unwrap();
+    let pair = Pair {
+        broker: peer(),
+        signer: signer.public().to_peer_id(),
+        recipient: peer(),
+    };
+    let now = Instant::now();
+    let mut ask = Pending::new([1; 16], now);
+    let answer = pair.sign(&signer, local(socket), [2; 16], ask.ask).unwrap();
+    for changed in [
+        Pair {
+            broker: peer(),
+            ..pair
+        },
+        Pair {
+            recipient: peer(),
+            ..pair
+        },
+        Pair {
+            signer: peer(),
+            ..pair
+        },
+    ] {
+        assert!(ask.accept(&changed, &answer, true, now).is_err());
+    }
+    for bad in [
+        Proof {
+            epoch: [3; 16],
+            ..answer
+        },
+        Proof {
+            port: 32002,
+            ..answer
+        },
+        Proof {
+            ip: [127, 0, 0, 2],
+            ..answer
+        },
+        Proof {
+            challenge: Challenge {
+                epoch: [5; 16],
+                ..answer.challenge
+            },
+            ..answer
+        },
+        Proof {
+            signature: [[0; 32]; 2],
+            ..answer
+        },
+    ] {
+        assert!(ask.accept(&pair, &bad, true, now).is_err());
+    }
+    assert!(ask.accept(&pair, &answer, true, now + VALID).is_err());
+    let contact = ask.accept(&pair, &answer, true, now).unwrap();
+    assert_eq!(contact, pin(&signer, socket));
+    assert!(ask.accept(&pair, &answer, true, now).is_err());
+    assert!(Hint {
+        pin: contact,
+        until: now + VALID
+    }
+    .take(now + VALID)
+    .is_none());
+}
+
+#[test]
+fn new_mapping_needs_an_earlier_approval_and_the_same_process_epoch() {
+    let key = Keypair::generate_ed25519();
+    let at = pin(&key, "127.0.0.1:4500".parse().unwrap());
+    let moved = pin(&key, "127.0.0.1:4501".parse().unwrap());
+    let mut route = super::super::Route::new(true);
+    assert!(!route.confirm_meeting([1; 16], &moved, &at));
+    assert!(route.confirm_meeting([1; 16], &at, &at));
+    assert!(!route.confirm_meeting([3; 16], &moved, &at));
+    assert!(route.confirm_meeting([1; 16], &moved, &at));
+    // A validated meeting is not a direct observation.
+    assert_eq!(route.target(&at), at);
+    let mut fresh = super::super::Route::new(true);
+    assert!(!fresh.confirm_meeting([1; 16], &moved, &at));
+}
+
+// QUIC can keep closing sockets alive after dropping the swarm. As in
+// the supervisor, never pick a new port just to pass the rebind check.
+async fn released(port: u16) -> Candidate {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match Candidate::reserve(port, true).await {
+                Ok(c) => return c,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+                {
+                    sleep(Duration::from_millis(100)).await
+                }
+                Err(e) => panic!("rebind: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("QUIC listener was not released")
+}
+
+#[tokio::test]
+async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval() {
+    let a = Keypair::generate_ed25519();
+    let b = Keypair::generate_ed25519();
+    let helper = Keypair::generate_ed25519();
+    let center = Candidate::reserve(0, true).await.unwrap();
+    let old_a = Candidate::reserve(0, true).await.unwrap();
+    let old_b = Candidate::reserve(0, true).await.unwrap();
+    let new_a = Candidate::reserve(0, true).await.unwrap();
+    let new_b = Candidate::reserve(0, true).await.unwrap();
+    let (a0, b0) = (local(old_a.bind), local(old_b.bind));
+    let (a1, b1) = (local(new_a.bind), local(new_b.bind));
+    let original_a = pin(&a, a0.bind);
+    let original_b = pin(&b, b0.bind);
+    let via = pin(&helper, center.bind);
+    let mode = Mode::Node {
+        roaming: true,
+        backup: Some(Backup::Meet),
+    };
+    let (mut sa, mut sb) = (Progress::new(mode), Progress::new(mode));
+
+    // Start with an actual pinned direct session. Move both sockets so
+    // neither participant can recover just by initiating to the old one.
+    drop((old_a, old_b));
+    let direct = async {
+        tokio::try_join!(
+            connected(&a, a0, &original_b, Some(via.clone()), &mut sa, mode),
+            connected(&b, b0, &original_a, Some(via.clone()), &mut sb, mode)
+        )
+    };
+    assert!(timeout(Duration::from_secs(3), direct).await.is_err());
+    assert!(sa.route.local_changed(a1) && sb.route.local_changed(b1));
+    let _hold = tokio::join!(released(a0.bind.port()), released(b0.bind.port()));
+    drop((new_a, new_b, center));
+    let service = service::serve(
+        [original_a.clone(), original_b.clone()],
+        helper,
+        true,
+        via.addr.clone(),
+        via.addr.clone(),
+    );
+    let clients = async {
+        let result = tokio::try_join!(
+            connected(&a, a1, &original_b, Some(via.clone()), &mut sa, mode),
+            connected(&b, b1, &original_a, Some(via.clone()), &mut sb, mode)
+        );
+        assert!(
+            matches!(result, Ok((End::Reprobe, End::Reprobe))),
+            "both participants must initiate a retry"
+        );
+    };
+    tokio::select! {
+        result=service=>panic!("broker ended early: {result:?}"),
+        _=clients=>{},
+        _=sleep(Duration::from_secs(25))=>panic!("both contact updates must complete"),
+    }
+    // The supervisor retries after a two-second backoff.
+    sleep(Duration::from_secs(2)).await;
+    drop(tokio::join!(
+        released(a1.bind.port()),
+        released(b1.bind.port())
+    ));
+    // With the broker gone the normal supervisor's next attempt can use
+    // a signed hint once, before its deadline, with the original identity.
+    let target_b = sa.target(&original_b);
+    let target_a = sb.target(&original_a);
+    assert_eq!(target_a, pin(&a, a1.bind));
+    assert_eq!(target_b, pin(&b, b1.bind));
+    assert!(sa.hint.is_none() && sb.hint.is_none());
+    assert_eq!(sa.route.target(&original_b), original_b);
+    assert_eq!(sb.route.target(&original_a), original_a);
+    let direct = async {
+        tokio::try_join!(
+            connected(&a, a1, &target_b, Some(via.clone()), &mut sa, mode),
+            connected(&b, b1, &target_a, Some(via.clone()), &mut sb, mode)
+        )
+    };
+    assert!(timeout(Duration::from_secs(3), direct).await.is_err());
+    assert_eq!(sa.route.target(&original_b), target_b);
+    assert_eq!(sb.route.target(&original_a), target_a);
+}

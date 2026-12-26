@@ -1,6 +1,7 @@
-//! Opt-in availability of one explicitly trusted DH neighbour. The only
-//! protocol on this swarm is an echoed random challenge. It cannot consume
-//! a read grant, act as a relay or cause a hosting operation.
+//! Opt-in availability of one explicitly trusted DH neighbour. The optional
+//! meeting protocol exchanges signed heartbeat contacts only. This swarm cannot
+//! consume a read grant, serve a relay or cause a hosting operation.
+pub(crate) mod meet;
 mod mobility;
 use super::{
     super::stun,
@@ -39,10 +40,11 @@ type Nonce = [u8; 16];
 struct Link {
     limits: connection_limits::Behaviour,
     heartbeat: rr::cbor::Behaviour<Nonce, Pong>,
+    meeting: libp2p::swarm::behaviour::toggle::Toggle<meet::Exchange>,
 }
 
 impl Link {
-    fn new(protocol: StreamProtocol, backup: bool) -> Self {
+    fn new(protocol: StreamProtocol, backup: bool, meeting: bool) -> Self {
         let limits = ConnectionLimits::default()
             .with_max_pending_incoming(Some(2))
             .with_max_pending_outgoing(Some(1))
@@ -50,6 +52,9 @@ impl Link {
             .with_max_established(Some(if backup { 2 } else { 1 }));
         Self {
             limits: connection_limits::Behaviour::new(limits),
+            meeting: meeting
+                .then(|| meet::exchange(rr::ProtocolSupport::Outbound))
+                .into(),
             heartbeat: rr::cbor::Behaviour::with_codec(
                 rr::cbor::codec::Codec::default()
                     .set_request_size_maximum(64)
@@ -116,6 +121,7 @@ impl Approval {
 enum Backup {
     Reserve,
     Dial,
+    Meet,
 }
 
 fn relay_mode(value: Option<&std::ffi::OsStr>, roaming: bool) -> Option<Option<Backup>> {
@@ -124,6 +130,7 @@ fn relay_mode(value: Option<&std::ffi::OsStr>, roaming: bool) -> Option<Option<B
         Some(v) if v == "0" => Some(None),
         Some(v) if roaming && v == "reserve" => Some(Some(Backup::Reserve)),
         Some(v) if roaming && v == "dial" => Some(Some(Backup::Dial)),
+        Some(v) if roaming && v == "meet" => Some(Some(Backup::Meet)),
         _ => None,
     }
 }
@@ -328,6 +335,9 @@ struct Progress {
     route: Route,
     failures: u32,
     tried_relay: bool,
+    hint: Option<meet::Hint>,
+    refreshed: bool,
+    last_pair: Option<(SocketAddrV4, libp2p::Multiaddr)>,
     #[cfg(test)]
     relay_replies: usize,
     #[cfg(any(test, feature = "demo-quic-fixture"))]
@@ -344,6 +354,9 @@ impl Progress {
             route: Route::new(mode.roaming()),
             failures: 0,
             tried_relay: false,
+            hint: None,
+            refreshed: false,
+            last_pair: None,
             #[cfg(test)]
             relay_replies: 0,
             #[cfg(any(test, feature = "demo-quic-fixture"))]
@@ -353,6 +366,12 @@ impl Progress {
             #[cfg(any(test, feature = "demo-quic-fixture"))]
             moved: false,
         }
+    }
+
+    fn target(&mut self, original: &Pin) -> Pin {
+        let fresh = self.hint.take().and_then(|hint| hint.take(Instant::now()));
+        self.refreshed = fresh.is_some();
+        fresh.unwrap_or_else(|| self.route.target(original))
     }
 
     fn retry(&mut self) -> Duration {
@@ -392,7 +411,7 @@ async fn supervise(
             progress = Progress::new(mode);
         }
         if let Ok((local, approved)) = prepared {
-            let pin = progress.route.target(&approved.direct);
+            let pin = progress.target(&approved.direct);
             if pin.peer != approved.direct.peer || pin.peer == key.public().to_peer_id() {
                 return Err("self contact".into());
             }
@@ -423,6 +442,7 @@ async fn supervise(
                 }
                 result = connected(key, local, &pin, approved.via, &mut progress, mode) => match result {
                     Ok(End::Complete) => return Ok(()),
+                    Ok(End::Reprobe) => println!("[WAN] RETRY WITH FRESH CONTACT"),
                     Ok(End::Rejected) => {
                         status("rejected");
                         remote.changed().await?;
@@ -456,6 +476,7 @@ fn fresh_reply<T: Eq>(
 }
 
 enum End {
+    Reprobe,
     Complete,
     Rejected,
 }
@@ -472,7 +493,9 @@ async fn connected(
     // Deterministic role selection lets both sides start independently.
     // After a local address change we must initiate to the last verified
     // endpoint. The stationary node still has our old address.
-    let punch = me < pin.peer && !progress.route.local_changed(local);
+    // A matched pair has two fresh addresses, so simultaneous movers can
+    // use complementary roles again instead of both acting as dialers.
+    let punch = me < pin.peer && (progress.refreshed || !progress.route.local_changed(local));
     let listen = quic_addr(local.bind);
     let backup = match mode {
         Mode::Node {
@@ -480,6 +503,11 @@ async fn connected(
             backup,
         } if !progress.tried_relay => backup,
         _ => None,
+    };
+    let (meeting, via) = if backup == Some(Backup::Meet) {
+        (via, None)
+    } else {
+        (None, via)
     };
     let route = super::Route {
         listen: listen.clone(),
@@ -491,7 +519,11 @@ async fn connected(
         #[cfg(test)]
         disconnect_before_ack: false,
     };
-    let control = Link::new(progress.route.protocol(), route.via.is_some());
+    let control = Link::new(
+        progress.route.protocol(),
+        route.via.is_some(),
+        meeting.is_some(),
+    );
     let mut swarm = path::build(key, &route, control, path::Channel::Control)?;
     let mut relay_until = None;
     let listener = swarm.listen_on(listen.clone())?;
@@ -545,9 +577,13 @@ async fn connected(
                     if matches!(error, DialError::WrongPeerId { .. }) {
                         return Ok(End::Rejected);
                     }
-                    let Some(via) = route.via.as_ref().filter(|_| path::timed_out(&route, &error)) else {
+                    if !path::timed_out(&route, &error) {
                         return Err("link unavailable".into());
-                    };
+                    }
+                    if let Some(helper) = &meeting {
+                        return meet::follow(&mut swarm, key, local, pin, helper, progress).await;
+                    }
+                    let via = route.via.as_ref().ok_or("no approved backup")?;
                     // One circuit attempt per approval. A late direct link, a
                     // failed identity check or a different relay aborts setup.
                     progress.tried_relay = true;
@@ -595,6 +631,7 @@ async fn connected(
                             println!("[WAN] PEER ADDRESS VERIFIED");
                         }
                         progress.failures = 0;
+                        progress.last_pair = None;
                         status("verified");
                         match mode {
                             Mode::Node { .. } => { finishing = false; }

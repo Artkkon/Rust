@@ -1,6 +1,6 @@
-//! Direct, in-memory continuity for a single operator approval. No endpoint
-//! is taken from a protocol message. Only the authenticated QUIC source can
-//! become a candidate, and only a current heartbeat can commit it.
+//! Direct, in-memory continuity for a single operator approval. A meeting
+//! can suggest one dial target. Only a direct QUIC connection and a fresh
+//! heartbeat can commit a direct path.
 use super::{fresh_reply, quic_addr, Nonce, Pin};
 use libp2p::{core::ConnectedPoint, multiaddr::Protocol, PeerId, StreamProtocol};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ struct Verified {
 pub(super) struct Route {
     epoch: Option<Nonce>,
     last: Option<Verified>,
+    meeting_epoch: Option<Nonce>,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -49,7 +50,24 @@ impl Route {
         Self {
             epoch: roaming.then(rand::random),
             last: None,
+            meeting_epoch: None,
         }
+    }
+
+    pub fn local_epoch(&self) -> Option<Nonce> {
+        self.epoch
+    }
+
+    pub fn confirm_meeting(&mut self, epoch: Nonce, candidate: &Pin, target: &Pin) -> bool {
+        let known = self.last.as_ref().map(|v| v.epoch).or(self.meeting_epoch);
+        if self.epoch.is_none()
+            || candidate.peer != target.peer
+            || known.map_or(candidate.addr != target.addr, |prior| prior != epoch)
+        {
+            return false;
+        }
+        self.meeting_epoch = Some(epoch);
+        true
     }
 
     pub fn protocol(&self) -> StreamProtocol {
@@ -137,6 +155,9 @@ impl Route {
         }
         let mut moved = Movement::default();
         if let Some(epoch) = epoch {
+            if self.meeting_epoch.is_some_and(|prior| prior != epoch) {
+                return None;
+            }
             if let Some(v) = &self.last {
                 // A restart is acceptable at the unchanged, explicitly pinned
                 // address. A learned path never authorizes a different run.

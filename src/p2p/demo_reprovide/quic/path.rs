@@ -244,6 +244,19 @@ pub(super) async fn connect(
     }
 }
 
+pub(super) fn dial_helper<B: NetworkBehaviour>(
+    swarm: &mut Swarm<Endpoint<B>>,
+    via: &Pin,
+) -> Result<ConnectionId, Error> {
+    swarm.behaviour_mut().allowed.allow_peer(via.peer);
+    let opts = DialOpts::peer_id(via.peer)
+        .addresses(vec![via.addr.clone()])
+        .build();
+    let id = opts.connection_id();
+    swarm.dial(opts).map_err(|_| "pair helper unreachable")?;
+    Ok(id)
+}
+
 pub(super) async fn circuit<B: NetworkBehaviour>(
     swarm: &mut Swarm<Endpoint<B>>,
     route: &Route,
