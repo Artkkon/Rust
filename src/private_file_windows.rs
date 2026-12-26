@@ -459,9 +459,11 @@ mod tests {
 
     #[test]
     fn ancestor_acl_distinguishes_read_and_create_from_mutation() {
-        let dir = tempfile::tempdir().unwrap();
+        // A DACL update does not set the object owner. Use the same explicit
+        // process-user owner as production even on elevated Windows runners.
+        let dir = crate::owner_file_access::private_test_dir();
         let path = dir.path().join("ancestor");
-        std::fs::create_dir(&path).unwrap();
+        crate::owner_file_access::init_private_directory(&path).unwrap();
         let file = OpenOptions::new().read(true)
             .access_mode(0x8000_0000 | 0x0002_0000 | 0x0004_0000)
             .custom_flags(0x0020_0000 | 0x0200_0000)
@@ -543,12 +545,12 @@ mod tests {
 
     #[test]
     fn rejects_broadened_dacl_without_repairing_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::owner_file_access::private_test_dir();
         let path = dir.path().join("acl-test");
-        let file = OpenOptions::new().write(true).create_new(true)
+        crate::owner_file_access::publish_new_private(&path, b"fixture").unwrap();
+        let file = OpenOptions::new().write(true)
             .access_mode(0x4000_0000 | 0x0002_0000 | 0x0004_0000)
             .open(&path).unwrap();
-        restrict_windows_handle_acl(&file, false).unwrap();
         verify_private_handle(&file).unwrap();
         set_handle_acl(&file, false, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FR;;;WD)").unwrap();
         assert!(verify_private_handle(&file).is_err());
