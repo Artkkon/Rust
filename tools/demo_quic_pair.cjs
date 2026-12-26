@@ -12,7 +12,8 @@ const { setTimeout: delay } = require('node:timers/promises')
 
 const args = process.argv.slice(2)
 const replay = args.at(-1) === '--check-replay'
-if (replay) args.pop()
+const allowRelay = args.at(-1) === '--allow-relay'
+if (replay || allowRelay) args.pop()
 const [exe, requested, mode, workload, role, client] = args
 let bind = requested
 const publisher = role === 'publisher'
@@ -23,7 +24,7 @@ if (!exe || !path.isAbsolute(exe) || !isKey(workload) ||
     !['lan', 'wan', 'loopback'].includes(mode) ||
     !(mode === 'loopback' ? bind === '127.0.0.1' : privateIP(bind) || (mode === 'wan' && bind === 'auto')) ||
     !(publisher ? args.length === 6 && isPeer(client) : role === 'client' && args.length === 5)) {
-  console.error('Usage: node demo_quic_pair.cjs <absolute-exe> <bind-ip|auto-for-wan> lan|wan|loopback <workload-hex> client|publisher [client-peer] [--check-replay]')
+  console.error('Usage: node demo_quic_pair.cjs <absolute-exe> <bind-ip|auto-for-wan> lan|wan|loopback <workload-hex> client|publisher [client-peer] [--check-replay|--allow-relay]')
   process.exit(2)
 }
 
@@ -118,6 +119,14 @@ async function main() {
       '--host', publisher ? peer : other.peer, '--client', publisher ? client : peer,
       '--workload', workload, '--issuer', publisher ? issuer : other.issuer]
     if (publisher) command.push('--grant', path.join(root, 'read.dhqr'))
+    if (allowRelay) {
+      // The relay pin must arrive through the same trusted coordinator.
+      if (typeof other.relay !== 'string' || other.relay.length > 150 ||
+          !/^\/ip4\/[0-9.]+\/udp\/[0-9]+\/quic-v1\/p2p\/[a-zA-Z0-9]+$/.test(other.relay)) {
+        throw Error('missing relay pin')
+      }
+      command.push('--via', other.relay)
+    } else if (other.relay !== undefined) throw Error('relay not requested')
     if (fs.existsSync(path.join(root, 'approved.pin'))) throw Error('unexpected manual pin')
     // Optional rendezvous time supplied by the trusted coordinator to both
     // endpoints. Keep the candidate alive until the simultaneous dial.
@@ -153,12 +162,18 @@ async function main() {
       if (fs.existsSync(path.join(root, 'approved.pin'))) throw Error('manual pin created')
       const events = out.split(/\r?\n/).filter(s => s.startsWith('[DEMO QUIC] '))
       for (const event of events) console.log(event)
-      if (rc !== 0 && !events.includes('[DEMO QUIC] DIRECT AUTHENTICATED')) console.log('DIRECT_UNCONFIRMED')
+      const direct = events.includes('[DEMO QUIC] DIRECT AUTHENTICATED')
+      const relayed = events.includes('[DEMO QUIC] RELAY AUTHENTICATED')
+      if (relayed && (!allowRelay || direct || !events.includes('[DEMO QUIC] DIRECT TIMEOUT') ||
+          !events.includes('[DEMO QUIC] RELAY LINK VERIFIED') ||
+          (publisher && !events.includes('[DEMO QUIC] RELAY RESERVED')))) throw Error('invalid circuit')
+      const authenticated = direct || relayed
+      if (rc !== 0 && !authenticated) console.log(allowRelay ? 'ROUTE_UNCONFIRMED' : 'DIRECT_UNCONFIRMED')
       if (err.includes('without verified TEE')) console.log('TEE_UNVERIFIED')
-      const authenticated = events.includes('[DEMO QUIC] DIRECT AUTHENTICATED')
       const verified = events.includes('[DEMO QUIC] SIGNED REFERENCE VERIFIED')
-      const success = events.includes('[DEMO QUIC] ' + (publisher ?
-        'DIRECT ACK RECEIVED' : 'DIRECT VERIFIED encrypted snapshot'))
+      const route = relayed ? 'RELAY' : 'DIRECT'
+      const success = events.includes('[DEMO QUIC] ' + route + (publisher ?
+        ' ACK RECEIVED' : ' VERIFIED encrypted snapshot'))
       const used = err.includes('demo authorization already used or replay state unavailable')
       if (err.includes('invalid demo publisher signature or scope')) console.log('ISSUER_OR_SCOPE_REJECTED')
       return {rc, authenticated, verified, success, used}

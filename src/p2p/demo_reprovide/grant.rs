@@ -26,7 +26,7 @@ pub(super) fn now() -> Result<u64, Error> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-fn peer_key(peer: PeerId) -> Result<VerifyingKey, Error> {
+pub(super) fn peer_key(peer: PeerId) -> Result<VerifyingKey, Error> {
     let public = PublicKey::try_decode_protobuf(peer.as_ref().digest())
         .map_err(|_| "expected inline peer key")?;
     if public.to_peer_id() != peer {

@@ -74,7 +74,9 @@ async fn probe(socket: &UdpSocket) -> Result<SocketAddrV4, Error> {
     Err("STUN response timeout".into())
 }
 
-async fn reserve(bind: Ipv4Addr) -> Result<(), Error> {
+pub(super) async fn candidate(
+    bind: Ipv4Addr,
+) -> Result<(UdpSocket, SocketAddrV4, SocketAddrV4), Error> {
     let service = timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host(("stun.cloudflare.com", 3478)),
@@ -92,6 +94,11 @@ async fn reserve(bind: Ipv4Addr) -> Result<(), Error> {
         return Err("private local IPv4 required".into());
     }
     let first = probe(&socket).await?;
+    Ok((socket, local, first))
+}
+
+async fn reserve(bind: Ipv4Addr) -> Result<(), Error> {
+    let (socket, local, first) = candidate(bind).await?;
     println!(
         "CANDIDATE {} {} {} {}",
         local.ip(),

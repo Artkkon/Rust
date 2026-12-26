@@ -1,5 +1,7 @@
-//! One direct, opt-in measurement between two pinned existing instances.
-//! No other transports, DHT, relay, hosting RPC, payment or persistence.
+//! One pinned demo exchange. Signed v2 can opt in to one bounded fallback.
+//! No DHT, hosting RPC, payment or execution.
+pub(crate) mod hub;
+mod path;
 use super::grant::{self, Grant, Policy};
 use super::{
     identity_backup, literal_peer, node_state_directory, Error, NodeIdentity, Reference,
@@ -7,15 +9,10 @@ use super::{
 };
 use futures::StreamExt;
 use libp2p::{
-    identity::Keypair,
-    multiaddr::Protocol,
-    request_response as rr,
-    swarm::{
-        dial_opts::{DialOpts, PeerCondition},
-        SwarmEvent,
-    },
-    Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
+    identity::Keypair, multiaddr::Protocol, request_response as rr, swarm::SwarmEvent, Multiaddr,
+    PeerId, StreamProtocol,
 };
+use path::EndpointEvent;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const USAGE: &str = "p2p <port> /ip4/<remote-ip>/udp/<port>/quic-v1/p2p/<remote-peer> demo-quic-serve|demo-quic-check --bind <local-IPv4> --host <host-peer> --client <client-peer> (--pin <absolute-path> | --workload <id-hex> --issuer <key-hex> [--grant <absolute-host-file>])";
+pub(crate) const USAGE: &str = "p2p <port> /ip4/<remote-ip>/udp/<port>/quic-v1/p2p/<remote-peer> demo-quic-serve|demo-quic-check --bind <local-IPv4> --host <host-peer> --client <client-peer> (--pin <absolute-path> | --workload <id-hex> --issuer <key-hex> [--grant <absolute-host-file>] [--via <pinned-QUIC-relay>])";
 const SIGNED: StreamProtocol = StreamProtocol::new("/decentral-host/demo-recovery-quic/2.0.0");
 const PROTOCOL: StreamProtocol = StreamProtocol::new("/decentral-host/demo-recovery-quic/1.0.0");
 
@@ -34,12 +31,17 @@ struct Route {
     local_peer: PeerId,
     remote_peer: PeerId,
     serving: bool,
+    via: Option<path::Pin>,
     #[cfg(test)]
     disconnect_before_ack: bool,
 }
 
 impl Route {
     fn parse(args: &[String]) -> Result<Self, &'static str> {
+        let (args, via) = match args {
+            [args @ .., flag, via] if flag == "--via" => (args, Some(via)),
+            _ => (args, None),
+        };
         let manual = args.len() == 11 && args[9] == "--pin";
         let signed = matches!(args.len(), 13 | 15)
             && args[9] == "--workload"
@@ -47,6 +49,7 @@ impl Route {
             && ((args[2] == "demo-quic-check" && args.len() == 13)
                 || (args[2] == "demo-quic-serve" && args.len() == 15 && args[13] == "--grant"));
         if !(manual || signed)
+            || manual && via.is_some()
             || args[3] != "--bind"
             || args[5] != "--host"
             || args[7] != "--client"
@@ -92,7 +95,16 @@ impl Route {
                     && remote != listen => {}
             _ => return Err(USAGE),
         }
+        let via = via
+            .map(|v| path::Pin::parse(v, bind == Ipv4Addr::LOCALHOST))
+            .transpose()?;
+        if via.as_ref().is_some_and(|p| {
+            p.peer == host || p.peer == client || p.addr == remote || p.addr == listen
+        }) {
+            return Err(USAGE);
+        }
         Ok(Self {
+            via,
             listen,
             remote,
             local_peer,
@@ -321,11 +333,14 @@ async fn exchange(
     route: &Route,
     mut access: Access<'_>,
     snapshot: Option<&Snapshot>,
-) -> Result<(), Error> {
+) -> Result<&'static str, Error> {
     if key.public().to_peer_id() != route.local_peer || route.serving != snapshot.is_some() {
         return Err("wrong local demo identity or role".into());
     }
     let signed = !matches!(access, Access::Manual(_));
+    if !signed && route.via.is_some() {
+        return Err("relay requires signed v2".into());
+    }
     if signed && route.serving != matches!(access, Access::Publisher { .. }) {
         return Err("wrong demo control role".into());
     }
@@ -354,20 +369,16 @@ async fn exchange(
             .with_request_timeout(Duration::from_secs(15))
             .with_max_concurrent_streams(2),
     );
-    let mut swarm = SwarmBuilder::with_existing_identity(key.clone())
-        .with_tokio()
-        .with_quic()
-        .with_behaviour(|_| rpc)?
-        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
-        .build();
-    let listener = swarm.listen_on(route.listen.clone())?;
-    let mut connection = None;
-    let mut stage = if signed {
+    let mut swarm = path::build(&key, route, rpc)?;
+    let (connection, transport) = path::connect(&mut swarm, route).await?;
+    println!("[DEMO QUIC] {transport} AUTHENTICATED");
+    let mut stage = if !route.serving {
+        access.start(&mut swarm.behaviour_mut().rpc, route.remote_peer)?
+    } else if signed {
         Stage::Negotiating
     } else {
         Stage::Ready
     };
-    let mut ready = false;
     let mut drain = None;
     loop {
         // Keep polling the transport to flush the final confirmation even
@@ -375,57 +386,18 @@ async fn exchange(
         let event = if let Some(deadline) = drain {
             match tokio::time::timeout_at(deadline, swarm.select_next_some()).await {
                 Ok(event) => event,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(transport),
             }
         } else {
             swarm.select_next_some().await
         };
         match event {
-            SwarmEvent::NewListenAddr {
-                listener_id,
-                address,
-            } => {
-                if listener_id != listener || address != route.listen || ready {
-                    return Err("unexpected local QUIC endpoint".into());
-                }
-                ready = true;
-                println!("[DEMO QUIC] READY");
-                let dial = DialOpts::peer_id(route.remote_peer)
-                    .condition(PeerCondition::Always)
-                    .addresses(vec![route.remote.clone()]);
-                // The serving peer opens the NAT mapping as the QUIC listener.
-                let dial = if route.serving {
-                    dial.override_role().allocate_new_port().build()
-                } else {
-                    dial.build()
-                };
-                swarm.dial(dial).map_err(|_| "cannot start direct QUIC")?;
-            }
-            SwarmEvent::ConnectionEstablished {
-                peer_id,
-                connection_id,
-                endpoint,
-                ..
-            } => {
-                if !ready
-                    || connection.is_some()
-                    || endpoint.is_relayed()
-                    || !route.accepts(peer_id, endpoint.get_remote_address())
-                {
-                    return Err("unexpected QUIC peer or endpoint".into());
-                }
-                connection = Some(connection_id);
-                println!("[DEMO QUIC] DIRECT AUTHENTICATED");
-                if !route.serving {
-                    stage = access.start(swarm.behaviour_mut(), peer_id)?;
-                }
-            }
-            SwarmEvent::Behaviour(rr::Event::Message {
+            SwarmEvent::Behaviour(EndpointEvent::Rpc(rr::Event::Message {
                 peer,
                 connection_id,
                 message,
-            }) => {
-                if Some(connection_id) != connection || peer != route.remote_peer {
+            })) => {
+                if connection_id != connection || peer != route.remote_peer {
                     return Err("unexpected QUIC session".into());
                 }
                 match message {
@@ -443,6 +415,7 @@ async fn exchange(
                         )?;
                         swarm
                             .behaviour_mut()
+                            .rpc
                             .send_response(channel, response)
                             .map_err(|_| "closed response stream")?;
                     }
@@ -455,7 +428,7 @@ async fn exchange(
                         {
                             let read = access.accept(*nonce, &signed, &proof)?;
                             stage = Stage::AwaitingData(
-                                swarm.behaviour_mut().send_request(&peer, read),
+                                swarm.behaviour_mut().rpc.send_request(&peer, read),
                             );
                         }
                         (Stage::AwaitingData(id), Reply::Snapshot { json, challenge })
@@ -467,25 +440,25 @@ async fn exchange(
                                 return Err("test disconnect after verifying snapshot".into());
                             }
                             stage = Stage::AwaitingConfirmation(
-                                swarm.behaviour_mut().send_request(&peer, ack),
+                                swarm.behaviour_mut().rpc.send_request(&peer, ack),
                             );
                         }
                         (Stage::AwaitingConfirmation(id), Reply::Confirmed)
                             if *id == request_id =>
                         {
                             access.reference()?;
-                            return Ok(());
+                            return Ok(transport);
                         }
                         _ => return Err("unexpected direct QUIC reply".into()),
                     },
                 }
             }
-            SwarmEvent::Behaviour(rr::Event::ResponseSent {
+            SwarmEvent::Behaviour(EndpointEvent::Rpc(rr::Event::ResponseSent {
                 peer,
                 connection_id,
                 request_id,
-            }) => {
-                if peer != route.remote_peer || connection != Some(connection_id) {
+            })) => {
+                if peer != route.remote_peer || connection != connection_id {
                     return Err("unexpected QUIC response session".into());
                 }
                 if matches!(stage, Stage::SendingConfirmation(id) if id==request_id) {
@@ -493,29 +466,23 @@ async fn exchange(
                 }
             }
             SwarmEvent::ConnectionClosed { connection_id, .. }
-                if drain.is_some() && connection == Some(connection_id) =>
+                if drain.is_some() && connection == connection_id =>
             {
-                return Ok(())
+                return Ok(transport)
             }
             SwarmEvent::ConnectionClosed { connection_id, .. }
-                if connection == Some(connection_id) && matches!(stage, Stage::AwaitingAck(_)) =>
+                if connection == connection_id && matches!(stage, Stage::AwaitingAck(_)) =>
             {
                 return Err("direct QUIC disconnected before acknowledgment".into());
             }
-            SwarmEvent::OutgoingConnectionError {
-                error: libp2p::swarm::DialError::WrongPeerId { .. },
-                ..
-            } => {
-                return Err("direct QUIC peer identity mismatch".into());
-            }
-            SwarmEvent::ConnectionClosed { .. }
+            SwarmEvent::Behaviour(EndpointEvent::Relay(_)) => {}
+            SwarmEvent::ConnectionEstablished { .. }
+            | SwarmEvent::ConnectionClosed { .. }
             | SwarmEvent::OutgoingConnectionError { .. }
             | SwarmEvent::ListenerClosed { .. }
             | SwarmEvent::ListenerError { .. }
-            | SwarmEvent::Behaviour(
-                rr::Event::OutboundFailure { .. } | rr::Event::InboundFailure { .. },
-            ) => {
-                return Err("direct QUIC exchange failed".into());
+            | SwarmEvent::Behaviour(_) => {
+                return Err("demo exchange failed".into());
             }
             _ => {}
         }
@@ -570,16 +537,16 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Error> {
         None
     };
     let mut shutdown = crate::node_shutdown::Signals::install()?;
-    tokio::select! {
+    let transport = tokio::select! {
         result=tokio::time::timeout(Duration::from_secs(45),exchange(key,&route,access,snapshot.as_ref()))=>{
-            result.map_err(|_|"direct QUIC timed out")??;
+            result.map_err(|_|"demo exchange timed out")??
         }
         _=shutdown.wait()=>return Err("interrupted direct demo".into()),
-    }
+    };
     if route.serving {
-        println!("[DEMO QUIC] DIRECT ACK RECEIVED");
+        println!("[DEMO QUIC] {transport} ACK RECEIVED");
     } else {
-        println!("[DEMO QUIC] DIRECT VERIFIED encrypted snapshot");
+        println!("[DEMO QUIC] {transport} VERIFIED encrypted snapshot");
     }
     Ok(())
 }
@@ -733,6 +700,33 @@ mod tests {
     #[tokio::test]
     async fn wrong_publisher_rejected_before_claim_or_read() {
         loopback(Case::WrongIssuer).await
+    }
+
+    #[test]
+    fn only_signed_v2_accepts_a_distinct_pinned_relay() {
+        let peer = || Keypair::generate_ed25519().public().to_peer_id();
+        let (host, client, relay) = (peer(), peer(), peer());
+        let addr = |p| format!("/ip4/127.0.0.1/udp/15601/quic-v1/p2p/{p}");
+        let mut cli = args(host, client, false, 15000, 15001);
+        cli.extend(["--via".into(), addr(relay)]);
+        assert!(Route::parse(&cli).is_err());
+        cli.splice(
+            9..11,
+            ["--workload", "id", "--issuer", "key"].map(str::to_string),
+        );
+        assert_eq!(Route::parse(&cli).unwrap().via.unwrap().peer, relay);
+        for bad in [
+            addr(host),
+            addr(client),
+            addr(PeerId::random()),
+            addr(relay).replace("15601", "15001"),
+            addr(relay).replace("15601", "15000"),
+            addr(relay).replace("127.0.0.1", "192.0.2.1"),
+            format!("{}/p2p-circuit", addr(relay)),
+        ] {
+            *cli.last_mut().unwrap() = bad;
+            assert!(Route::parse(&cli).is_err());
+        }
     }
 
     #[test]

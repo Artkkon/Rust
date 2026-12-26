@@ -83,6 +83,11 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
     #[cfg(all(feature = "demo-quic", any(windows, target_os = "linux")))]
+    if command.as_deref() == Some(OsStr::new("demo-quic-relay")) {
+        p2p::demo_reprovide::quic::hub::run(args.collect())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    #[cfg(all(feature = "demo-quic", any(windows, target_os = "linux")))]
     if command.as_deref() == Some(OsStr::new("demo-quic-candidate")) {
         p2p::demo_reprovide::stun::run(args.collect())?;
         return Ok(ExitCode::SUCCESS);

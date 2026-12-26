@@ -1,0 +1,317 @@
+//! Select a single authenticated connection *before* any demo RPC is sent.
+//! Nothing in the data state machine can restart negotiation via the relay.
+use super::{grant, Error, Reply, Request, Route};
+use futures::StreamExt;
+use libp2p::{
+    allow_block_list::{AllowedPeers, Behaviour as Allow},
+    core::{transport::TransportError, ConnectedPoint},
+    identity::Keypair,
+    multiaddr::Protocol,
+    noise, quic, relay, request_response as rr,
+    swarm::{
+        behaviour::toggle::Toggle,
+        dial_opts::{DialOpts, PeerCondition},
+        ConnectionId, DialError, NetworkBehaviour, SwarmEvent,
+    },
+    yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, Transport,
+};
+use std::{fmt, net::Ipv4Addr, time::Duration};
+
+#[derive(Clone, Debug)]
+pub(super) struct Pin {
+    pub peer: PeerId,
+    pub addr: Multiaddr,
+}
+impl Pin {
+    pub(super) fn parse(text: &str, local: bool) -> Result<Self, &'static str> {
+        let bad = "expected a pinned QUIC v1 address";
+        let mut addr: Multiaddr = text.parse().map_err(|_| bad)?;
+        if addr.to_string() != text {
+            return Err(bad);
+        }
+        let Some(Protocol::P2p(peer)) = addr.pop() else {
+            return Err(bad);
+        };
+        grant::peer_key(peer).map_err(|_| bad)?;
+        match addr.iter().collect::<Vec<_>>().as_slice() {
+            [Protocol::Ip4(ip), Protocol::Udp(p), Protocol::QuicV1]
+                if *p >= 1024
+                    && ip.octets()[0] != 0
+                    && ip.octets()[0] < 224
+                    && !ip.is_link_local()
+                    && (if local {
+                        *ip == Ipv4Addr::LOCALHOST
+                    } else {
+                        !ip.is_loopback() && !ip.is_private()
+                    }) =>
+            {
+                Ok(Self { peer, addr })
+            }
+            _ => Err(bad),
+        }
+    }
+
+    pub(super) fn matches(&self, peer: PeerId, addr: &Multiaddr) -> bool {
+        peer == self.peer && (addr == &self.addr || addr == &self.full())
+    }
+    pub(super) fn full(&self) -> Multiaddr {
+        self.addr.clone().with(Protocol::P2p(self.peer))
+    }
+    fn circuit(&self) -> Multiaddr {
+        self.full().with(Protocol::P2pCircuit)
+    }
+}
+
+// Either's Error::source skips the inner error. Retain the typed cause instead
+// of inferring timeouts from libp2p's display text.
+#[derive(Debug)]
+struct DirectError(quic::Error);
+impl fmt::Display for DirectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for DirectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+fn timed_out(route: &Route, error: &DialError) -> bool {
+    let DialError::Transport(failures) = error else {
+        return false;
+    };
+    let [(addr, TransportError::Other(e))] = failures.as_slice() else {
+        return false;
+    };
+    if !route.accepts(route.remote_peer, addr) {
+        return false;
+    }
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = e.get_ref().map(|e| e as _);
+    while let Some(err) = cause {
+        if let Some(q) = err.downcast_ref::<quic::Error>() {
+            return matches!(q, quic::Error::HandshakeTimedOut);
+        }
+        cause = err.source();
+    }
+    false
+}
+
+pub(super) type Ready = rr::cbor::Behaviour<[u8; 16], [u8; 16]>;
+pub(super) fn readiness(support: rr::ProtocolSupport) -> Ready {
+    rr::cbor::Behaviour::with_codec(
+        rr::cbor::codec::Codec::default()
+            .set_request_size_maximum(64)
+            .set_response_size_maximum(64),
+        [(
+            StreamProtocol::new("/decentral-host/demo-relay-ready/1.0.0"),
+            support,
+        )],
+        rr::Config::default()
+            .with_request_timeout(Duration::from_secs(16))
+            .with_max_concurrent_streams(1),
+    )
+}
+
+#[derive(NetworkBehaviour)]
+pub(super) struct Endpoint {
+    allowed: Allow<AllowedPeers>,
+    relay: Toggle<relay::client::Behaviour>,
+    ready: Toggle<Ready>,
+    pub rpc: rr::cbor::Behaviour<Request, Reply>,
+}
+pub(super) fn build(
+    key: &Keypair,
+    route: &Route,
+    rpc: rr::cbor::Behaviour<Request, Reply>,
+) -> Result<Swarm<Endpoint>, Error> {
+    let mut allowed = Allow::default();
+    allowed.allow_peer(route.remote_peer);
+    let enabled = route.via.is_some();
+    let swarm = SwarmBuilder::with_existing_identity(key.clone())
+        .with_tokio()
+        .with_other_transport(|key| {
+            quic::tokio::Transport::new(quic::Config::new(key)).map_err(DirectError)
+        })?
+        .with_relay_client(noise::Config::new, yamux::Config::default)?
+        .with_behaviour(|_, relay| Endpoint {
+            allowed,
+            relay: enabled.then_some(relay).into(),
+            ready: enabled
+                .then(|| readiness(rr::ProtocolSupport::Outbound))
+                .into(),
+            rpc,
+        })?
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
+        .build();
+    Ok(swarm)
+}
+
+pub(super) async fn connect(
+    swarm: &mut Swarm<Endpoint>,
+    route: &Route,
+) -> Result<(ConnectionId, &'static str), Error> {
+    let listener = swarm.listen_on(route.listen.clone())?;
+    let mut dial_id = None;
+    loop {
+        match swarm.select_next_some().await {
+            SwarmEvent::NewListenAddr {
+                listener_id,
+                address,
+            } if listener_id == listener && address == route.listen && dial_id.is_none() => {
+                println!("[DEMO QUIC] READY");
+                let dial = DialOpts::peer_id(route.remote_peer)
+                    .condition(PeerCondition::Always)
+                    .addresses(vec![route.remote.clone()]);
+                let dial = if route.serving {
+                    dial.override_role().allocate_new_port().build()
+                } else {
+                    dial.build()
+                };
+                dial_id = Some(dial.connection_id());
+                swarm.dial(dial).map_err(|_| "cannot start direct QUIC")?;
+            }
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                endpoint,
+                ..
+            } if dial_id.is_some()
+                && !endpoint.is_relayed()
+                && route.accepts(peer_id, endpoint.get_remote_address()) =>
+            {
+                return Ok((connection_id, "DIRECT"))
+            }
+            SwarmEvent::OutgoingConnectionError {
+                error: DialError::WrongPeerId { .. },
+                ..
+            } => return Err("direct QUIC peer identity mismatch".into()),
+            SwarmEvent::OutgoingConnectionError {
+                peer_id: Some(p),
+                connection_id,
+                error,
+            } if p == route.remote_peer
+                && Some(connection_id) == dial_id
+                && timed_out(route, &error) =>
+            {
+                println!("[DEMO QUIC] DIRECT TIMEOUT");
+                let via = route.via.as_ref().ok_or("direct QUIC timed out")?;
+                let id = circuit(swarm, route, via).await?;
+                return Ok((id, "RELAY"));
+            }
+            SwarmEvent::ConnectionEstablished { .. }
+            | SwarmEvent::ConnectionClosed { .. }
+            | SwarmEvent::OutgoingConnectionError { .. }
+            | SwarmEvent::NewListenAddr { .. }
+            | SwarmEvent::ListenerError { .. }
+            | SwarmEvent::ListenerClosed { .. }
+            | SwarmEvent::Behaviour(_) => return Err("direct QUIC setup failed".into()),
+            _ => {}
+        }
+    }
+}
+
+async fn circuit(
+    swarm: &mut Swarm<Endpoint>,
+    route: &Route,
+    via: &Pin,
+) -> Result<ConnectionId, Error> {
+    swarm.behaviour_mut().allowed.allow_peer(via.peer);
+    swarm.dial(via.full()).map_err(|_| "relay dial failed")?;
+    let mut link = None;
+    let mut reservation = None;
+    let mut ready = false;
+    let mut request = None;
+    let nonce = rand::random();
+    let destination = via.circuit().with(Protocol::P2p(route.remote_peer));
+    loop {
+        match swarm.select_next_some().await {
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                endpoint,
+                ..
+            } if link.is_none()
+                && !endpoint.is_relayed()
+                && via.matches(peer_id, endpoint.get_remote_address()) =>
+            {
+                link = Some(connection_id);
+                println!("[DEMO QUIC] RELAY LINK VERIFIED");
+                if route.serving {
+                    reservation = Some(swarm.listen_on(via.circuit())?);
+                } else {
+                    request = Some(
+                        swarm
+                            .behaviour_mut()
+                            .ready
+                            .as_mut()
+                            .ok_or("relay disabled")?
+                            .send_request(&via.peer, nonce),
+                    );
+                }
+            }
+            SwarmEvent::NewListenAddr {
+                listener_id,
+                address,
+            } if !ready
+                && reservation == Some(listener_id)
+                && address == via.circuit().with(Protocol::P2p(route.local_peer)) =>
+            {
+                ready = true;
+                println!("[DEMO QUIC] RELAY RESERVED");
+            }
+            SwarmEvent::Behaviour(EndpointEvent::Ready(rr::Event::Message {
+                peer,
+                connection_id,
+                message:
+                    rr::Message::Response {
+                        request_id,
+                        response,
+                    },
+            })) if !ready
+                && peer == via.peer
+                && link == Some(connection_id)
+                && request == Some(request_id)
+                && response == nonce =>
+            {
+                ready = true;
+                swarm
+                    .dial(destination.clone())
+                    .map_err(|_| "circuit dial failed")?;
+            }
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                endpoint,
+                ..
+            } if ready && peer_id == route.remote_peer && endpoint.is_relayed() => {
+                let valid = match endpoint {
+                    ConnectedPoint::Dialer { address, .. } => {
+                        !route.serving && address == destination
+                    }
+                    ConnectedPoint::Listener {
+                        local_addr,
+                        send_back_addr,
+                    } => {
+                        route.serving
+                            && local_addr == via.circuit()
+                            && send_back_addr == Multiaddr::empty().with(Protocol::P2p(peer_id))
+                    }
+                };
+                if !valid {
+                    return Err("unexpected relay route".into());
+                }
+                return Ok(connection_id);
+            }
+            SwarmEvent::Behaviour(EndpointEvent::Relay(_)) => {}
+            SwarmEvent::ConnectionEstablished { .. }
+            | SwarmEvent::ConnectionClosed { .. }
+            | SwarmEvent::OutgoingConnectionError { .. }
+            | SwarmEvent::NewListenAddr { .. }
+            | SwarmEvent::ExpiredListenAddr { .. }
+            | SwarmEvent::ListenerError { .. }
+            | SwarmEvent::ListenerClosed { .. }
+            | SwarmEvent::Behaviour(_) => return Err("pinned relay setup failed".into()),
+            _ => {}
+        }
+    }
+}

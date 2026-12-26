@@ -9,12 +9,14 @@ const { randomBytes } = require('node:crypto')
 const exe = path.resolve(process.env.DH_TEST_BIN || path.join(__dirname, '..', 'target',
   'debug', process.platform === 'win32' ? 'rust.exe' : 'rust'))
 
-async function pair(invalidTime) {
+async function pair({ invalidTime = false, circuit = false, wrongIssuer = false, directFirst = false } = {}) {
+  let relay, relayResult, sink
+
   const workload = randomBytes(32).toString('hex')
   const children = []
   async function endpoint(role, ...args) {
     const child = spawn(process.execPath, [path.join(__dirname, 'demo_quic_pair.cjs'),
-      exe, '127.0.0.1', 'loopback', workload, role, ...args, '--check-replay'],
+      exe, '127.0.0.1', 'loopback', workload, role, ...args, circuit || directFirst ? '--allow-relay' : '--check-replay'],
       { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
     children.push(child)
     const result = new Promise((resolve, reject) => {
@@ -31,25 +33,92 @@ async function pair(invalidTime) {
   try {
     const client = await endpoint('client')
     const host = await endpoint('publisher', client.record.peer)
+    let via
+    if (directFirst) {
+      // A valid but unreachable relay pin must not be used on a healthy direct path.
+      sink = require('node:dgram').createSocket('udp4')
+      await new Promise(resolve => sink.bind(0, '127.0.0.1', resolve))
+      sink.once('message', () => assert.fail('relay contacted on healthy direct path'))
+      // Reuse a third real libp2p identity, with no synthetic PeerId encodings.
+      const third = await endpoint('client')
+      via = '/ip4/127.0.0.1/udp/' + sink.address().port + '/quic-v1/p2p/' + third.record.peer
+      third.child.stdin.end()
+      await third.result
+    }
+    if (circuit) {
+      // Blackhole only the direct path. Both real socket addresses are
+      // independently pinned at the relay.
+      sink = require('node:dgram').createSocket('udp4')
+      await new Promise(resolve => sink.bind(0, '127.0.0.1', resolve))
+      const pin = ({ record }) => record.address + '/p2p/' + record.peer
+      relay = spawn(exe, ['demo-quic-relay', 'loopback', pin(host), pin(client)],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] })
+      relayResult = new Promise(resolve => relay.once('close', resolve))
+      const lines = createInterface({ input: relay.stdout })[Symbol.asyncIterator]()
+      const first = await lines.next()
+      assert.ok(first.value?.startsWith('RELAY /ip4/127.0.0.1/udp/'))
+      via = first.value.slice(6)
+      relay.events = (async () => {
+        const events = []
+        for await (const line of lines) events.push(line)
+        return events
+      })()
+    }
     const startAtMs = Date.now() + (invalidTime ? -100 : 400)
     await Promise.all([[client, host], [host, client]].map(async ([local, other]) => {
-      local.child.stdin.end(JSON.stringify({ ...other.record, startAtMs }) + '\n')
+      const approved = { ...other.record, startAtMs }
+      if (wrongIssuer && local === client) {
+        const { publicKey } = require('node:crypto').generateKeyPairSync('ed25519')
+        approved.issuer = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex')
+      }
+      if (directFirst) approved.relay = via
+      if (circuit) {
+        approved.relay = via
+        approved.address = '/ip4/127.0.0.1/udp/' + sink.address().port + '/quic-v1'
+      }
+      local.child.stdin.end(JSON.stringify(approved) + '\n')
       const events = []
       for await (const line of local.lines) events.push(line)
-      assert.equal(await local.result, invalidTime ? 1 : 0)
+      assert.equal(await local.result, invalidTime || wrongIssuer ? 1 : 0, events.join(' / '))
       assert.ok(events.includes('CLEAN'))
       if (invalidTime) {
         assert.ok(!events.some(line => line.includes('READY') || line.startsWith('DH_EXIT')))
+      } else if (wrongIssuer) {
+        assert.ok(events.includes('[DEMO QUIC] RELAY AUTHENTICATED'))
+        if (local === client) assert.ok(events.includes('ISSUER_OR_SCOPE_REJECTED'))
+        assert.ok(!events.some(line => /ACK RECEIVED|VERIFIED encrypted snapshot|SIGNED REFERENCE VERIFIED/.test(line)))
+      } else if (directFirst) {
+        assert.ok(events.includes('DH_EXIT 0') && events.includes('[DEMO QUIC] DIRECT AUTHENTICATED'))
+        assert.ok(!events.some(line => line.includes('RELAY')))
+      } else if (circuit) {
+        assert.ok(events.includes('DH_EXIT 0'))
+        assert.ok(events.includes('[DEMO QUIC] DIRECT TIMEOUT'))
+        assert.ok(events.includes('[DEMO QUIC] RELAY AUTHENTICATED'))
+        assert.ok(events.includes(local === host
+          ? '[DEMO QUIC] RELAY ACK RECEIVED' : '[DEMO QUIC] RELAY VERIFIED encrypted snapshot'))
       } else {
         assert.ok(events.includes('DH_EXIT 0') && events.includes('REPLAY_EXIT 1'))
         assert.ok(events.includes(local === host
           ? '[DEMO QUIC] DIRECT ACK RECEIVED' : 'REPLAY_REJECTED_WITH_MARKER'))
       }
     }))
+    if (circuit) {
+      assert.equal(await relayResult, 0)
+      const events = await relay.events
+      assert.equal(events.filter(x => x === 'RELAY LINK AUTHENTICATED').length, 2)
+      assert.ok(events.includes('RELAY HOST RESERVED'))
+      assert.ok(events.includes('RELAY CIRCUIT ACCEPTED'))
+    }
   } finally {
+    sink?.close()
+    if (relay && relay.exitCode === null) relay.kill()
     for (const child of children) child.stdin.end()
   }
 }
 
-test('simultaneous signed UDP read, ACK and replay rejection', () => pair(false))
-test('elapsed rendezvous window stops both sides before dialing', () => pair(true))
+test('simultaneous signed UDP read, ACK and replay rejection', () => pair())
+test('elapsed rendezvous window stops both sides before dialing', () => pair({ invalidTime: true }))
+
+test('direct timeout falls back to one approved signed circuit', () => pair({ circuit: true }))
+test('a configured relay stays unused on direct success', () => pair({ directFirst: true }))
+test('relay cannot authorize a different publisher', () => pair({ circuit: true, wrongIssuer: true }))
