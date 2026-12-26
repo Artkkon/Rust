@@ -1,6 +1,7 @@
 //! Opt-in availability of one explicitly trusted DH neighbour. The only
 //! protocol on this swarm is an echoed random challenge. It cannot consume
 //! a read grant, act as a relay or cause a hosting operation.
+mod mobility;
 use super::{
     super::stun,
     grant,
@@ -17,6 +18,7 @@ use libp2p::{
     swarm::{dial_opts::DialOpts, DialError, NetworkBehaviour, SwarmEvent},
     PeerId, StreamProtocol, SwarmBuilder,
 };
+use mobility::{Local, Pong, Route};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddrV4},
@@ -32,18 +34,17 @@ use tokio::{
 const PERIOD: Duration = Duration::from_secs(3);
 const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_CONTACT: usize = 160;
-const PROTOCOL: StreamProtocol = StreamProtocol::new("/decentral-host/wan-heartbeat/1.0.0");
 type Nonce = [u8; 16];
 
 #[derive(NetworkBehaviour)]
 struct Link {
     allowed: Allow<AllowedPeers>,
     limits: connection_limits::Behaviour,
-    heartbeat: rr::cbor::Behaviour<Nonce, Nonce>,
+    heartbeat: rr::cbor::Behaviour<Nonce, Pong>,
 }
 
 impl Link {
-    fn new(peer: PeerId) -> Self {
+    fn new(peer: PeerId, protocol: StreamProtocol) -> Self {
         let mut allowed = Allow::default();
         allowed.allow_peer(peer);
         let limits = ConnectionLimits::default()
@@ -56,8 +57,8 @@ impl Link {
             heartbeat: rr::cbor::Behaviour::with_codec(
                 rr::cbor::codec::Codec::default()
                     .set_request_size_maximum(64)
-                    .set_response_size_maximum(64),
-                [(PROTOCOL, rr::ProtocolSupport::Full)],
+                    .set_response_size_maximum(80),
+                [(protocol, rr::ProtocolSupport::Full)],
                 rr::Config::default()
                     .with_request_timeout(DEADLINE)
                     .with_max_concurrent_streams(2),
@@ -138,11 +139,18 @@ pub(crate) fn for_node(
         std::env::var_os("DECENTRALHOST_WAN_PEER"),
         std::env::var_os("DECENTRALHOST_WAN_CONTACT"),
     );
+    let roam = std::env::var_os("DECENTRALHOST_WAN_ROAM");
     let enabled = matches!(action, crate::p2p::NodeAction::ListenOnly)
-        && (args.0.is_some() || args.1.is_some());
+        && (args.0.is_some() || args.1.is_some() || roam.is_some());
     let key = enabled.then(|| key.clone());
     async move {
         if let Some(key) = key {
+            let roaming = match roam.as_deref() {
+                None => Some(false),
+                Some(v) if v == "0" => Some(false),
+                Some(v) if v == "1" => Some(true),
+                _ => None,
+            };
             let path = args.1.map(PathBuf::from).filter(|p| local_path(p));
             let peer = args
                 .0
@@ -150,11 +158,13 @@ pub(crate) fn for_node(
                 .and_then(|s| s.to_str())
                 .and_then(|s| super::literal_peer(s).ok())
                 .filter(|id| *id != key.public().to_peer_id() && grant::peer_key(*id).is_ok());
-            if let (Some(peer), Some(path), true) = (peer, path, port >= 1024) {
+            if let (Some(peer), Some(path), Some(roaming), true) =
+                (peer, path, roaming, port >= 1024)
+            {
                 let (tx, rx) = watch::channel(None);
                 tokio::select! {
                     _ = observe(path, peer, false, tx) => {},
-                    _ = supervise(&key, port, false, rx, Mode::Node) => {},
+                    _ = supervise(&key, port, false, rx, Mode::Node { roaming }) => {},
                 }
             }
             status("rejected");
@@ -199,10 +209,7 @@ impl Candidate {
         Ok(())
     }
 
-    async fn ready(
-        self,
-        remote: &mut watch::Receiver<Option<Pin>>,
-    ) -> Result<(SocketAddrV4, Pin), Error> {
+    async fn ready(self, remote: &mut watch::Receiver<Option<Pin>>) -> Result<(Local, Pin), Error> {
         let wait = async {
             let pin = remote
                 .wait_for(Option::is_some)
@@ -219,23 +226,66 @@ impl Candidate {
         if pin.addr == quic_addr(self.public) || pin.addr == quic_addr(self.bind) {
             return Err("contact endpoint collision".into());
         }
-        Ok((self.bind, pin))
+        Ok((
+            Local {
+                bind: self.bind,
+                public: self.public,
+            },
+            pin,
+        ))
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    Node,
+    Node {
+        roaming: bool,
+    },
     #[cfg(any(test, feature = "demo-quic-fixture"))]
     Check,
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
+    Move,
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
+    Follow,
 }
 
-#[derive(Default)]
+impl Mode {
+    fn roaming(self) -> bool {
+        match self {
+            Self::Node { roaming } => roaming,
+            #[cfg(any(test, feature = "demo-quic-fixture"))]
+            Self::Check => false,
+            #[cfg(any(test, feature = "demo-quic-fixture"))]
+            Self::Move | Self::Follow => true,
+        }
+    }
+}
+
 struct Progress {
+    route: Route,
     failures: u32,
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
     epochs: u32,
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
+    rebind: bool,
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
+    moved: bool,
 }
 
 impl Progress {
+    fn new(mode: Mode) -> Self {
+        Self {
+            route: Route::new(mode.roaming()),
+            failures: 0,
+            #[cfg(any(test, feature = "demo-quic-fixture"))]
+            epochs: 0,
+            #[cfg(any(test, feature = "demo-quic-fixture"))]
+            rebind: false,
+            #[cfg(any(test, feature = "demo-quic-fixture"))]
+            moved: false,
+        }
+    }
+
     fn retry(&mut self) -> Duration {
         let delay = (2u64 << self.failures.min(5)).min(60);
         self.failures = self.failures.saturating_add(1);
@@ -250,9 +300,12 @@ async fn supervise(
     mut remote: watch::Receiver<Option<Pin>>,
     mode: Mode,
 ) -> Result<(), Error> {
-    let mut progress = Progress::default();
+    let mut progress = Progress::new(mode);
     let mut last_public = None;
     loop {
+        // Use a separate watch cursor. wait_for consumes changes even if the
+        // file was revoked and reapproved during STUN with identical bytes.
+        let approval = remote.clone();
         let prepare = async {
             let candidate = Candidate::reserve(port, local).await?;
             port = candidate.bind.port();
@@ -265,9 +318,20 @@ async fn supervise(
             }
             candidate.ready(&mut remote).await
         };
-        if let Ok((bind, pin)) = prepare.await {
-            if pin.peer == key.public().to_peer_id() {
+        let prepared = prepare.await;
+        if approval.has_changed()? {
+            progress = Progress::new(mode);
+        }
+        if let Ok((local, approved)) = prepared {
+            let pin = progress.route.target(&approved);
+            if pin.peer != approved.peer || pin.peer == key.public().to_peer_id() {
                 return Err("self contact".into());
+            }
+            if pin.addr == quic_addr(local.public) || pin.addr == quic_addr(local.bind) {
+                status("rejected");
+                remote.changed().await?;
+                progress = Progress::new(mode);
+                continue;
             }
             status("connecting");
             // Cancellation drops the entire transport, its in-flight request
@@ -277,23 +341,28 @@ async fn supervise(
                 result = remote.changed() => {
                     result?;
                     status("changed");
-                    progress.failures = 0;
+                    progress = Progress::new(mode);
                     continue;
                 }
-                result = connected(key, bind, &pin, &mut progress, &mode) => match result {
+                result = connected(key, local, &pin, &mut progress, mode) => match result {
                     Ok(End::Complete) => return Ok(()),
                     Ok(End::Rejected) => {
                         status("rejected");
                         remote.changed().await?;
+                        progress = Progress::new(mode);
                         continue;
                     }
                     Err(_) => {}
                 }
             }
         }
+        #[cfg(any(test, feature = "demo-quic-fixture"))]
+        if std::mem::take(&mut progress.rebind) {
+            port = 0;
+        }
         status("reconnecting");
         tokio::select! {
-            result = remote.changed() => { result?; progress.failures = 0; },
+            result = remote.changed() => { result?; progress = Progress::new(mode); },
             _ = sleep(progress.retry()) => {}
         }
     }
@@ -316,33 +385,37 @@ enum End {
 
 async fn connected(
     key: &Keypair,
-    bind: SocketAddrV4,
+    local: Local,
     pin: &Pin,
     progress: &mut Progress,
-    mode: &Mode,
+    mode: Mode,
 ) -> Result<End, Error> {
     let me = key.public().to_peer_id();
     // Deterministic role selection lets both sides start independently.
-    let punch = me < pin.peer;
+    // After a local address change we must initiate to the last verified
+    // endpoint. The stationary node still has our old address.
+    let punch = me < pin.peer && !progress.route.local_changed(local);
     let mut swarm = SwarmBuilder::with_existing_identity(key.clone())
         .with_tokio()
         .with_quic_config(|mut c| {
             c.handshake_timeout = Duration::from_secs(8);
             c
         })
-        .with_behaviour(|_| Link::new(pin.peer))?
+        .with_behaviour(|_| Link::new(pin.peer, progress.route.protocol()))?
         .with_swarm_config(|c| {
             c.with_idle_connection_timeout(Duration::from_secs(16))
                 .with_max_negotiating_inbound_streams(2)
         })
         .with_connection_timeout(Duration::from_secs(9))
         .build();
-    let listen = quic_addr(bind);
+    let listen = quic_addr(local.bind);
     let listener = swarm.listen_on(listen.clone())?;
     let mut dial = None;
     let mut link = None;
+    let mut observed = None;
     let mut pending = None;
     let mut due = Instant::now() + Duration::from_secs(10);
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
     let mut replies = 0u32;
     let mut finishing = false;
     loop {
@@ -369,8 +442,11 @@ async fn connected(
                     swarm.dial(opts)?;
                 }
                 SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
-                    if link.is_some() || endpoint.is_relayed() ||
-                        !pin.matches(peer_id, endpoint.get_remote_address()) {
+                    if link.is_some() {
+                        return Err("duplicate link".into());
+                    }
+                    observed = progress.route.candidate(pin, local, peer_id, &endpoint);
+                    if observed.is_none() {
                         return Err("unexpected link".into());
                     }
                     link = Some(connection_id);
@@ -392,30 +468,47 @@ async fn connected(
                 SwarmEvent::Behaviour(LinkEvent::Heartbeat(rr::Event::Message { peer, connection_id, message }))
                     if peer == pin.peer && link == Some(connection_id) => match message {
                     rr::Message::Request { request, channel, .. } => {
-                        swarm.behaviour_mut().heartbeat.send_response(channel, request)
+                        swarm.behaviour_mut().heartbeat.send_response(channel, progress.route.pong(request))
                             .map_err(|_| "heartbeat response failed")?;
                     }
                     rr::Message::Response { request_id, response } => {
-                        if !fresh_reply(&mut pending, request_id, response, due, Instant::now()) {
+                        let candidate = observed.as_ref().ok_or("missing endpoint")?;
+                        let Some(change) = progress.route.confirm(
+                            &mut pending, request_id, response, due, local, candidate
+                        ) else {
                             return Ok(End::Rejected);
+                        };
+                        if change.local {
+                            println!("[WAN] LOCAL MAPPING CHANGED");
                         }
-                        if replies == 0 {
-                            progress.epochs = progress.epochs.saturating_add(1);
+                        if change.remote {
+                            println!("[WAN] PEER ADDRESS VERIFIED");
                         }
                         progress.failures = 0;
-                        replies = replies.saturating_add(1);
                         status("verified");
                         match mode {
-                            Mode::Node => { finishing = false; }
+                            Mode::Node { .. } => { finishing = false; }
                             #[cfg(any(test, feature = "demo-quic-fixture"))]
-                            Mode::Check => {
-                                // Only the isolated test command can force a disconnect.
-                                if punch && progress.epochs == 1 && replies == 2 {
+                            Mode::Check | Mode::Move | Mode::Follow => {
+                                if replies == 0 {
+                                    progress.epochs = progress.epochs.saturating_add(1);
+                                }
+                                replies = replies.saturating_add(1);
+                                progress.moved |= match mode {
+                                    Mode::Move => change.local,
+                                    Mode::Follow => change.remote,
+                                    _ => false,
+                                };
+                                let interrupt = mode == Mode::Move || (mode == Mode::Check && punch);
+                                if interrupt && progress.epochs == 1 && replies == 2 {
+                                    progress.rebind = mode == Mode::Move;
                                     println!("[WAN] TEST DISCONNECT");
                                     swarm.disconnect_peer_id(pin.peer).map_err(|_| "cannot interrupt")?;
                                 }
                                 if progress.epochs >= 2 && replies >= 2 {
-                                    // Keep serving while the partner completes its last probe.
+                                    if mode != Mode::Check && !progress.moved {
+                                        return Err("unconfirmed endpoint change".into());
+                                    }
                                     println!("[WAN] RECONNECTED");
                                     finishing = true;
                                 }
@@ -436,10 +529,17 @@ async fn connected(
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     use std::io::BufRead;
-    let local = match args.as_slice() {
+    let usage = "wan-link-check auto|loopback [--move|--follow]";
+    let mode = match args.as_slice() {
+        [_] => Mode::Check,
+        [_, flag] if flag == "--move" => Mode::Move,
+        [_, flag] if flag == "--follow" => Mode::Follow,
+        _ => return Err(usage.into()),
+    };
+    let local = match &args[..1] {
         [mode] if mode == "auto" => false,
         [mode] if mode == "loopback" => true,
-        _ => return Err("wan-link-check auto|loopback".into()),
+        _ => return Err(usage.into()),
     };
     let mut stop = crate::node_shutdown::Signals::install()?;
     let test = async {
@@ -466,7 +566,7 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
         };
         tokio::select! {
             result = input => result,
-            result = supervise(&key, 0, local, rx, Mode::Check) => result
+            result = supervise(&key, 0, local, rx, mode) => result
         }
     };
     tokio::select! {
@@ -535,7 +635,7 @@ mod tests {
 
     #[test]
     fn retries_saturate_without_spinning() {
-        let mut p = Progress::default();
+        let mut p = Progress::new(Mode::Check);
         for delay in [2, 4, 8, 16, 32, 60, 60] {
             assert_eq!(p.retry(), Duration::from_secs(delay));
         }
@@ -576,8 +676,25 @@ mod tests {
 
     #[tokio::test]
     async fn two_supervisors_reauthenticate_over_quic_after_disconnect() {
-        let a = Keypair::generate_ed25519();
-        let b = Keypair::generate_ed25519();
+        exercise(Mode::Check, Mode::Check).await;
+    }
+
+    #[tokio::test]
+    async fn former_listener_can_move_without_a_second_contact_exchange() {
+        exercise(Mode::Move, Mode::Follow).await;
+    }
+
+    #[tokio::test]
+    async fn former_dialer_can_move_without_a_second_contact_exchange() {
+        exercise(Mode::Follow, Mode::Move).await;
+    }
+
+    async fn exercise(first: Mode, second: Mode) {
+        let mut a = Keypair::generate_ed25519();
+        let mut b = Keypair::generate_ed25519();
+        if a.public().to_peer_id() > b.public().to_peer_id() {
+            std::mem::swap(&mut a, &mut b);
+        }
         let left = Candidate::reserve(0, true).await.unwrap();
         let right = Candidate::reserve(0, true).await.unwrap();
         let pa = destination(a.public().to_peer_id(), left.bind);
@@ -588,8 +705,8 @@ mod tests {
         drop((left, right));
         timeout(Duration::from_secs(25), async {
             tokio::try_join!(
-                supervise(&a, aport, true, a_rx, Mode::Check),
-                supervise(&b, bport, true, b_rx, Mode::Check),
+                supervise(&a, aport, true, a_rx, first),
+                supervise(&b, bport, true, b_rx, second),
             )
         })
         .await
