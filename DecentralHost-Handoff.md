@@ -2,6 +2,7 @@
 
 Обновлено 26 декабря 2026 года. Рабочая ветка: `fix/review-followups`, создана от
 `feat/multi-replica-foundation` (`b96561e3a19123ad651513c5544f2c52b14a9965`).
+Проверенный код до коммита этого файла: `570390a54773c9ee7fe8a55b0c215331cea8843f`.
 
 ## Текущее состояние
 
@@ -30,14 +31,27 @@
 
 ## Проверки
 
-- Были запущены целевые тесты `runtime::tests` на Windows — 6/6 прошли.
-- Был выполнен `cargo check --locked --all-targets` на Windows — проходит без
+- Windows, `cargo check --locked --all-targets` — успешно, 0 предупреждений.
+- Windows, `cargo check --locked --all-targets --features demo-quic` — успешно, 0
   предупреждений.
-- Полный прогон в ограниченной Windows-песочнице упирается в отсутствие доверенного
-  private-test-base и ACL-доступ; это ограничение среды, а не логические assert-ошибки.
-  Для полного прогона нужен `DH_TEST_PRIVATE_ROOT`, подготовленный по политике проекта.
+- `cargo fmt --all -- --check` и
+  `cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check` — успешно.
+- `node --check` для всех пяти `desktop/ui/*.js` — успешно.
+- Windows, `cargo test --locked --all-targets --no-fail-fast` — 551 passed, 187 failed,
+  41 ignored. Все 187 сообщений о падении относятся к среде: 184 — недоступная доверенная
+  private-test-base, 2 — отказ доступа при создании временного demo-key пути, 1 — отказ
+  ACL-теста. Логических assert-ошибок в этом прогоне не зафиксировано. Интеграционные
+  наборы ABCI, CLI и relay-lab прошли полностью. После объединения библиотеки общее число
+  учтённых тестов уменьшилось с 823 до 779 за счёт устранения 87 дублирующих тестов,
+  которые раньше собирались в обоих бинарниках.
+- Windows, целевые тесты `runtime::tests` — 6/6 прошли.
+- Windows, `cargo test --locked --features demo-quic-fixture --lib p2p::demo_reprovide` —
+  19 passed, 11 failed; все 11 падений связаны с той же private-test-base/ACL средой.
+- Для полного зелёного прогона нужен `DH_TEST_PRIVATE_ROOT`, подготовленный по политике
+  проекта; в этой песочнице ни один из стандартных кандидатов политику не прошёл.
 - Публичный Windows CI до этой ветки падал на шаге core tests; точную причину нельзя
-  получить без авторизованного доступа к логам GitHub Actions.
+  получить без авторизованного доступа к логам GitHub Actions. Следующий прогон CI
+  после push должен показать конкретный Windows-сбой или подтвердить его отсутствие.
 
 ## Что осталось вне этой ветки
 
