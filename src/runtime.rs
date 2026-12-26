@@ -4,6 +4,16 @@ struct SandboxState {
     limits: StoreLimits,
 }
 
+// The demo ABI uses one exported memory and one exported handler.  Keep all
+// StoreLimits dimensions bounded: `memory_size` and `table_elements` apply per
+// object, and Wasmtime otherwise leaves table elements unlimited. A tiny
+// module can declare a huge table without executing any instructions, so fuel
+// alone cannot prevent a host allocation during instantiation.
+const SANDBOX_MAX_INSTANCES: usize = 1;
+const SANDBOX_MAX_MEMORIES: usize = 1;
+const SANDBOX_MAX_TABLES: usize = 1;
+const SANDBOX_MAX_TABLE_ELEMENTS: usize = 65_536;
+
 pub fn build_demo_wasm_app() -> Vec<u8> {
     const PREFIX: &str = "DecentralHost Wasm Microservice (Sandbox OK) | Route: ";
     let wat = format!(
@@ -78,7 +88,10 @@ fn execute_with_engine(
         .ok_or_else(|| "Invalid WASM memory quota".to_string())?;
     let limits = StoreLimitsBuilder::new()
         .memory_size(max_bytes)
-        .instances(4)
+        .instances(SANDBOX_MAX_INSTANCES)
+        .memories(SANDBOX_MAX_MEMORIES)
+        .tables(SANDBOX_MAX_TABLES)
+        .table_elements(SANDBOX_MAX_TABLE_ELEMENTS)
         .build();
 
     let mut store = Store::new(&engine, SandboxState { limits });
@@ -176,6 +189,40 @@ mod tests {
         .unwrap();
         let error = execute_workload_in_sandbox(&wasm, "/", 1).unwrap_err();
         assert!(error.contains("outside guest memory"), "{error}");
+    }
+
+    #[test]
+    fn sandbox_rejects_oversized_declared_table_before_execution() {
+        let wasm = wat::parse_str(&format!(
+            r#"(module
+            (memory (export "memory") 1)
+            (table {} funcref)
+            (func (export "handle_http") (param i32) (result i64) i64.const 0))"#,
+            SANDBOX_MAX_TABLE_ELEMENTS + 1
+        ))
+        .unwrap();
+        let error = execute_workload_in_sandbox(&wasm, "/", 1).unwrap_err();
+        assert!(
+            error.contains("resource") || error.contains("table"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sandbox_rejects_more_than_one_table() {
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1)
+            (table 1 funcref)
+            (table 1 funcref)
+            (func (export "handle_http") (param i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        let error = execute_workload_in_sandbox(&wasm, "/", 1).unwrap_err();
+        assert!(
+            error.contains("resource") || error.contains("table"),
+            "{error}"
+        );
     }
 
     #[test]
