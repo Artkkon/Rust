@@ -81,6 +81,7 @@ pub(super) struct Listener {
 }
 
 impl Listener {
+    #[cfg(test)]
     pub(super) async fn bind(key: &Keypair, port: u16) -> io::Result<Self> {
         Self::bind_at(key, port, Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).await
     }
@@ -127,6 +128,7 @@ impl Listener {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn dial(key: &Keypair, port: u16, expected: PeerId) -> io::Result<Connection> {
     dial_at(key, Ipv4Addr::LOCALHOST, port, expected).await
 }
@@ -259,6 +261,7 @@ impl Connection {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn transfer<F>(
     key: &Keypair,
     port: u16,

@@ -13,6 +13,7 @@ mod archive;
 #[path = "freshness_store.rs"]
 mod store;
 #[cfg(test)]
+#[allow(unused_imports)] // required when this file is path-included by tests/abci_state.rs
 pub(super) use store::Observer;
 
 type Id = [u8; 32];

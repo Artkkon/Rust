@@ -53,6 +53,7 @@ fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8])
 
 /// Both owner-derived keys must correspond to the verified snapshots.
 /// A proposal is not an activation or evidence of replica readiness.
+#[allow(dead_code)] // laboratory issuance path, exercised by owner tests and future activation
 pub(super) fn issue(old: &VerifiedMembership, next: &VerifiedMembership, next_bytes: &[u8],
     old_key: &SigningKey, next_key: &SigningKey) -> Result<Vec<u8>, &'static str>
 {
@@ -152,6 +153,7 @@ pub(super) fn load(root: &Path, genesis: &VerifiedMembership,
 /// from winning the same filename. A returned error may follow publication:
 /// reconcile the independently trusted pin offline; never blindly retry with
 /// a pin computed from the directory. This is not atomic pin advancement.
+#[allow(dead_code)] // local journal writer is not connected to a production admission path
 pub(super) fn append(root: &Path, genesis: &VerifiedMembership, expected: &[u8;32],
     package: &[u8]) -> Result<VerifiedMembership, &'static str>
 {

@@ -69,10 +69,12 @@ pub(super) fn open_regular(path: &Path, private: bool) -> Result<File, &'static 
     Ok(file)
 }
 
+#[cfg(all(not(windows), any(test, not(target_os = "linux"))))]
 fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
+#[cfg(all(not(windows), any(test, not(target_os = "linux"))))]
 fn directory_handle(path: &Path, write_acl: bool) -> Result<File, &'static str> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -140,6 +142,7 @@ pub(super) fn check_private_parent(path: &Path) -> Result<File, &'static str> {
     Ok(parent)
 }
 
+#[cfg(all(not(windows), any(test, not(target_os = "linux"))))]
 fn protect_new_directory(path: &Path) -> Result<(), &'static str> {
     let file = directory_handle(path, true)?;
     #[cfg(unix)]

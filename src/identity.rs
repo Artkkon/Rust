@@ -148,6 +148,7 @@ fn read_key_handle(file: &std::fs::File, path: &Path) -> Result<SigningKey, Box<
     Ok(SigningKey::from_bytes(&key_bytes))
 }
 
+#[cfg(any(not(windows), test))]
 fn persist_new_key(path: &Path, signing_key: &SigningKey) -> Result<(), &'static str> {
     let bytes = Zeroizing::new(signing_key.to_bytes());
     // File contents are flushed before no-clobber publication. Linux also

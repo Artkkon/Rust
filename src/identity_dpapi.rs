@@ -55,7 +55,7 @@ pub(super) fn open(instance: &str, record: &[u8]) -> Result<SigningKey, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
+    
 
     #[test]
     fn user_scoped_record_round_trips_and_is_bound_to_instance() {

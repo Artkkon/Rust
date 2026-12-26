@@ -513,6 +513,7 @@ impl ReplicationAuthorizationSigner {
 
     /// Prepare a membership-only transition with both owner-derived keys.
     /// The caller must establish the current pinned roster and approve the next.
+    #[allow(dead_code)] // owner-side lab helper retained for the tested transition primitive
     pub(super) fn prepare_replica_transition(
         &self,
         old: &crate::replica_membership::VerifiedMembership,
@@ -899,7 +900,7 @@ mod tests {
 
     #[test]
     fn root_authorizes_random_device_key_without_exposing_root_private_key() {
-        use rand::rngs::OsRng;
+        
         let (phrase, passphrase, tenant_id) = vector_recovery();
         let bundle =
             TenantRecoveryBundleV2::create_with_tenant_id(&phrase, &passphrase, 0, tenant_id)

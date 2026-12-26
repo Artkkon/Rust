@@ -2,6 +2,7 @@
 //! linearizes a write or a fence at a given position. The caller must supply
 //! an independently trusted current head and the scoped authority key.
 //! This is NOT a distributed consensus protocol or a database adapter.
+#![allow(dead_code)] // wired only into unit tests until the fenced transaction path exists
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -154,7 +155,7 @@ pub(super) fn apply(root: &Path, genesis: Head, expected: &[u8;32],
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer,SigningKey};
-    use rand::rngs::OsRng;
+    
 
     fn event(head: Head, kind: u8, epoch: u64, sequence: u64, writer: [u8;32],
         evidence: [u8;32], payload: &[u8], signer: &SigningKey) -> Vec<u8> {

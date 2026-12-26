@@ -1,3 +1,5 @@
+#![allow(unreachable_code)] // known false positive from libp2p's NetworkBehaviour derive
+
 use crate::demo_keys::DemoWorkloadKey;
 use crate::economy::{HostOffer, ProtocolEconomicPolicy};
 use crate::host_offer_store::HostOfferStore;
@@ -90,6 +92,7 @@ pub enum HostRpcResponse {
     Rejected(String),
 }
 
+#[allow(unreachable_code)] // known false positive from libp2p's NetworkBehaviour derive
 #[derive(NetworkBehaviour)]
 pub struct HostingBehaviour {
     pub kademlia: kad::Behaviour<MemoryStore>,
@@ -347,20 +350,7 @@ fn is_reserved_management_path(path: &str) -> bool {
     matches!(path, "/dashboard" | "/api/update-policy" | "/api/deploy")
 }
 
-fn peer_can_host_workload(
-    workload: &SealedWorkload,
-    peer: &PeerId,
-    host_policy: tee::TeePolicy,
-    admitted_peers: &HashSet<PeerId>,
-    attested_peers: &HashSet<PeerId>,
-) -> bool {
-    if workload.privacy_profile.requires_hardware_attestation() {
-        attested_peers.contains(peer)
-    } else {
-        host_policy == tee::TeePolicy::Disabled || admitted_peers.contains(peer)
-    }
-}
-
+#[cfg(test)]
 fn peer_attestation_priority(
     workload: &SealedWorkload,
     peer: &PeerId,

@@ -137,7 +137,7 @@ pub(super) fn load(root: &Path, instance: &str, intent: &Intent) -> Result<Signi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
+    
     fn mode() -> Mode {
         #[cfg(windows)]
         { Mode::Dpapi }

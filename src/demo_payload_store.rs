@@ -359,7 +359,7 @@ mod tests {
         use crate::demo_payload_auth::{PendingRequest, Scope};
         use ed25519_dalek::{Signer, SigningKey};
         use libp2p::{identity::Keypair, PeerId};
-        use rand::rngs::OsRng;
+        
         let key = SigningKey::generate(&mut rand_crypto::rng());
         let scope = Scope {
             operation,

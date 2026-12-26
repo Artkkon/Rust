@@ -1,5 +1,7 @@
 //! Explicit, temporary recovery of one operator-approved legacy demo snapshot.
 //! No directory enumeration, demo key, write RPC, placement or execution.
+#![allow(unreachable_code)] // known false positive from libp2p's NetworkBehaviour derive
+
 use super::{workload_dht_record_key, BootstrapRetry, HostRpcRequest, HostRpcResponse, HostingRpc};
 use crate::{
     host_offer_store::{node_state_directory, HostOfferStore},
@@ -301,6 +303,7 @@ impl Snapshot {
     }
 }
 
+#[allow(unreachable_code)] // known false positive from libp2p's NetworkBehaviour derive
 #[derive(NetworkBehaviour)]
 struct Recovery {
     peers: AllowList<AllowedPeers>,

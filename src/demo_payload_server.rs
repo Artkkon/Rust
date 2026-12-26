@@ -122,7 +122,7 @@ mod tests {
     use crate::dhdr_format::{HEADER_LEN, MAGIC};
     use ed25519_dalek::{Signer, SigningKey};
     use libp2p::identity::Keypair;
-    use rand::rngs::OsRng;
+    
     use std::path::PathBuf;
 
     pub(super) fn fixture() -> (crate::owner_file_access::PrivateTestDir, PathBuf, Vec<u8>, Scope, SigningKey) {

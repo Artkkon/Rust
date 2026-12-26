@@ -296,6 +296,7 @@ impl VoteStore{
     /// The caller must establish independently current authority and protected
     /// identity custody. A signed vote is not returned before exclusive
     /// publication and readback. A repeat can only recover the same bytes.
+    #[allow(dead_code)] // exercised by repair-lab tests; live network integration is still pending
     pub(super) fn cast_live(&self,live:&LiveBallot<'_>,key:&Keypair)->Result<Vec<u8>,&'static str>{
         self.cast_at(live,key,crate::replica_lab::clock)
     }

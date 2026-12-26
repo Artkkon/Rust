@@ -244,7 +244,7 @@ pub(super) fn run(roster_path: &Path, roster_pin: &[u8;32], requests_path: &Path
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
+    
 
     fn pin(bytes: &[u8]) -> [u8;32] { *blake3::hash(bytes).as_bytes() }
 

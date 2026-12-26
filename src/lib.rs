@@ -4,6 +4,7 @@
 //! the modules here compiles and tests each implementation once instead of
 //! producing separate copies for `rust` and `dh-owner`.
 
+#[allow(dead_code)] // includes test-only recovery-lab helpers not yet wired into a product path
 pub mod consensus;
 pub mod privacy_profile;
 pub mod dashboard;
@@ -43,6 +44,7 @@ pub mod replica_fetch_session;
 pub mod replica_fetch_server;
 pub mod replica_lab_node;
 #[cfg(all(test, any(windows, target_os = "linux")))]
+#[allow(dead_code)]
 #[path = "dhrp_physical/host.rs"]
 pub mod dhrp_physical_host;
 #[cfg(any(windows, target_os = "linux"))]
@@ -100,6 +102,7 @@ pub mod owner_rotation_inventory;
 pub mod owner_rotation_decision;
 pub mod replica_batch;
 #[cfg(all(test, any(windows, target_os = "linux")))]
+#[allow(dead_code)]
 #[path = "dhrp_physical/owner.rs"]
 pub mod dhrp_physical_owner;
 pub mod owner_readiness_quorum;

@@ -149,6 +149,7 @@ fn execute_with_engine(
 mod worker_lab;
 
 #[cfg(test)]
+#[allow(dead_code)] // fixed-outcome laboratory helpers; not a production control plane
 mod execution_permission_lab;
 
 #[cfg(test)]
