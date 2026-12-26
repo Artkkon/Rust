@@ -9,14 +9,18 @@ const { randomBytes } = require('node:crypto')
 const exe = path.resolve(process.env.DH_TEST_BIN || path.join(__dirname, '..', 'target',
   'debug', process.platform === 'win32' ? 'rust.exe' : 'rust'))
 
-async function pair({ invalidTime = false, circuit = false, wrongIssuer = false, directFirst = false } = {}) {
+async function pair({ invalidTime = false, circuit = false, wrongIssuer = false, directFirst = false, native = false, unsolicited = false } = {}) {
   let relay, relayResult, sink
 
   const workload = randomBytes(32).toString('hex')
   const children = []
   async function endpoint(role, ...args) {
-    const child = spawn(process.execPath, [path.join(__dirname, 'demo_quic_pair.cjs'),
-      exe, '127.0.0.1', 'loopback', workload, role, ...args, circuit || directFirst ? '--allow-relay' : '--check-replay'],
+    const argv = native
+      ? ['demo-quic-session', 'loopback', workload, role, ...args]
+      : [path.join(__dirname, 'demo_quic_pair.cjs'), exe, '127.0.0.1', 'loopback', workload, role, ...args]
+    if (circuit || directFirst) argv.push('--allow-relay')
+    else if (!native) argv.push('--check-replay')
+    const child = spawn(native ? exe : process.execPath, argv,
       { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
     children.push(child)
     const result = new Promise((resolve, reject) => {
@@ -24,7 +28,9 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
       child.once('close', resolve)
     })
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
-    const first = await lines.next()
+    // The local Linux identity backend can print a diagnostic before PAIR.
+    let first = await lines.next()
+    while (!first.done && !first.value.startsWith('PAIR ')) first = await lines.next()
     assert.ok(first.value?.startsWith('PAIR '), 'missing fixture, check DH_TEST_BIN')
     const record = JSON.parse(first.value.slice(5))
     assert.ok(record.role === role && record.address.startsWith('/ip4/127.0.0.1/udp/'))
@@ -34,7 +40,7 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
     const client = await endpoint('client')
     const host = await endpoint('publisher', client.record.peer)
     let via
-    if (directFirst) {
+    if (directFirst || unsolicited) {
       // A valid but unreachable relay pin must not be used on a healthy direct path.
       sink = require('node:dgram').createSocket('udp4')
       await new Promise(resolve => sink.bind(0, '127.0.0.1', resolve))
@@ -71,7 +77,7 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         const { publicKey } = require('node:crypto').generateKeyPairSync('ed25519')
         approved.issuer = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex')
       }
-      if (directFirst) approved.relay = via
+      if (directFirst || unsolicited) approved.relay = via
       if (circuit) {
         approved.relay = via
         approved.address = '/ip4/127.0.0.1/udp/' + sink.address().port + '/quic-v1'
@@ -79,9 +85,9 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
       local.child.stdin.end(JSON.stringify(approved) + '\n')
       const events = []
       for await (const line of local.lines) events.push(line)
-      assert.equal(await local.result, invalidTime || wrongIssuer ? 1 : 0, events.join(' / '))
+      assert.equal(await local.result, invalidTime || wrongIssuer || unsolicited ? 1 : 0, events.join(' / '))
       assert.ok(events.includes('CLEAN'))
-      if (invalidTime) {
+      if (invalidTime || unsolicited) {
         assert.ok(!events.some(line => line.includes('READY') || line.startsWith('DH_EXIT')))
       } else if (wrongIssuer) {
         assert.ok(events.includes('[DEMO QUIC] RELAY AUTHENTICATED'))
@@ -91,11 +97,16 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         assert.ok(events.includes('DH_EXIT 0') && events.includes('[DEMO QUIC] DIRECT AUTHENTICATED'))
         assert.ok(!events.some(line => line.includes('RELAY')))
       } else if (circuit) {
-        assert.ok(events.includes('DH_EXIT 0'))
+        if (!native) assert.ok(events.includes('DH_EXIT 0'))
+        if (local === client) assert.ok(events.includes('[DEMO QUIC] SIGNED REFERENCE VERIFIED'))
         assert.ok(events.includes('[DEMO QUIC] DIRECT TIMEOUT'))
         assert.ok(events.includes('[DEMO QUIC] RELAY AUTHENTICATED'))
         assert.ok(events.includes(local === host
           ? '[DEMO QUIC] RELAY ACK RECEIVED' : '[DEMO QUIC] RELAY VERIFIED encrypted snapshot'))
+      } else if (native) {
+        assert.ok(events.includes('[DEMO QUIC] DIRECT AUTHENTICATED'))
+        assert.ok(events.includes(local === host
+          ? '[DEMO QUIC] DIRECT ACK RECEIVED' : '[DEMO QUIC] DIRECT VERIFIED encrypted snapshot'))
       } else {
         assert.ok(events.includes('DH_EXIT 0') && events.includes('REPLAY_EXIT 1'))
         assert.ok(events.includes(local === host
@@ -122,3 +133,6 @@ test('elapsed rendezvous window stops both sides before dialing', () => pair({ i
 test('direct timeout falls back to one approved signed circuit', () => pair({ circuit: true }))
 test('a configured relay stays unused on direct success', () => pair({ directFirst: true }))
 test('relay cannot authorize a different publisher', () => pair({ circuit: true, wrongIssuer: true }))
+test('native direct exchange', () => pair({ native: true }))
+test('native endpoints fall back through a pinned relay', () => pair({ native: true, circuit: true }))
+test('native rejects unsolicited relay before dialing', () => pair({ native: true, unsolicited: true }))

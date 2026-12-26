@@ -1,7 +1,7 @@
 //! An opt-in, single-circuit relay for a specific ordered pair.
 //! No hosting or snapshot protocol, directory or persistent node identity.
 use super::{
-    path::{self, Pin},
+    path::{self, quic_addr, Pin},
     Error,
 };
 use futures::StreamExt;
@@ -14,12 +14,7 @@ use libp2p::{
     swarm::{dial_opts::DialOpts, NetworkBehaviour, SwarmEvent},
     Multiaddr, PeerId, SwarmBuilder,
 };
-use std::{
-    ffi::OsString,
-    io::Write,
-    net::{Ipv4Addr, SocketAddrV4},
-    time::Duration,
-};
+use std::{ffi::OsString, io::Write, net::Ipv4Addr, time::Duration};
 
 #[derive(NetworkBehaviour)]
 struct Hub {
@@ -74,13 +69,6 @@ impl Hub {
             ready: path::readiness(rr::ProtocolSupport::Inbound),
         }
     }
-}
-
-fn quic_addr(addr: SocketAddrV4) -> Multiaddr {
-    Multiaddr::empty()
-        .with(Protocol::Ip4(*addr.ip()))
-        .with(Protocol::Udp(addr.port()))
-        .with(Protocol::QuicV1)
 }
 
 pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
@@ -247,6 +235,7 @@ async fn serve(local: bool, host: Pin, client: Pin) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddrV4;
     #[test]
     fn one_use_per_role_and_endpoint() {
         let id = Keypair::generate_ed25519().public().to_peer_id();

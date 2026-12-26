@@ -14,19 +14,27 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = "demo-quic-fixture host|client <port> or demo-quic-fixture publisher <port> --client <peer> --workload <id-hex>";
 
-enum Role {
+pub(super) enum Role {
     Host,
     Client,
     Publisher { client: PeerId, workload: String },
 }
 
-struct Prepared {
-    tmp: tempfile::TempDir,
-    peer: PeerId,
-    publisher: Option<String>,
+pub(super) struct Prepared {
+    pub(super) tmp: tempfile::TempDir,
+    pub(super) peer: PeerId,
+    pub(super) publisher: Option<String>,
 }
 
-fn prepare(role: Role, instance: &str) -> Result<Prepared, Error> {
+pub(super) fn state_directory(root: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    let state = root.join("DecentralHost").join("node-state");
+    #[cfg(target_os = "linux")]
+    let state = root.join("decentralhost").join("node");
+    state
+}
+
+pub(super) fn prepare(role: Role, instance: &str) -> Result<Prepared, Error> {
     let port: u16 = instance.parse().map_err(|_| USAGE)?;
     if port < 1024 || port.to_string() != instance {
         return Err(USAGE.into());
@@ -55,10 +63,7 @@ fn prepare(role: Role, instance: &str) -> Result<Prepared, Error> {
     };
     let root = tmp.path().join("lab");
     init_private_directory(&root)?;
-    #[cfg(windows)]
-    let state = root.join("DecentralHost").join("node-state");
-    #[cfg(target_os = "linux")]
-    let state = root.join("decentralhost").join("node");
+    let state = state_directory(&root);
     let identity =
         NodeIdentity::load_or_generate_in_state_directory(instance, &root.join("unused"), &state)?;
     let peer = identity.to_libp2p_keypair()?.public().to_peer_id();

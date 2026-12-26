@@ -290,6 +290,21 @@ For direct invocation, keep the same bind and peer arguments as v1. Replace `--p
 
 The two protocol versions do not negotiate a downgrade. The v2 read grants no tenant, placement, execution, billing, or storage authority. Normal resource and TEE checks still apply. The experiment is for stateless Standard demo data only. The synthetic grant issuer and host share a machine in the lab. Production issuer enrollment, revocation, automatic peer rendezvous and DHON discovery remain separate work.
 
+### Native signed session
+
+For a single disposable exchange, each machine only needs the `rust` binary built with `--features demo-quic-fixture`. The client and publisher run the same signed v2 code as the earlier driver. A trusted coordinator still approves the addresses, identities and issuer. Do not copy trust settings from unauthenticated network messages. This mode creates only synthetic input and temporary identities. It never uses an operator-supplied state directory.
+
+```text
+rust demo-quic-session auto <workload-hex> client --allow-relay
+rust demo-quic-session auto <workload-hex> publisher <approved-client-peer> --allow-relay
+rust demo-quic-relay auto <publisher-pin> <client-pin>
+```
+
+- Generate one fresh nonzero 32-byte workload ID as lowercase hex. Read the client's `PAIR` record locally. Start the publisher with the approved client PeerId and the same workload ID. Read the publisher's `PAIR` record. Keep all other diagnostics local.
+- Follow the [relay pin and approval procedure](#signed-quic-fallback) below. Only the two public peer addresses and their PeerIds go to the relay. The grant remains with the publisher. Write a single newline-terminated JSON record to each endpoint on its trusted stdin, without the `PAIR ` prefix. Include the other endpoint's fields plus the approved `relay` multiaddress. A common `startAtMs` is optional. The approval limit is 512 bytes, with a 90-second total wait including scheduling and revalidation. Endpoints print `CLEAN` after removing their temporary directories. Check both exit codes as well as the route and application events.
+- For direct only, omit both `--allow-relay` flags, the relay process and the `relay` field. Use `loopback` instead of `auto` on all participants to keep traffic local. The native session does not repeat a spent grant. For an explicit restart/replay check use the Node.js driver.
+- This is an opt-in CLI session. It does not expose a background service, register trusted publishers, select arbitrary peers or modify the Desktop host configuration.
+
 ### Signed QUIC fallback
 
 On Windows or Linux, version 2 can opt into one pinned Circuit Relay v2 path. The default stays direct. The manual pin protocol does not support this option. Use a separate approved relay process. All three applications need the same revision. The relay uses `demo-quic`. For the two synthetic endpoints use `demo-quic-fixture`.

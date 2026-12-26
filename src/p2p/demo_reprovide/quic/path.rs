@@ -15,7 +15,18 @@ use libp2p::{
     },
     yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, Transport,
 };
-use std::{fmt, net::Ipv4Addr, time::Duration};
+use std::{
+    fmt,
+    net::{Ipv4Addr, SocketAddrV4},
+    time::Duration,
+};
+
+pub(super) fn quic_addr(addr: SocketAddrV4) -> Multiaddr {
+    Multiaddr::empty()
+        .with(Protocol::Ip4(*addr.ip()))
+        .with(Protocol::Udp(addr.port()))
+        .with(Protocol::QuicV1)
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Pin {

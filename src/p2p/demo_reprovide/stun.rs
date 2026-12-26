@@ -108,24 +108,38 @@ async fn reserve(bind: Ipv4Addr) -> Result<(), Error> {
     );
     std::io::stdout().flush()?;
     // A detached reader cannot keep the CLI alive past the reservation limit.
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut b = [0];
         let _ = tx.send(std::io::stdin().read_exact(&mut b).is_ok() && b == [b'R']);
     });
+    hold(&socket, first, async {
+        if !rx.await? {
+            return Err("candidate cancelled".into());
+        }
+        Ok(())
+    })
+    .await
+}
+
+// Refresh the mapping until the trusted coordinator releases it. Always
+// verify again at handoff, even if the approval arrived immediately.
+pub(super) async fn hold<T>(
+    socket: &UdpSocket,
+    first: SocketAddrV4,
+    until: impl std::future::Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::pin!(until);
     loop {
-        let release = tokio::select! {
-            result = &mut rx => {
-                if !result? {return Err("candidate cancelled".into());}
-                true
-            },
-            _ = tokio::time::sleep(Duration::from_secs(10)) => false,
+        let ready = tokio::select! {
+            result = &mut until => Some(result?),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => None,
         };
-        if probe(&socket).await? != first {
+        if probe(socket).await? != first {
             return Err("STUN mapping changed".into());
         }
-        if release {
-            return Ok(());
+        if let Some(value) = ready {
+            return Ok(value);
         }
     }
 }

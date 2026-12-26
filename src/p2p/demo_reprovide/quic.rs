@@ -2,6 +2,8 @@
 //! No DHT, hosting RPC, payment or execution.
 pub(crate) mod hub;
 mod path;
+#[cfg(feature = "demo-quic-fixture")]
+pub(crate) mod session;
 use super::grant::{self, Grant, Policy};
 use super::{
     identity_backup, literal_peer, node_state_directory, Error, NodeIdentity, Reference,
@@ -489,34 +491,74 @@ async fn exchange(
     }
 }
 
+enum Source<'a> {
+    Manual(&'a Path),
+    Signed {
+        workload: &'a str,
+        issuer: &'a str,
+        grant: Option<&'a Path>,
+    },
+}
+
 pub(crate) async fn run(args: &[String]) -> Result<(), Error> {
     let route = Route::parse(args)?;
     let root = node_state_directory()?;
-    let dir = root.join(format!("node-{}", args[0]));
-    let manual;
-    let access = if args[9] == "--pin" {
-        manual = Reference::read(Path::new(&args[10]))?;
-        Access::Manual(&manual)
+    let source = if args[9] == "--pin" {
+        Source::Manual(Path::new(&args[10]))
     } else {
-        let (host, client) = if route.serving {
-            (route.local_peer, route.remote_peer)
-        } else {
-            (route.remote_peer, route.local_peer)
-        };
-        let policy = Policy::new(host, client, &args[10], &args[12])?;
-        if route.serving {
-            let grant = policy.read(Path::new(&args[14]), grant::now()?)?;
-            Access::Publisher { grant, dir }
-        } else {
-            Access::Client {
-                policy: Box::new(policy),
-                dir,
-                accepted: None,
+        Source::Signed {
+            workload: &args[10],
+            issuer: &args[12],
+            grant: route.serving.then(|| Path::new(&args[14])),
+        }
+    };
+    run_in(route, &args[0], &root, Path::new("."), source).await
+}
+
+async fn run_in(
+    route: Route,
+    instance: &str,
+    root: &Path,
+    base: &Path,
+    source: Source<'_>,
+) -> Result<(), Error> {
+    let dir = root.join(format!("node-{instance}"));
+    let manual;
+    let access = match source {
+        Source::Manual(path) => {
+            manual = Reference::read(path)?;
+            Access::Manual(&manual)
+        }
+        Source::Signed {
+            workload,
+            issuer,
+            grant,
+        } => {
+            let (host, client) = if route.serving {
+                (route.local_peer, route.remote_peer)
+            } else {
+                (route.remote_peer, route.local_peer)
+            };
+            let policy = Policy::new(host, client, workload, issuer)?;
+            if let Some(via) = &route.via {
+                if hex::encode(grant::peer_key(via.peer)?.to_bytes()) == issuer {
+                    return Err("publisher and relay must be distinct".into());
+                }
+            }
+            if route.serving {
+                let grant = policy.read(grant.ok_or("missing host grant")?, grant::now()?)?;
+                Access::Publisher { grant, dir }
+            } else {
+                Access::Client {
+                    policy: Box::new(policy),
+                    dir,
+                    accepted: None,
+                }
             }
         }
     };
     let identity = NodeIdentity {
-        signing_key: identity_backup::existing(&root, &args[0])?,
+        signing_key: identity_backup::existing(root, instance)?,
     };
     let key = identity.to_libp2p_keypair()?;
     if key.public().to_peer_id() != route.local_peer {
@@ -525,7 +567,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Error> {
     let snapshot = if route.serving {
         let reference = access.reference()?;
         let s = Snapshot::load(
-            Path::new("."),
+            base,
             &reference.slot,
             reference.digest,
             Some(reference.discovery),
@@ -541,7 +583,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Error> {
         result=tokio::time::timeout(Duration::from_secs(45),exchange(key,&route,access,snapshot.as_ref()))=>{
             result.map_err(|_|"demo exchange timed out")??
         }
-        _=shutdown.wait()=>return Err("interrupted direct demo".into()),
+        _=shutdown.wait()=>return Err("interrupted demo exchange".into()),
     };
     if route.serving {
         println!("[DEMO QUIC] {transport} ACK RECEIVED");
