@@ -117,7 +117,25 @@ async fn serve(local: bool, host: Pin, client: Pin) -> Result<(), Error> {
     {
         return Err("relay endpoint collision".into());
     }
-    let key = Keypair::generate_ed25519();
+    serve_on(
+        local,
+        host,
+        client,
+        Keypair::generate_ed25519(),
+        listen,
+        public,
+    )
+    .await
+}
+
+pub(super) async fn serve_on(
+    local: bool,
+    host: Pin,
+    client: Pin,
+    key: Keypair,
+    listen: Multiaddr,
+    public: Multiaddr,
+) -> Result<(), Error> {
     let me = key.public().to_peer_id();
     let mut swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()

@@ -28,7 +28,7 @@ pub(super) fn quic_addr(addr: SocketAddrV4) -> Multiaddr {
         .with(Protocol::QuicV1)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Pin {
     pub peer: PeerId,
     pub addr: Multiaddr,
@@ -87,7 +87,7 @@ impl std::error::Error for DirectError {
         Some(&self.0)
     }
 }
-fn timed_out(route: &Route, error: &DialError) -> bool {
+pub(super) fn timed_out(route: &Route, error: &DialError) -> bool {
     let DialError::Transport(failures) = error else {
         return false;
     };
@@ -124,24 +124,35 @@ pub(super) fn readiness(support: rr::ProtocolSupport) -> Ready {
 }
 
 #[derive(NetworkBehaviour)]
-pub(super) struct Endpoint {
+pub(super) struct Endpoint<B: NetworkBehaviour> {
     allowed: Allow<AllowedPeers>,
     relay: Toggle<relay::client::Behaviour>,
     ready: Toggle<Ready>,
-    pub rpc: rr::cbor::Behaviour<Request, Reply>,
+    pub rpc: B,
 }
-pub(super) fn build(
+pub(super) enum Channel {
+    Snapshot,
+    Control,
+}
+
+pub(super) fn build<B: NetworkBehaviour + Send>(
     key: &Keypair,
     route: &Route,
-    rpc: rr::cbor::Behaviour<Request, Reply>,
-) -> Result<Swarm<Endpoint>, Error> {
+    rpc: B,
+    channel: Channel,
+) -> Result<Swarm<Endpoint<B>>, Error> {
+    let control = matches!(channel, Channel::Control);
     let mut allowed = Allow::default();
     allowed.allow_peer(route.remote_peer);
     let enabled = route.via.is_some();
     let swarm = SwarmBuilder::with_existing_identity(key.clone())
         .with_tokio()
         .with_other_transport(|key| {
-            quic::tokio::Transport::new(quic::Config::new(key)).map_err(DirectError)
+            let mut cfg = quic::Config::new(key);
+            if control {
+                cfg.handshake_timeout = Duration::from_secs(8);
+            }
+            quic::tokio::Transport::new(cfg).map_err(DirectError)
         })?
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|_, relay| Endpoint {
@@ -152,13 +163,25 @@ pub(super) fn build(
                 .into(),
             rpc,
         })?
-        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
-        .build();
-    Ok(swarm)
+        .with_swarm_config(|c| {
+            if control {
+                c.with_idle_connection_timeout(Duration::from_secs(16))
+                    .with_max_negotiating_inbound_streams(2)
+            } else {
+                c.with_idle_connection_timeout(Duration::from_secs(30))
+            }
+        });
+    Ok(if control {
+        swarm
+            .with_connection_timeout(Duration::from_secs(9))
+            .build()
+    } else {
+        swarm.build()
+    })
 }
 
 pub(super) async fn connect(
-    swarm: &mut Swarm<Endpoint>,
+    swarm: &mut Swarm<Endpoint<rr::cbor::Behaviour<Request, Reply>>>,
     route: &Route,
 ) -> Result<(ConnectionId, &'static str), Error> {
     let listener = swarm.listen_on(route.listen.clone())?;
@@ -221,8 +244,8 @@ pub(super) async fn connect(
     }
 }
 
-async fn circuit(
-    swarm: &mut Swarm<Endpoint>,
+pub(super) async fn circuit<B: NetworkBehaviour>(
+    swarm: &mut Swarm<Endpoint<B>>,
     route: &Route,
     via: &Pin,
 ) -> Result<ConnectionId, Error> {

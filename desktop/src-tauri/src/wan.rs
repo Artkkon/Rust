@@ -11,6 +11,8 @@ impl WanState {
             "connecting" => "connecting",
             "changed" | "reconnecting" => "reconnecting",
             "verified" => "verified",
+            "relaying" => "relaying",
+            "relayed" => "relayed",
             "rejected" => "rejected",
             _ => "unknown",
         };
@@ -19,7 +21,9 @@ impl WanState {
 
     pub(super) fn snapshot(&self, now: Instant) -> Option<&'static str> {
         let (name, at) = self.0?;
-        if name == "verified" && now.saturating_duration_since(at) >= Duration::from_secs(10) {
+        if matches!(name, "verified" | "relayed")
+            && now.saturating_duration_since(at) >= Duration::from_secs(10)
+        {
             return Some("stale");
         }
         Some(name)
@@ -29,6 +33,22 @@ impl WanState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_setup_is_not_success_and_relay_proof_also_expires() {
+        let start = Instant::now();
+        let mut state = WanState::default();
+        state.observe("relaying", start);
+        assert_eq!(state.snapshot(start), Some("relaying"));
+        state.observe("relayed", start);
+        assert_eq!(state.snapshot(start), Some("relayed"));
+        assert_eq!(
+            state.snapshot(start + Duration::from_secs(10)),
+            Some("stale")
+        );
+        state.observe("relayed extra", start);
+        assert_eq!(state.snapshot(start), Some("unknown"));
+    }
 
     #[test]
     fn only_a_recent_exact_heartbeat_confirms_the_current_child() {

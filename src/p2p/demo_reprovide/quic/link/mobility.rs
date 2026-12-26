@@ -101,6 +101,23 @@ impl Route {
         Some(next)
     }
 
+    // A verified circuit proves liveness only. No public socket, direct
+    // approval epoch or learned destination is created or replaced here.
+    pub fn confirm_relay<T: Eq>(
+        &self,
+        pending: &mut Option<(T, Nonce)>,
+        id: T,
+        pong: Pong,
+        until: Instant,
+    ) -> bool {
+        let Pong::Roaming([echo, epoch]) = pong else {
+            return false;
+        };
+        self.epoch.is_some()
+            && fresh_reply(pending, id, echo, until, Instant::now())
+            && self.last.as_ref().is_none_or(|v| v.epoch == epoch)
+    }
+
     pub fn confirm<T: Eq>(
         &mut self,
         pending: &mut Option<(T, Nonce)>,
@@ -283,6 +300,32 @@ mod tests {
             .candidate(&pin, local(), pin.peer, &outbound)
             .is_none());
         assert_eq!(route.target(&pin).addr, pin.addr);
+    }
+
+    #[test]
+    fn relay_proves_liveness_without_learning_or_replacing_a_direct_approval() {
+        let pin = initial();
+        let mut route = Route::new(true);
+        let check = |route: &Route, epoch, when| {
+            let mut pending = Some((1, ECHO));
+            let success = route.confirm_relay(&mut pending, 1, Pong::Roaming([ECHO, epoch]), when);
+            assert!(!route.confirm_relay(&mut pending, 1, Pong::Roaming([ECHO, epoch]), when));
+            success
+        };
+        let future = Instant::now() + Duration::from_secs(4);
+        assert!(check(&route, RUN, future));
+        assert!(route.last.is_none());
+        assert!(!check(&route, RUN, Instant::now()));
+        prove(&mut route, &pin, ECHO, RUN).unwrap();
+        assert!(!check(&route, [4; 16], future));
+        assert!(check(&route, RUN, future));
+        assert_eq!(route.target(&pin), pin);
+        assert!(!Route::new(false).confirm_relay(
+            &mut Some((1, ECHO)),
+            1,
+            Pong::Roaming([ECHO, RUN]),
+            future
+        ));
     }
 
     #[test]

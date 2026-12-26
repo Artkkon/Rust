@@ -292,7 +292,7 @@ The two protocol versions do not negotiate a downgrade. The v2 read grants no te
 
 ### Pinned WAN heartbeat
 
-This experimental direct link checks whether two approved DH processes can still talk to each other. The only application message is a fresh challenge and its echo. The UDP listener has no storage, deployment, discovery, relay service or authorization RPC. Signed snapshot reads remain separate, single-use operations.
+This experimental direct link checks whether two approved DH processes can still talk to each other. The only application message is a fresh challenge and its echo. The UDP listener has no storage, deployment, discovery, relay service or authorization RPC. A node may separately opt in to a [bounded relay circuit](#wan-heartbeat-over-a-pinned-relay) as a client. Signed snapshot reads remain separate, single-use operations.
 
 1. Build the node with `cargo build --offline --locked --bin rust --features demo-quic` on Windows or Linux. Run a normal listening node with `rust p2p <port>` using a port from 1024 through 64535. Verify each node’s Ed25519 PeerId over an independent trusted channel first.
 2. On each host set `DECENTRALHOST_WAN_PEER` to the other approved PeerId and `DECENTRALHOST_WAN_CONTACT` to an absolute, operator-controlled local file path. Restart the node with those settings. With both variables absent the feature remains off. Enabling it sends IPv4 binding requests to Cloudflare STUN on UDP 3478, using the same port number as the TCP listener. The OS chooses a private IPv4 interface. STUN observes the public mapping.
@@ -307,9 +307,20 @@ For direct reconnection after one participant changes networks, opt in on **both
 
 After the first successful exchange, DH keeps the last verified pair of endpoints and a random identifier for this approval in memory. Following a disconnect, DH obtains a fresh STUN mapping. When its own endpoint changes, it actively connects to the last verified address of its partner. The stationary node can learn only the observed source of a direct inbound QUIC connection from the pinned peer. The response must match a new challenge, the live request and connection, and the previous approval identifier. The peer cannot send a third-party address to dial. A different run can start over at an unchanged, explicitly approved address. A learned path never authorizes a new run.
 
-The contact file stays unchanged. After a restart or a simultaneous move, exchange updated contacts over the trusted initial channel if needed. NAT filtering, an unreachable partner or loss of both known endpoints can prevent direct recovery. There is no open directory, relay fallback or snapshot replay in this control channel.
+The contact file stays unchanged. After a restart or a simultaneous move, exchange updated contacts over the trusted initial channel if needed. NAT filtering, an unreachable partner or loss of both known endpoints can prevent direct recovery. Roaming alone enables neither relay fallback nor snapshot replay. There is no open directory.
 
 To exercise UDP rebinding with the fixture build, start `rust wan-link-check auto --move` on one machine and `rust wan-link-check auto --follow` on the other. Exchange only the first contact from each process. The moving side must print `LOCAL MAPPING CHANGED`, the stationary side must print `PEER ADDRESS VERIFIED`, and both must reconnect and exit successfully. The test requests a different UDP port on the same interface. A physical network change is a separate experiment.
+
+### WAN heartbeat over a pinned relay
+
+The ordinary `rust p2p <port>` process can use one explicitly approved Circuit Relay v2 session when a direct QUIC handshake times out. Both nodes need the `demo-quic` build, the peer and contact settings above, and `DECENTRALHOST_WAN_ROAM=1`. The control channel cannot fetch a snapshot or host a workload.
+
+1. Choose one node to reserve the circuit (`DECENTRALHOST_WAN_RELAY=reserve`) and the other to dial it (`DECENTRALHOST_WAN_RELAY=dial`). Set these variables before starting each node. A missing relay setting or `0` keeps the direct-only policy. Use fresh, empty contact paths for an isolated test.
+2. Collect both current `DH_WAN_CONTACT` values via a trusted coordinator. Start `rust demo-quic-relay auto <reserver-pin> <dialer-pin>` on a third reachable machine. This short-lived relay accepts exactly those two endpoints in those roles. Confirm that its `RELAY` output is the intended third peer and address.
+3. On each node atomically install **one** UTF-8 contact file. Line 1 is the other node's approved full QUIC address. Line 2 is the relay's approved full QUIC address, in the same format including its PeerId. Omit the output labels. A one-line file authorizes only the direct path. Extra lines, overlapping pins and an unauthorized relay are rejected. Keep the files private. Removing or changing the approval interrupts the current attempt at the next file check.
+4. A matching direct handshake timeout permits one circuit attempt for that approval. A peer mismatch, invalid response or unrelated transport error cannot trigger a fallback. `DH_WAN_STATUS:relaying` means setup. Only a fresh response from the pinned partner over the authenticated circuit gives `DH_WAN_STATUS:relayed`. Desktop expires both direct and relayed confirmations after ten seconds without a fresh response. Relay responses never teach the node a direct address.
+
+The relay has a 65-second setup/session deadline and a 30-second circuit limit. The node caps circuit setup at 20 seconds and resumes direct retries when the circuit ends. A replacement relay needs a fresh approval. In particular, if a network changes either external endpoint, the relay operator needs the new pin. This mode does not distribute changed contacts, provide a permanent relay or replay a read.
 
 ### Native signed session
 

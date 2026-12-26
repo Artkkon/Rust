@@ -372,7 +372,7 @@ async fn exchange(
             .with_request_timeout(Duration::from_secs(15))
             .with_max_concurrent_streams(2),
     );
-    let mut swarm = path::build(&key, route, rpc)?;
+    let mut swarm = path::build(&key, route, rpc, path::Channel::Snapshot)?;
     let (connection, transport) = path::connect(&mut swarm, route).await?;
     println!("[DEMO QUIC] {transport} AUTHENTICATED");
     let mut stage = if !route.serving {

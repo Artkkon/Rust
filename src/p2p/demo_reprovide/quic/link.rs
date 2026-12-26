@@ -5,18 +5,17 @@ mod mobility;
 use super::{
     super::stun,
     grant,
-    path::{quic_addr, Pin},
+    path::{self, quic_addr, EndpointEvent, Pin},
     Error,
 };
 use futures::StreamExt;
 use libp2p::{
-    allow_block_list::{AllowedPeers, Behaviour as Allow},
     connection_limits::{self, ConnectionLimits},
     identity::Keypair,
     multiaddr::Protocol,
     request_response as rr,
     swarm::{dial_opts::DialOpts, DialError, NetworkBehaviour, SwarmEvent},
-    PeerId, StreamProtocol, SwarmBuilder,
+    PeerId, StreamProtocol,
 };
 use mobility::{Local, Pong, Route};
 use std::{
@@ -38,21 +37,18 @@ type Nonce = [u8; 16];
 
 #[derive(NetworkBehaviour)]
 struct Link {
-    allowed: Allow<AllowedPeers>,
     limits: connection_limits::Behaviour,
     heartbeat: rr::cbor::Behaviour<Nonce, Pong>,
 }
 
 impl Link {
-    fn new(peer: PeerId, protocol: StreamProtocol) -> Self {
-        let mut allowed = Allow::default();
-        allowed.allow_peer(peer);
+    fn new(protocol: StreamProtocol, backup: bool) -> Self {
         let limits = ConnectionLimits::default()
             .with_max_pending_incoming(Some(2))
             .with_max_pending_outgoing(Some(1))
-            .with_max_established(Some(1));
+            .with_max_established_per_peer(Some(1))
+            .with_max_established(Some(if backup { 2 } else { 1 }));
         Self {
-            allowed,
             limits: connection_limits::Behaviour::new(limits),
             heartbeat: rr::cbor::Behaviour::with_codec(
                 rr::cbor::codec::Codec::default()
@@ -79,6 +75,59 @@ fn contact(text: &str, peer: PeerId, local: bool) -> Option<Pin> {
     (pin.peer == peer).then_some(pin)
 }
 
+// The optional second line is part of the same operator approval. A role
+// must also be enabled at startup. Never accept a relay from a peer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Approval {
+    direct: Pin,
+    via: Option<Pin>,
+}
+
+impl Approval {
+    fn direct(pin: Pin) -> Self {
+        Self {
+            direct: pin,
+            via: None,
+        }
+    }
+
+    fn parse(value: &str, peer: PeerId, local: bool, permit: bool) -> Option<Self> {
+        let mut lines = value.split_inclusive('\n');
+        let mut approval = Self::direct(contact(lines.next()?, peer, local)?);
+        if let Some(line) = lines.next() {
+            if !permit || lines.next().is_some() || line.len() > MAX_CONTACT {
+                return None;
+            }
+            let line = line
+                .strip_suffix("\r\n")
+                .or_else(|| line.strip_suffix('\n'))
+                .unwrap_or(line);
+            let via = Pin::parse(line, local).ok()?;
+            if via.peer == peer || via.addr == approval.direct.addr {
+                return None;
+            }
+            approval.via = Some(via);
+        }
+        Some(approval)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Backup {
+    Reserve,
+    Dial,
+}
+
+fn relay_mode(value: Option<&std::ffi::OsStr>, roaming: bool) -> Option<Option<Backup>> {
+    match value {
+        None => Some(None),
+        Some(v) if v == "0" => Some(None),
+        Some(v) if roaming && v == "reserve" => Some(Some(Backup::Reserve)),
+        Some(v) if roaming && v == "dial" => Some(Some(Backup::Dial)),
+        _ => None,
+    }
+}
+
 fn local_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -91,21 +140,28 @@ fn local_path(path: &Path) -> bool {
     path.is_absolute()
 }
 
-fn read_contact(path: &Path, peer: PeerId, local: bool) -> Option<Pin> {
+fn read_contact(path: &Path, peer: PeerId, local: bool, permit: bool) -> Option<Approval> {
     let file = crate::owner_file_access::open_regular(path, false).ok()?;
     let mut value = String::new();
-    file.take((MAX_CONTACT + 1) as u64)
+    file.take((MAX_CONTACT * 2 + 1) as u64)
         .read_to_string(&mut value)
         .ok()?;
-    contact(&value, peer, local)
+    Approval::parse(&value, peer, local, permit)
 }
 
 // A removed, malformed or differently pinned contact revokes the live link.
 // Never learn a replacement identity from an address, STUN or an inbound dial.
-async fn observe(path: PathBuf, peer: PeerId, local: bool, out: watch::Sender<Option<Pin>>) {
+async fn observe(
+    path: PathBuf,
+    peer: PeerId,
+    local: bool,
+    permit: bool,
+    out: watch::Sender<Option<Approval>>,
+) {
     loop {
         let file = path.clone();
-        let mut read = tokio::task::spawn_blocking(move || read_contact(&file, peer, local));
+        let mut read =
+            tokio::task::spawn_blocking(move || read_contact(&file, peer, local, permit));
         // Revoke on stalled storage. Keep at most one filesystem read in flight.
         let next = match tokio::time::timeout(Duration::from_secs(3), &mut read).await {
             Ok(result) => result.ok().flatten(),
@@ -116,7 +172,7 @@ async fn observe(path: PathBuf, peer: PeerId, local: bool, out: watch::Sender<Op
             }
         };
         out.send_if_modified(|old| {
-            if old.as_ref().map(|p| &p.addr) == next.as_ref().map(|p| &p.addr) {
+            if *old == next {
                 return false;
             }
             *old = next;
@@ -140,8 +196,9 @@ pub(crate) fn for_node(
         std::env::var_os("DECENTRALHOST_WAN_CONTACT"),
     );
     let roam = std::env::var_os("DECENTRALHOST_WAN_ROAM");
+    let relay = std::env::var_os("DECENTRALHOST_WAN_RELAY");
     let enabled = matches!(action, crate::p2p::NodeAction::ListenOnly)
-        && (args.0.is_some() || args.1.is_some() || roam.is_some());
+        && (args.0.is_some() || args.1.is_some() || roam.is_some() || relay.is_some());
     let key = enabled.then(|| key.clone());
     async move {
         if let Some(key) = key {
@@ -158,13 +215,15 @@ pub(crate) fn for_node(
                 .and_then(|s| s.to_str())
                 .and_then(|s| super::literal_peer(s).ok())
                 .filter(|id| *id != key.public().to_peer_id() && grant::peer_key(*id).is_ok());
-            if let (Some(peer), Some(path), Some(roaming), true) =
-                (peer, path, roaming, port >= 1024)
+            let mode = roaming
+                .and_then(|roam| relay_mode(relay.as_deref(), roam).map(|backup| (roam, backup)));
+            if let (Some(peer), Some(path), Some((roaming, backup)), true) =
+                (peer, path, mode, port >= 1024)
             {
                 let (tx, rx) = watch::channel(None);
                 tokio::select! {
-                    _ = observe(path, peer, false, tx) => {},
-                    _ = supervise(&key, port, false, rx, Mode::Node { roaming }) => {},
+                    _ = observe(path, peer, false, backup.is_some(), tx) => {},
+                    _ = supervise(&key, port, false, rx, Mode::Node { roaming, backup }) => {},
                 }
             }
             status("rejected");
@@ -209,7 +268,10 @@ impl Candidate {
         Ok(())
     }
 
-    async fn ready(self, remote: &mut watch::Receiver<Option<Pin>>) -> Result<(Local, Pin), Error> {
+    async fn ready(
+        self,
+        remote: &mut watch::Receiver<Option<Approval>>,
+    ) -> Result<(Local, Approval), Error> {
         let wait = async {
             let pin = remote
                 .wait_for(Option::is_some)
@@ -223,7 +285,7 @@ impl Candidate {
         } else {
             stun::hold(&self.socket, self.public, wait).await?
         };
-        if pin.addr == quic_addr(self.public) || pin.addr == quic_addr(self.bind) {
+        if pin.direct.addr == quic_addr(self.public) || pin.direct.addr == quic_addr(self.bind) {
             return Err("contact endpoint collision".into());
         }
         Ok((
@@ -240,6 +302,7 @@ impl Candidate {
 enum Mode {
     Node {
         roaming: bool,
+        backup: Option<Backup>,
     },
     #[cfg(any(test, feature = "demo-quic-fixture"))]
     Check,
@@ -252,7 +315,7 @@ enum Mode {
 impl Mode {
     fn roaming(self) -> bool {
         match self {
-            Self::Node { roaming } => roaming,
+            Self::Node { roaming, .. } => roaming,
             #[cfg(any(test, feature = "demo-quic-fixture"))]
             Self::Check => false,
             #[cfg(any(test, feature = "demo-quic-fixture"))]
@@ -264,6 +327,9 @@ impl Mode {
 struct Progress {
     route: Route,
     failures: u32,
+    tried_relay: bool,
+    #[cfg(test)]
+    relay_replies: usize,
     #[cfg(any(test, feature = "demo-quic-fixture"))]
     epochs: u32,
     #[cfg(any(test, feature = "demo-quic-fixture"))]
@@ -277,6 +343,9 @@ impl Progress {
         Self {
             route: Route::new(mode.roaming()),
             failures: 0,
+            tried_relay: false,
+            #[cfg(test)]
+            relay_replies: 0,
             #[cfg(any(test, feature = "demo-quic-fixture"))]
             epochs: 0,
             #[cfg(any(test, feature = "demo-quic-fixture"))]
@@ -297,7 +366,7 @@ async fn supervise(
     key: &Keypair,
     mut port: u16,
     local: bool,
-    mut remote: watch::Receiver<Option<Pin>>,
+    mut remote: watch::Receiver<Option<Approval>>,
     mode: Mode,
 ) -> Result<(), Error> {
     let mut progress = Progress::new(mode);
@@ -323,11 +392,19 @@ async fn supervise(
             progress = Progress::new(mode);
         }
         if let Ok((local, approved)) = prepared {
-            let pin = progress.route.target(&approved);
-            if pin.peer != approved.peer || pin.peer == key.public().to_peer_id() {
+            let pin = progress.route.target(&approved.direct);
+            if pin.peer != approved.direct.peer || pin.peer == key.public().to_peer_id() {
                 return Err("self contact".into());
             }
-            if pin.addr == quic_addr(local.public) || pin.addr == quic_addr(local.bind) {
+            if pin.addr == quic_addr(local.public)
+                || pin.addr == quic_addr(local.bind)
+                || approved.via.as_ref().is_some_and(|v| {
+                    v.peer == key.public().to_peer_id()
+                        || v.addr == pin.addr
+                        || v.addr == quic_addr(local.public)
+                        || v.addr == quic_addr(local.bind)
+                })
+            {
                 status("rejected");
                 remote.changed().await?;
                 progress = Progress::new(mode);
@@ -344,7 +421,7 @@ async fn supervise(
                     progress = Progress::new(mode);
                     continue;
                 }
-                result = connected(key, local, &pin, &mut progress, mode) => match result {
+                result = connected(key, local, &pin, approved.via, &mut progress, mode) => match result {
                     Ok(End::Complete) => return Ok(()),
                     Ok(End::Rejected) => {
                         status("rejected");
@@ -387,6 +464,7 @@ async fn connected(
     key: &Keypair,
     local: Local,
     pin: &Pin,
+    via: Option<Pin>,
     progress: &mut Progress,
     mode: Mode,
 ) -> Result<End, Error> {
@@ -395,20 +473,27 @@ async fn connected(
     // After a local address change we must initiate to the last verified
     // endpoint. The stationary node still has our old address.
     let punch = me < pin.peer && !progress.route.local_changed(local);
-    let mut swarm = SwarmBuilder::with_existing_identity(key.clone())
-        .with_tokio()
-        .with_quic_config(|mut c| {
-            c.handshake_timeout = Duration::from_secs(8);
-            c
-        })
-        .with_behaviour(|_| Link::new(pin.peer, progress.route.protocol()))?
-        .with_swarm_config(|c| {
-            c.with_idle_connection_timeout(Duration::from_secs(16))
-                .with_max_negotiating_inbound_streams(2)
-        })
-        .with_connection_timeout(Duration::from_secs(9))
-        .build();
     let listen = quic_addr(local.bind);
+    let backup = match mode {
+        Mode::Node {
+            roaming: true,
+            backup,
+        } if !progress.tried_relay => backup,
+        _ => None,
+    };
+    let route = super::Route {
+        listen: listen.clone(),
+        remote: pin.addr.clone(),
+        local_peer: me,
+        remote_peer: pin.peer,
+        serving: backup == Some(Backup::Reserve),
+        via: via.filter(|_| backup.is_some()),
+        #[cfg(test)]
+        disconnect_before_ack: false,
+    };
+    let control = Link::new(progress.route.protocol(), route.via.is_some());
+    let mut swarm = path::build(key, &route, control, path::Channel::Control)?;
+    let mut relay_until = None;
     let listener = swarm.listen_on(listen.clone())?;
     let mut dial = None;
     let mut link = None;
@@ -421,7 +506,10 @@ async fn connected(
     loop {
         tokio::select! {
             biased;
-            _ = sleep_until(due) => {
+            _ = sleep_until(relay_until.map_or(due, |end: Instant| end.min(due))) => {
+                if relay_until.is_some_and(|end| Instant::now() >= end) {
+                    return Err("relay window ended".into());
+                }
                 if finishing {
                     return Ok(End::Complete);
                 }
@@ -429,7 +517,7 @@ async fn connected(
                     return Err("link timed out".into());
                 }
                 let nonce: Nonce = rand::random();
-                let id = swarm.behaviour_mut().heartbeat.send_request(&pin.peer, nonce);
+                let id = swarm.behaviour_mut().rpc.heartbeat.send_request(&pin.peer, nonce);
                 pending = Some((id, nonce));
                 due = Instant::now() + DEADLINE;
             }
@@ -457,7 +545,18 @@ async fn connected(
                     if matches!(error, DialError::WrongPeerId { .. }) {
                         return Ok(End::Rejected);
                     }
-                    return Err("link unavailable".into());
+                    let Some(via) = route.via.as_ref().filter(|_| path::timed_out(&route, &error)) else {
+                        return Err("link unavailable".into());
+                    };
+                    // One circuit attempt per approval. A late direct link, a
+                    // failed identity check or a different relay aborts setup.
+                    progress.tried_relay = true;
+                    status("relaying");
+                    link = Some(tokio::time::timeout(
+                        Duration::from_secs(20), path::circuit(&mut swarm, &route, via)
+                    ).await??);
+                    due = Instant::now();
+                    relay_until = Some(due + Duration::from_secs(30));
                 }
                 SwarmEvent::ConnectionClosed { connection_id, .. } if link == Some(connection_id) => {
                     if finishing { return Ok(End::Complete); }
@@ -465,13 +564,24 @@ async fn connected(
                 }
                 SwarmEvent::ListenerError { .. } | SwarmEvent::ListenerClosed { .. } =>
                     return Err("listener ended".into()),
-                SwarmEvent::Behaviour(LinkEvent::Heartbeat(rr::Event::Message { peer, connection_id, message }))
+                SwarmEvent::Behaviour(EndpointEvent::Rpc(LinkEvent::Heartbeat(rr::Event::Message { peer, connection_id, message })))
                     if peer == pin.peer && link == Some(connection_id) => match message {
                     rr::Message::Request { request, channel, .. } => {
-                        swarm.behaviour_mut().heartbeat.send_response(channel, progress.route.pong(request))
+                        swarm.behaviour_mut().rpc.heartbeat.send_response(channel, progress.route.pong(request))
                             .map_err(|_| "heartbeat response failed")?;
                     }
                     rr::Message::Response { request_id, response } => {
+                        if relay_until.is_some() {
+                            if !progress.route.confirm_relay(&mut pending, request_id, response, due) {
+                                return Ok(End::Rejected);
+                            }
+                            progress.failures = 0;
+                            #[cfg(test)]
+                            { progress.relay_replies += 1; }
+                            status("relayed");
+                            due = Instant::now() + PERIOD;
+                            continue;
+                        }
                         let candidate = observed.as_ref().ok_or("missing endpoint")?;
                         let Some(change) = progress.route.confirm(
                             &mut pending, request_id, response, due, local, candidate
@@ -517,7 +627,7 @@ async fn connected(
                         due = Instant::now() + if finishing { Duration::from_secs(1) } else { PERIOD };
                     }
                 },
-                SwarmEvent::Behaviour(LinkEvent::Heartbeat(rr::Event::OutboundFailure { .. })) =>
+                SwarmEvent::Behaviour(EndpointEvent::Rpc(LinkEvent::Heartbeat(rr::Event::OutboundFailure { .. }))) =>
                     return Err("heartbeat failed".into()),
                 _ => {}
             }
@@ -561,7 +671,8 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
             let raw = std::str::from_utf8(&line).map_err(|_| "invalid contact")?;
             let value = raw.strip_suffix('\n').ok_or("missing contact")?;
             let pin = Pin::parse(value.strip_suffix('\r').unwrap_or(value), local)?;
-            tx.send(Some(pin)).map_err(|_| "contact rejected")?;
+            tx.send(Some(Approval::direct(pin)))
+                .map_err(|_| "contact rejected")?;
             std::future::pending::<Result<(), Error>>().await
         };
         tokio::select! {
@@ -616,6 +727,128 @@ mod tests {
     }
 
     #[test]
+    fn backup_requires_two_independent_pins_and_explicit_roaming_role() {
+        let p = peer();
+        let via = peer();
+        let one = format!("/ip4/192.0.2.1/udp/9010/quic-v1/p2p/{p}");
+        let two = format!("/ip4/192.0.2.2/udp/9012/quic-v1/p2p/{via}");
+        let file = format!("{one}\r\n{two}\r\n");
+        assert_eq!(relay_mode(None, false), Some(None));
+        assert_eq!(relay_mode(Some("0".as_ref()), true), Some(None));
+        assert_eq!(
+            relay_mode(Some("reserve".as_ref()), true),
+            Some(Some(Backup::Reserve))
+        );
+        assert_eq!(
+            relay_mode(Some("dial".as_ref()), true),
+            Some(Some(Backup::Dial))
+        );
+        assert_eq!(relay_mode(Some("dial".as_ref()), false), None);
+        assert_eq!(relay_mode(Some("1".as_ref()), true), None);
+        assert!(Approval::parse(&one, p, false, true).unwrap().via.is_none());
+        assert_eq!(
+            Approval::parse(&file, p, false, true)
+                .unwrap()
+                .via
+                .unwrap()
+                .peer,
+            via
+        );
+        assert!(Approval::parse(&file, p, false, false).is_none());
+        for bad in [
+            format!("{one}\n\n"),
+            format!("{file}{two}"),
+            format!("{one}\n{one}"),
+            file.replace(&via.to_string(), &p.to_string()),
+            file.replace("192.0.2.2/udp/9012", "192.0.2.1/udp/9010"),
+            file.replace("192.0.2.2", "127.0.0.1"),
+            file.replace("9012", "443"),
+            file.replace(&two, &(two.clone() + "/p2p-circuit")),
+        ] {
+            assert!(Approval::parse(&bad, p, false, true).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_only_the_relay_or_removing_the_approval_revokes_the_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peer.contact");
+        let p = peer();
+        let relay = peer();
+        let file = |port| {
+            format!("/ip4/192.0.2.1/udp/5000/quic-v1/p2p/{p}\n/ip4/192.0.2.2/udp/{port}/quic-v1/p2p/{relay}")
+        };
+        std::fs::write(&path, file(9000)).unwrap();
+        let (tx, mut rx) = watch::channel(None);
+        let watcher = tokio::spawn(observe(path.clone(), p, false, true, tx));
+        let next = async |rx: &mut watch::Receiver<Option<Approval>>| {
+            timeout(Duration::from_secs(5), rx.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            rx.borrow_and_update().clone()
+        };
+        let original = next(&mut rx).await.unwrap();
+        std::fs::write(&path, file(9001)).unwrap();
+        let changed = next(&mut rx).await.unwrap();
+        assert_eq!(original.direct, changed.direct);
+        assert_ne!(original.via, changed.via);
+        std::fs::remove_file(&path).unwrap();
+        assert!(next(&mut rx).await.is_none());
+        watcher.abort();
+        let _ = watcher.await;
+    }
+
+    #[tokio::test]
+    async fn two_silent_direct_targets_trigger_one_pinned_circuit_and_fresh_echoes() {
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let hub = Keypair::generate_ed25519();
+        let left = Candidate::reserve(0, true).await.unwrap();
+        let right = Candidate::reserve(0, true).await.unwrap();
+        let center = Candidate::reserve(0, true).await.unwrap();
+        let silent = Candidate::reserve(0, true).await.unwrap();
+        let pa = destination(a.public().to_peer_id(), left.bind);
+        let pb = destination(b.public().to_peer_id(), right.bind);
+        let via = destination(hub.public().to_peer_id(), center.bind);
+        let here = |c: &Candidate| Local {
+            bind: c.bind,
+            public: c.public,
+        };
+        let (la, lb) = (here(&left), here(&right));
+        // Reserve a real UDP socket but never respond to direct handshakes.
+        // The relay still checks the exact real endpoints of both roles.
+        let aimed_at_a = destination(pa.peer, silent.bind);
+        let aimed_at_b = destination(pb.peer, silent.bind);
+        let mode = |role| Mode::Node {
+            roaming: true,
+            backup: Some(role),
+        };
+        let (ma, mb) = (mode(Backup::Reserve), mode(Backup::Dial));
+        let (mut sa, mut sb) = (Progress::new(ma), Progress::new(mb));
+        drop((left, right, center));
+        let service =
+            super::super::hub::serve_on(true, pa, pb, hub, via.addr.clone(), via.addr.clone());
+        let clients = async {
+            let pair = tokio::try_join!(
+                connected(&a, la, &aimed_at_b, Some(via.clone()), &mut sa, ma),
+                connected(&b, lb, &aimed_at_a, Some(via.clone()), &mut sb, mb),
+            );
+            panic!("control channel ended before expiry: {:?}", pair.err());
+        };
+        tokio::select! {
+            result = service => panic!("relay ended early: {result:?}"),
+            _ = clients => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
+        for state in [sa, sb] {
+            assert!(state.tried_relay);
+            assert!(state.relay_replies >= 2);
+            assert!(!state.route.local_changed(la));
+        }
+    }
+
+    #[test]
     fn replies_are_current_single_use_and_bound_to_the_request() {
         let at = Instant::now();
         let expected = Some((9u8, [2; 16]));
@@ -651,15 +884,15 @@ mod tests {
         let record = |id, port| format!("/ip4/192.0.2.1/udp/{port}/quic-v1/p2p/{id}");
         let (tx, mut rx) = watch::channel(None);
         std::fs::write(&path, record(id, 8080)).unwrap();
-        let watcher = tokio::spawn(observe(path.clone(), id, false, tx));
-        let changed = async |rx: &mut watch::Receiver<Option<Pin>>| {
+        let watcher = tokio::spawn(observe(path.clone(), id, false, false, tx));
+        let changed = async |rx: &mut watch::Receiver<Option<Approval>>| {
             timeout(Duration::from_secs(5), rx.changed())
                 .await
                 .unwrap()
                 .unwrap();
             rx.borrow_and_update()
                 .as_ref()
-                .map(|p| p.full().to_string())
+                .map(|p| p.direct.full().to_string())
         };
         assert_eq!(changed(&mut rx).await, Some(record(id, 8080)));
         std::fs::write(&path, record(id, 8081)).unwrap();
@@ -669,9 +902,9 @@ mod tests {
         watcher.abort();
         let _ = watcher.await;
         std::fs::write(&path, vec![b'x'; MAX_CONTACT + 1]).unwrap();
-        assert!(read_contact(&path, id, false).is_none());
+        assert!(read_contact(&path, id, false, false).is_none());
         std::fs::remove_file(&path).unwrap();
-        assert!(read_contact(&path, id, false).is_none());
+        assert!(read_contact(&path, id, false, false).is_none());
     }
 
     #[tokio::test]
@@ -700,8 +933,8 @@ mod tests {
         let pa = destination(a.public().to_peer_id(), left.bind);
         let pb = destination(b.public().to_peer_id(), right.bind);
         let (aport, bport) = (left.bind.port(), right.bind.port());
-        let (_a_tx, a_rx) = watch::channel(Some(pb));
-        let (_b_tx, b_rx) = watch::channel(Some(pa));
+        let (_a_tx, a_rx) = watch::channel(Some(Approval::direct(pb)));
+        let (_b_tx, b_rx) = watch::channel(Some(Approval::direct(pa)));
         drop((left, right));
         timeout(Duration::from_secs(25), async {
             tokio::try_join!(
