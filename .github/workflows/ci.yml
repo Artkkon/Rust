@@ -2,9 +2,9 @@ name: Rust CI
 
 on:
   pull_request:
-    branches: [main]
-  push:
     branches: [main, "feat/**"]
+  push:
+    branches: [main, "feat/**", "fix/**"]
   workflow_dispatch:
 
 permissions:
@@ -13,6 +13,12 @@ permissions:
 concurrency:
   group: rust-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+# Keep both transport builds within the runner disk budget.
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   test-linux:
@@ -28,14 +34,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev patchelf libayatana-appindicator3-dev
-      - name: Check manifest formatting
-        run: rustfmt --edition 2021 --check src/manifest.rs
+      - name: Check formatting of the manifest, sandbox and WAN link
+        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/p2p/demo_reprovide/quic/link.rs desktop/src-tauri/src/wan.rs
       - name: Check desktop frontend syntax
-        run: node --check desktop/ui/app.js
-      - name: Run core tests
-        run: cargo test --locked
-      - name: Check core targets
+        run: |
+          for file in desktop/ui/*.js; do
+            node --check "$file"
+          done
+      - name: Test Desktop UI
+        run: node --test desktop/tests/preview.test.cjs
+      - name: Check core targets (default features)
         run: cargo check --locked --all-targets
+      - name: Run core tests (default features)
+        run: cargo test --locked --all-targets --no-fail-fast
+      - name: Run core tests (demo-quic-fixture)
+        run: cargo test --locked --all-targets --features demo-quic-fixture --no-fail-fast
+      - name: Test native signed QUIC sessions on loopback
+        run: node --test tools/demo_quic_pair.test.cjs
+      - name: Test the independent relay laboratory
+        run: cargo test --locked --manifest-path tools/relay-lab/Cargo.toml --all-targets --no-fail-fast
+      - name: Check core targets (demo-quic)
+        run: cargo check --locked --all-targets --features demo-quic
       - name: Check desktop app
         run: cargo check --manifest-path desktop/src-tauri/Cargo.toml
 
@@ -48,14 +67,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Generate Tauri icon resource
         run: python scripts/generate-windows-icon.py
-      - name: Check manifest formatting
-        run: rustfmt --edition 2021 --check src/manifest.rs
+      - name: Check formatting of the manifest, sandbox and WAN link
+        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/p2p/demo_reprovide/quic/link.rs desktop/src-tauri/src/wan.rs
       - name: Check desktop frontend syntax
-        run: node --check desktop/ui/app.js
-      - name: Run core tests
-        run: cargo test --locked
-      - name: Check core targets
+        shell: pwsh
+        run: |
+          Get-ChildItem desktop/ui -Filter *.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test Desktop UI
+        run: node --test desktop/tests/preview.test.cjs
+      - name: Check core targets (default features)
         run: cargo check --locked --all-targets
+      - name: Run core tests (default features)
+        run: cargo test --locked --all-targets --no-fail-fast
+      - name: Run core tests (demo-quic-fixture)
+        run: cargo test --locked --all-targets --features demo-quic-fixture --no-fail-fast
+      - name: Test native signed QUIC sessions on loopback
+        run: node --test tools/demo_quic_pair.test.cjs
+      - name: Test the independent relay laboratory
+        run: cargo test --locked --manifest-path tools/relay-lab/Cargo.toml --all-targets --no-fail-fast
+      - name: Check core targets (demo-quic)
+        run: cargo check --locked --all-targets --features demo-quic
       - name: Build host node executable
         run: cargo build --release --locked
       - name: Include host node in Desktop installer
