@@ -108,9 +108,10 @@ fn proof_binds_both_nodes_broker_challenge_epoch_and_socket() {
     assert!(ask.accept(&pair, &answer, true, now).is_err());
     assert!(Hint {
         pin: contact,
+        public: socket,
         until: now + VALID
     }
-    .take(now + VALID)
+    .take(now + VALID, socket)
     .is_none());
 }
 
@@ -130,25 +131,113 @@ fn new_mapping_needs_an_earlier_approval_and_the_same_process_epoch() {
     assert!(!fresh.confirm_meeting([1; 16], &moved, &at));
 }
 
-// QUIC can keep closing sockets alive after dropping the swarm. As in
-// the supervisor, never pick a new port just to pass the rebind check.
+#[test]
+fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
+    let signer = Keypair::generate_ed25519();
+    let original = pin(&signer, "127.0.0.1:6100".parse().unwrap());
+    let moved = pin(&signer, "127.0.0.1:6200".parse().unwrap());
+    let here = local("127.0.0.1:5000".parse().unwrap());
+    let mut progress = Progress::new(Mode::Node {
+        roaming: true,
+        backup: Some(Backup::Meet),
+    });
+    let baseline = (here.public, original.addr.clone());
+    progress.last_pair = Some(baseline.clone());
+    let start = Instant::now();
+    let mut window = Window::new([1; 16], start);
+    window.confirmed(&mut progress, here, &original, moved.clone(), start);
+    assert!(window.offer.is_some() && window.paired);
+    assert_eq!(progress.target(&original, here.public), original);
+    assert!(!progress.refreshed);
+    let stale = window.pending.ask;
+    assert!(!window.rotate(start + VALID - Duration::from_nanos(1)));
+    assert!(window.rotate(start + VALID));
+    assert_ne!(window.pending.ask, stale);
+    assert!(!window.paired && window.offer.is_none());
+    assert!(!window.rotate(start + VALID * 2));
+    assert_eq!(window.stop, start + WAIT);
+    assert_eq!(progress.last_pair, Some(baseline.clone()));
+    assert!(progress.hint.is_none());
+
+    // A replacement session may propose the same move again. Even an
+    // agreed proposal is unusable if our own mapping changes a second time.
+    let later = start + Duration::from_secs(17);
+    let mut again = Window::new([1; 16], later);
+    again.confirmed(&mut progress, here, &original, moved, later);
+    assert!(again.offer.is_some());
+    progress.hint = again.offer.take();
+    assert_eq!(
+        progress.target(&original, "127.0.0.1:5001".parse().unwrap()),
+        original
+    );
+    assert!(progress.hint.is_none() && !progress.refreshed);
+    assert_eq!(progress.last_pair, Some(baseline));
+}
+
+// The stationary side must survive loss of proof without rebuilding its
+// authenticated helper path. Only the mobile side changes UDP socket.
+#[tokio::test]
+async fn stationary_node_keeps_its_helper_path_across_a_long_peer_interruption() {
+    use super::super::{probe::exercise, Approval};
+
+    let a = Keypair::generate_ed25519();
+    let b = Keypair::generate_ed25519();
+    let helper = Keypair::generate_ed25519();
+    let center = Candidate::reserve(0, true).await.unwrap();
+    let left = Candidate::reserve(0, true).await.unwrap();
+    let right = Candidate::reserve(0, true).await.unwrap();
+    let (a0, b0) = (local(left.bind), local(right.bind));
+    let original_a = pin(&a, a0.bind);
+    let original_b = pin(&b, b0.bind);
+    let via = pin(&helper, center.bind);
+    let service = service::serve(
+        [original_a.clone(), original_b.clone()],
+        helper,
+        true,
+        via.addr.clone(),
+        via.addr.clone(),
+    );
+    drop((left, right, center));
+    let approved = |direct| Approval {
+        direct,
+        via: Some(via.clone()),
+    };
+    let clients = async {
+        tokio::try_join!(
+            exercise(&a, a0, approved(original_b), false),
+            exercise(&b, b0, approved(original_a), true)
+        )
+        .expect("both nodes must obtain fresh proofs and re-establish direct QUIC");
+    };
+    tokio::select! {
+        result = service => panic!("helper ended early: {result:?}"),
+        _ = clients => {},
+        _ = sleep(Duration::from_secs(52)) => panic!("missing direct confirmation"),
+    }
+}
+
+// These are the old, silent ports, before any proof has been issued.
+// Allow the QUIC idle timeout to elapse without spending a contact's TTL.
 async fn released(port: u16) -> Candidate {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            match Candidate::reserve(port, true).await {
-                Ok(c) => return c,
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
-                {
-                    sleep(Duration::from_millis(100)).await
-                }
-                Err(e) => panic!("rebind: {e}"),
-            }
-        }
-    })
-    .await
-    .expect("QUIC listener was not released")
+    let until = Instant::now() + Duration::from_secs(15);
+    Candidate::rebind(port, true, Some(until))
+        .await
+        .expect("old direct socket was not released")
+}
+
+#[tokio::test]
+async fn same_socket_rebind_is_bounded_and_never_chooses_a_different_port() {
+    let held = Candidate::reserve(0, true).await.unwrap();
+    let port = held.bind.port();
+    let expired = Some(Instant::now());
+    assert!(Candidate::rebind(port, true, expired).await.is_err());
+    let release = async {
+        sleep(Duration::from_millis(150)).await;
+        drop(held);
+    };
+    let until = Instant::now() + Duration::from_secs(3);
+    let (fresh, ()) = tokio::join!(Candidate::rebind(port, true, Some(until)), release);
+    assert_eq!(fresh.unwrap().bind.port(), port);
 }
 
 #[tokio::test]
@@ -209,14 +298,18 @@ async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval()
     }
     // The supervisor retries after a two-second backoff.
     sleep(Duration::from_secs(2)).await;
-    drop(tokio::join!(
-        released(a1.bind.port()),
-        released(b1.bind.port())
+    let (left, right) = tokio::join!(
+        Candidate::rebind(a1.bind.port(), true, sa.hint.as_ref().map(|h| h.until)),
+        Candidate::rebind(b1.bind.port(), true, sb.hint.as_ref().map(|h| h.until))
+    );
+    drop((
+        left.expect("fresh socket A"),
+        right.expect("fresh socket B"),
     ));
     // With the broker gone the normal supervisor's next attempt can use
     // a signed hint once, before its deadline, with the original identity.
-    let target_b = sa.target(&original_b);
-    let target_a = sb.target(&original_a);
+    let target_b = sa.target(&original_b, a1.public);
+    let target_a = sb.target(&original_a, b1.public);
     assert_eq!(target_a, pin(&a, a1.bind));
     assert_eq!(target_b, pin(&b, b1.bind));
     assert!(sa.hint.is_none() && sb.hint.is_none());

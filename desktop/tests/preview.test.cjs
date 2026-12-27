@@ -629,7 +629,7 @@ test("WAN status requires a running node and suppresses arbitrary text", async (
   await new Promise(setImmediate);
   assert.equal(get("wan-row").hidden, false);
   assert.equal(get("wan-status").textContent, "Связь подтверждена");
-  for (const [status, label] of [["meeting", "Запрашиваем контакт"], ["paired", "Партнёр ответил через посредника"], ["relaying", "Подключаемся через Relay"], ["relayed", "Связь через Relay подтверждена"], ["reconnecting", "Восстанавливаем связь"], ["stale", "Нет свежего ответа"], ["unexpected contact", "Нет данных"]]) {
+  for (const [status, label] of [["meeting", "Запрашиваем контакт"], ["awaiting", "Посредник на связи, ждём партнёра"], ["paired", "Партнёр ответил через посредника"], ["relaying", "Подключаемся через Relay"], ["relayed", "Связь через Relay подтверждена"], ["reconnecting", "Восстанавливаем связь"], ["stale", "Нет свежего ответа"], ["unexpected contact", "Нет данных"]]) {
     data.wan_status = status;
     for (const tick of timers) await tick();
     assert.equal(get("wan-status").textContent, label);

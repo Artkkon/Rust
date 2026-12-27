@@ -77,12 +77,11 @@ async fn probe(socket: &UdpSocket) -> Result<SocketAddrV4, Error> {
 pub(super) async fn candidate(
     bind: Ipv4Addr,
 ) -> Result<(UdpSocket, SocketAddrV4, SocketAddrV4), Error> {
-    candidate_on_port(bind, 0).await
+    candidate_from_socket(UdpSocket::bind((bind, 0)).await?).await
 }
 
-pub(super) async fn candidate_on_port(
-    bind: Ipv4Addr,
-    port: u16,
+pub(super) async fn candidate_from_socket(
+    socket: UdpSocket,
 ) -> Result<(UdpSocket, SocketAddrV4, SocketAddrV4), Error> {
     let service = timeout(
         Duration::from_secs(5),
@@ -91,7 +90,6 @@ pub(super) async fn candidate_on_port(
     .await??
     .find(|a| a.is_ipv4())
     .ok_or("no STUN IPv4")?;
-    let socket = UdpSocket::bind((bind, port)).await?;
     // Connected UDP filters replies from other sources and selects the OS route.
     socket.connect(service).await?;
     let std::net::SocketAddr::V4(local) = socket.local_addr()? else {

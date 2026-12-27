@@ -90,8 +90,15 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
       if (invalidTime || unsolicited) {
         assert.ok(!events.some(line => line.includes('READY') || line.startsWith('DH_EXIT')))
       } else if (wrongIssuer) {
-        assert.ok(events.includes('[DEMO QUIC] RELAY AUTHENTICATED'))
-        if (local === client) assert.ok(events.includes('ISSUER_OR_SCOPE_REJECTED'))
+        // A setup failure is never proof of issuer rejection. Report only
+        // fixed milestones, even if a subprocess prints private pairing data.
+        const passed = ['READY', 'DIRECT TIMEOUT', 'RELAY LINK VERIFIED',
+          'RELAY RESERVED', 'RELAY AUTHENTICATED'].filter(stage =>
+          events.includes('[DEMO QUIC] ' + stage))
+        const trace = [local === client ? 'client' : 'publisher', ...passed,
+          events.includes('DH_EXIT 1') ? 'DH failed' : 'driver ended'].join(' / ')
+        assert.ok(events.includes('[DEMO QUIC] RELAY AUTHENTICATED'), trace)
+        if (local === client) assert.ok(events.includes('ISSUER_OR_SCOPE_REJECTED'), trace)
         assert.ok(!events.some(line => /ACK RECEIVED|VERIFIED encrypted snapshot|SIGNED REFERENCE VERIFIED/.test(line)))
       } else if (directFirst) {
         assert.ok(events.includes('DH_EXIT 0') && events.includes('[DEMO QUIC] DIRECT AUTHENTICATED'))

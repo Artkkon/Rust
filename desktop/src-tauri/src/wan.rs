@@ -14,6 +14,8 @@ impl WanState {
             "relaying" => "relaying",
             "relayed" => "relayed",
             "meeting" => "meeting",
+            "awaiting" => "awaiting",
+            "stale" => "stale",
             "paired" => "paired",
             "rejected" => "rejected",
             _ => "unknown",
@@ -45,6 +47,8 @@ mod tests {
         let mut state = WanState::default();
         state.observe("meeting", start);
         assert_eq!(state.snapshot(start), Some("meeting"));
+        state.observe("awaiting", start);
+        assert_eq!(state.snapshot(start), Some("awaiting"));
         state.observe("paired", start);
         assert_eq!(
             state.snapshot(start + Duration::from_secs(7)),
@@ -54,8 +58,21 @@ mod tests {
             state.snapshot(start + Duration::from_secs(8)),
             Some("stale")
         );
-        state.observe("changed", start);
-        assert_eq!(state.snapshot(start), Some("reconnecting"));
+        state.observe("stale", start + Duration::from_secs(8));
+        assert_eq!(
+            state.snapshot(start + Duration::from_secs(9)),
+            Some("stale")
+        );
+        state.observe("paired", start + Duration::from_secs(10));
+        assert_eq!(
+            state.snapshot(start + Duration::from_secs(10)),
+            Some("paired")
+        );
+        state.observe("changed", start + Duration::from_secs(11));
+        assert_eq!(
+            state.snapshot(start + Duration::from_secs(11)),
+            Some("reconnecting")
+        );
     }
 
     #[test]

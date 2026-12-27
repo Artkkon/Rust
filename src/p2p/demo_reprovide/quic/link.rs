@@ -3,6 +3,8 @@
 //! consume a read grant, serve a relay or cause a hosting operation.
 pub(crate) mod meet;
 mod mobility;
+#[cfg(any(test, feature = "demo-quic-fixture"))]
+mod probe;
 use super::{
     super::stun,
     grant,
@@ -247,8 +249,33 @@ struct Candidate {
 
 impl Candidate {
     async fn reserve(port: u16, local: bool) -> Result<Self, Error> {
+        Self::rebind(port, local, None).await
+    }
+
+    // QUIC can retain a closing socket after the swarm has been dropped.
+    // Retry only the same port, before the existing deadline. Do not query
+    // STUN on every bind attempt or extend a signed contact's lifetime.
+    async fn rebind(port: u16, local: bool, until: Option<Instant>) -> Result<Self, Error> {
+        let ip = if local {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let socket = loop {
+            match UdpSocket::bind((ip, port)).await {
+                Ok(socket) => break socket,
+                Err(err)
+                    if port != 0
+                        && err.kind() == std::io::ErrorKind::AddrInUse
+                        && until
+                            .is_some_and(|t| Instant::now() + Duration::from_millis(100) < t) =>
+                {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
         if local {
-            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await?;
             let std::net::SocketAddr::V4(bind) = socket.local_addr()? else {
                 return Err("IPv4 required".into());
             };
@@ -258,7 +285,7 @@ impl Candidate {
                 public: bind,
             });
         }
-        let (socket, bind, public) = stun::candidate_on_port(Ipv4Addr::UNSPECIFIED, port).await?;
+        let (socket, bind, public) = stun::candidate_from_socket(socket).await?;
         Ok(Self {
             socket,
             bind,
@@ -317,6 +344,8 @@ enum Mode {
     Move,
     #[cfg(any(test, feature = "demo-quic-fixture"))]
     Follow,
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
+    Probe,
 }
 
 impl Mode {
@@ -326,7 +355,7 @@ impl Mode {
             #[cfg(any(test, feature = "demo-quic-fixture"))]
             Self::Check => false,
             #[cfg(any(test, feature = "demo-quic-fixture"))]
-            Self::Move | Self::Follow => true,
+            Self::Move | Self::Follow | Self::Probe => true,
         }
     }
 }
@@ -368,10 +397,19 @@ impl Progress {
         }
     }
 
-    fn target(&mut self, original: &Pin) -> Pin {
-        let fresh = self.hint.take().and_then(|hint| hint.take(Instant::now()));
-        self.refreshed = fresh.is_some();
-        fresh.unwrap_or_else(|| self.route.target(original))
+    fn target(&mut self, original: &Pin, public: SocketAddrV4) -> Pin {
+        self.refreshed = false;
+        if let Some(hint) = self.hint.take() {
+            if let Some(pin) = hint.take(Instant::now(), public) {
+                // Commit the attempt only when its agreed mapping is actually
+                // selected. A broken meeting must not spend the next retry.
+                self.last_pair = Some((public, pin.addr.clone()));
+                self.refreshed = true;
+                return pin;
+            }
+            println!("[WAN] FRESH CONTACT NO LONGER USABLE");
+        }
+        self.route.target(original)
     }
 
     fn retry(&mut self) -> Duration {
@@ -395,7 +433,8 @@ async fn supervise(
         // file was revoked and reapproved during STUN with identical bytes.
         let approval = remote.clone();
         let prepare = async {
-            let candidate = Candidate::reserve(port, local).await?;
+            let until = progress.hint.as_ref().map(|h| h.until);
+            let candidate = Candidate::rebind(port, local, until).await?;
             port = candidate.bind.port();
             if last_public != Some(candidate.public) {
                 candidate.announce(key.public().to_peer_id())?;
@@ -411,7 +450,7 @@ async fn supervise(
             progress = Progress::new(mode);
         }
         if let Ok((local, approved)) = prepared {
-            let pin = progress.target(&approved.direct);
+            let pin = progress.target(&approved.direct, local.public);
             if pin.peer != approved.direct.peer || pin.peer == key.public().to_peer_id() {
                 return Err("self contact".into());
             }
@@ -559,6 +598,9 @@ async fn connected(
                     let opts = DialOpts::peer_id(pin.peer).addresses(vec![pin.addr.clone()]);
                     let opts = if punch { opts.override_role().allocate_new_port().build() } else { opts.build() };
                     dial = Some(opts.connection_id());
+                    if progress.refreshed {
+                        println!("[WAN] FRESH CONTACT ATTEMPT");
+                    }
                     swarm.dial(opts)?;
                 }
                 SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
@@ -579,6 +621,9 @@ async fn connected(
                     }
                     if !path::timed_out(&route, &error) {
                         return Err("link unavailable".into());
+                    }
+                    if progress.refreshed {
+                        println!("[WAN] FRESH CONTACT HANDSHAKE TIMED OUT");
                     }
                     if let Some(helper) = &meeting {
                         return meet::follow(&mut swarm, key, local, pin, helper, progress).await;
@@ -636,6 +681,14 @@ async fn connected(
                         match mode {
                             Mode::Node { .. } => { finishing = false; }
                             #[cfg(any(test, feature = "demo-quic-fixture"))]
+                            Mode::Probe => {
+                                replies = replies.saturating_add(1);
+                                if replies >= 2 {
+                                    println!("[WAN] DIRECT CONFIRMED AFTER MEETING");
+                                    finishing = true;
+                                }
+                            }
+                            #[cfg(any(test, feature = "demo-quic-fixture"))]
                             Mode::Check | Mode::Move | Mode::Follow => {
                                 if replies == 0 {
                                     progress.epochs = progress.epochs.saturating_add(1);
@@ -676,11 +729,13 @@ async fn connected(
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     use std::io::BufRead;
-    let usage = "wan-link-check auto|loopback [--move|--follow]";
-    let mode = match args.as_slice() {
-        [_] => Mode::Check,
-        [_, flag] if flag == "--move" => Mode::Move,
-        [_, flag] if flag == "--follow" => Mode::Follow,
+    let usage = "wan-link-check auto|loopback [--move|--follow|--meet-move|--meet-follow]";
+    let (mode, meeting) = match args.as_slice() {
+        [_] => (Mode::Check, false),
+        [_, flag] if flag == "--move" => (Mode::Move, false),
+        [_, flag] if flag == "--follow" => (Mode::Follow, false),
+        [_, flag] if flag == "--meet-move" => (Mode::Move, true),
+        [_, flag] if flag == "--meet-follow" => (Mode::Follow, true),
         _ => return Err(usage.into()),
     };
     let local = match &args[..1] {
@@ -691,30 +746,45 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     let mut stop = crate::node_shutdown::Signals::install()?;
     let test = async {
         let key = Keypair::generate_ed25519();
-        let (tx, rx) = watch::channel(None);
+        let (tx, mut rx) = watch::channel(None);
+        let limit = if meeting {
+            MAX_CONTACT * 2
+        } else {
+            MAX_CONTACT
+        };
         let input = async {
             let (send, receive) = tokio::sync::oneshot::channel();
             std::thread::Builder::new().spawn(move || {
                 let mut line = Vec::new();
-                let mut reader = std::io::stdin().lock().take((MAX_CONTACT + 1) as u64);
+                let mut reader = std::io::stdin().lock().take((limit + 1) as u64);
                 if reader.read_until(b'\n', &mut line).is_ok() {
                     let _ = send.send(line);
                 }
             })?;
             let line = receive.await?;
-            if line.len() > MAX_CONTACT {
+            if line.len() > limit {
                 return Err("oversized contact".into());
             }
             let raw = std::str::from_utf8(&line).map_err(|_| "invalid contact")?;
             let value = raw.strip_suffix('\n').ok_or("missing contact")?;
-            let pin = Pin::parse(value.strip_suffix('\r').unwrap_or(value), local)?;
-            tx.send(Some(Approval::direct(pin)))
-                .map_err(|_| "contact rejected")?;
+            let approved =
+                probe::approval(value.strip_suffix('\r').unwrap_or(value), local, meeting)?;
+            tx.send(Some(approved)).map_err(|_| "contact rejected")?;
             std::future::pending::<Result<(), Error>>().await
+        };
+        let run = async {
+            if meeting {
+                let socket = Candidate::reserve(0, local).await?;
+                socket.announce(key.public().to_peer_id())?;
+                let (here, approved) = socket.ready(&mut rx).await?;
+                probe::exercise(&key, here, approved, mode == Mode::Move).await
+            } else {
+                supervise(&key, 0, local, rx, mode).await
+            }
         };
         tokio::select! {
             result = input => result,
-            result = supervise(&key, 0, local, rx, mode) => result
+            result = run => result
         }
     };
     tokio::select! {
