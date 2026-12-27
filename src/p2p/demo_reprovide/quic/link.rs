@@ -405,10 +405,13 @@ struct Progress {
     failures: u32,
     tried_relay: bool,
     hint: Option<meet::Hint>,
+    release_until: Option<Instant>,
     refreshed: bool,
     last_pair: Option<(SocketAddrV4, libp2p::Multiaddr)>,
     #[cfg(test)]
     relay_replies: usize,
+    #[cfg(test)]
+    direct_requests: usize,
     #[cfg(any(test, feature = "demo-quic-fixture"))]
     epochs: u32,
     #[cfg(any(test, feature = "demo-quic-fixture"))]
@@ -424,10 +427,13 @@ impl Progress {
             failures: 0,
             tried_relay: false,
             hint: None,
+            release_until: None,
             refreshed: false,
             last_pair: None,
             #[cfg(test)]
             relay_replies: 0,
+            #[cfg(test)]
+            direct_requests: 0,
             #[cfg(any(test, feature = "demo-quic-fixture"))]
             epochs: 0,
             #[cfg(any(test, feature = "demo-quic-fixture"))]
@@ -452,6 +458,16 @@ impl Progress {
         self.route.target(original)
     }
 
+    // A closing standby socket can outlive the first retry delay. Allow
+    // one bounded same-port bind, including the time spent in backoff.
+    // A signed hint always supplies its own deadline, even if expired.
+    fn bind_deadline(&mut self) -> Option<Instant> {
+        self.hint
+            .as_ref()
+            .map(|h| h.until)
+            .or(self.release_until.take())
+    }
+
     fn retry(&mut self) -> Duration {
         let delay = (2u64 << self.failures.min(5)).min(60);
         self.failures = self.failures.saturating_add(1);
@@ -473,7 +489,7 @@ async fn supervise(
         // file was revoked and reapproved during STUN with identical bytes.
         let approval = remote.clone();
         let prepare = async {
-            let until = progress.hint.as_ref().map(|h| h.until);
+            let until = progress.bind_deadline();
             let candidate = Candidate::rebind(port, local, until).await?;
             port = candidate.bind.port();
             if last_public != Some(candidate.public) {
@@ -514,6 +530,10 @@ async fn supervise(
                 result = connected(key, local, &pin, approved.helpers(), &mut progress, mode) => match result {
                     Ok(End::Complete) => return Ok(()),
                     Ok(End::Reprobe) => println!("[WAN] RETRY WITH FRESH CONTACT"),
+                    Ok(End::HelpersExhausted) => {
+                        println!("[WAN] MEET HELPERS EXHAUSTED");
+                        progress.release_until = Some(Instant::now() + Duration::from_secs(5));
+                    }
                     Ok(End::Rejected) => {
                         status("rejected");
                         remote.changed().await?;
@@ -548,6 +568,7 @@ fn fresh_reply<T: Eq>(
 
 enum End {
     Reprobe,
+    HelpersExhausted,
     Complete,
     Rejected,
 }
@@ -688,6 +709,10 @@ async fn connected(
                     rr::Message::Request { request, channel, .. } => {
                         swarm.behaviour_mut().rpc.heartbeat.send_response(channel, progress.route.pong(request))
                             .map_err(|_| "heartbeat response failed")?;
+                        #[cfg(test)]
+                        if relay_until.is_none() {
+                            progress.direct_requests += 1;
+                        }
                     }
                     rr::Message::Response { request_id, response } => {
                         if relay_until.is_some() {

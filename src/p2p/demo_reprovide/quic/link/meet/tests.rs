@@ -169,11 +169,17 @@ fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
     assert_eq!(again.pending.until, later + VALID);
     assert!(again.offer.is_some());
     progress.hint = again.offer.take();
+    progress.release_until = Some(later + WAIT);
+    assert_eq!(progress.bind_deadline(), Some(later + VALID));
+    assert!(progress.release_until.is_none());
     assert_eq!(
         progress.target(&original, "127.0.0.1:5001".parse().unwrap()),
         original
     );
     assert!(progress.hint.is_none() && !progress.refreshed);
+    progress.release_until = Some(later + POLL);
+    assert_eq!(progress.bind_deadline(), Some(later + POLL));
+    assert_eq!(progress.bind_deadline(), None);
     assert_eq!(progress.last_pair, Some(baseline));
 }
 
@@ -295,6 +301,85 @@ async fn wrong_helper_identity_never_contacts_the_standby() {
         _ = sleep(Duration::from_secs(12)) => panic!("no identity decision"),
     }
     assert!(progress.hint.is_none() && progress.last_pair.is_none());
+}
+
+// Run the actual node supervisor with one immutable approval. Only the
+// returning partner uses a bounded probe so the test can finish on success.
+#[tokio::test]
+async fn node_retries_direct_after_both_helpers_time_out_without_reapproval() {
+    use super::super::{supervise, Approval};
+    use tokio::sync::watch;
+
+    let mut a = Keypair::generate_ed25519();
+    let mut b = Keypair::generate_ed25519();
+    // A initiates an ordinary QUIC dial, B opens the complementary path.
+    if a.public().to_peer_id() < b.public().to_peer_id() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let left = Candidate::reserve(0, true).await.unwrap();
+    let right = Candidate::reserve(0, true).await.unwrap();
+    let primary = Candidate::reserve(0, true).await.unwrap();
+    let standby = Candidate::reserve(0, true).await.unwrap();
+    let (here, there) = (local(left.bind), local(right.bind));
+    let approval = Approval {
+        direct: pin(&b, there.public),
+        via: Some(pin(&Keypair::generate_ed25519(), primary.bind)),
+        standby: Some(pin(&Keypair::generate_ed25519(), standby.bind)),
+    };
+    let (_keep, rx) = watch::channel(Some(approval));
+    let mode = Mode::Node {
+        roaming: true,
+        backup: Some(Backup::MeetDual),
+    };
+    drop(left);
+    let node = supervise(&a, here.bind.port(), true, rx, mode);
+    let partner = async {
+        let mut buf = [0; 2048];
+        let mut main_buf = [0; 2048];
+        let mut other_buf = [0; 2048];
+        // Consume initial retransmissions as they arrive. Later destinations
+        // cannot be used early, even if the earlier sockets are also ready.
+        let mut previous = None;
+        for expected in [there.bind, primary.bind, standby.bind, there.bind] {
+            loop {
+                let (destination, packet) = tokio::select! {
+                    biased;
+                    result = standby.socket.recv_from(&mut other_buf) => (standby.bind, result),
+                    result = primary.socket.recv_from(&mut main_buf) => (primary.bind, result),
+                    result = right.socket.recv_from(&mut buf) => (there.bind, result),
+                };
+                let (_, from) = packet.unwrap();
+                assert_eq!(from, std::net::SocketAddr::V4(here.public));
+                if Some(destination) != previous {
+                    assert_eq!(destination, expected);
+                    previous = Some(destination);
+                    break;
+                }
+            }
+        }
+        drop(right);
+        let mut observed = Progress::new(Mode::Probe);
+        let result = connected(
+            &b,
+            there,
+            &pin(&a, here.public),
+            [None, None],
+            &mut observed,
+            Mode::Probe,
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(End::Complete)),
+            "B needs two fresh direct responses"
+        );
+        // A only issues its next request after validating the first reply.
+        assert!(observed.direct_requests >= 2);
+    };
+    tokio::select! {
+        result = node => panic!("node stopped before recovery: {result:?}"),
+        _ = partner => {},
+        _ = sleep(Duration::from_secs(52)) => panic!("no direct recovery after both helpers timed out"),
+    }
 }
 
 #[tokio::test]

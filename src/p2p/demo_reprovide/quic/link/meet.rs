@@ -345,7 +345,10 @@ pub(super) async fn follow(
     };
     match session(swarm, key, local, target, secondary, progress).await? {
         Finish::End(end) => Ok(end),
-        Finish::Unavailable(reason) => Err(failed(reason)),
+        Finish::Unavailable(reason) => {
+            println!("[WAN] MEET {reason}");
+            Ok(End::HelpersExhausted)
+        }
     }
 }
 
