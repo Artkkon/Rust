@@ -335,6 +335,12 @@ With `demo-quic`, the opt-in `meet` mode can exchange a new contact after a dire
 
 This mode needs a reachable helper with an unchanged endpoint. NAT can prevent a new source from reaching it, or cause STUN and QUIC to see different addresses. An approval does not grant connectivity. The helper's deadline is absolute. An expired helper must be replaced explicitly. A successful process exit at expiry only reports that the time window ended. Check both endpoints for proof of contact.
 
+#### Check helper reachability
+
+Before a live move, run the exercise below with `rust wan-meet passive <first-pin> <second-pin> 75` on the helper. It uses STUN for its own mapping and accepts incoming QUIC. It never initiates a connection to either participant. A successful `auto` startup can depend on simultaneous traffic to already known endpoints. If the same pair cannot register in `passive`, that helper has not demonstrated reachability from a new endpoint. Compare the client milestones and count the helper's `MEET PARTICIPANT AUTHENTICATED` events. The exit code on expiry says nothing about reachability.
+
+On a dedicated host with a directly assigned public IPv4 address, an operator can append `--listen <public-ipv4:port>` to the `passive` command. This skips STUN on the helper and binds the exact advertised socket. The address must be present on that host. Use one literal address and an available UDP port of 1024 or higher. There is no wildcard bind, address translation, listener installation or firewall change. The same two pinned identities, source checks and 45 to 300 second limit apply. Endpoints still use their own STUN mappings. This option is separate from changing network configuration on any existing node.
+
 #### Reproduce a one-sided interruption
 
 Use the `demo-quic-fixture` build and three disposable processes. This exercise starts at the helper to isolate re-registration. It does not change the network interface or emulate a change of provider.

@@ -171,33 +171,69 @@ impl Desk {
     }
 }
 
+const USAGE: &str = "wan-meet auto|loopback|passive <first-pin> <second-pin> <45..300 seconds> [--listen <public-ipv4:port> (passive only)]";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Binding {
+    Loopback,
+    Auto,
+    Passive,
+    Public(std::net::SocketAddrV4),
+}
+
+impl Binding {
+    fn parse(name: &std::ffi::OsStr, tail: &[OsString], me: PeerId) -> Result<Self, Error> {
+        match (name.to_str(), tail) {
+            (Some("loopback"), []) => Ok(Self::Loopback),
+            (Some("auto"), []) => Ok(Self::Auto),
+            (Some("passive"), []) => Ok(Self::Passive),
+            (Some("passive"), [option, literal]) if option == "--listen" => {
+                let text = literal.to_str().ok_or(USAGE)?;
+                let socket: std::net::SocketAddrV4 = text.parse().map_err(|_| USAGE)?;
+                if socket.to_string() != text {
+                    return Err(USAGE.into());
+                }
+                super::checked_pin(me, socket, false)?;
+                Ok(Self::Public(socket))
+            }
+            _ => Err(USAGE.into()),
+        }
+    }
+
+    async fn addresses(self) -> Result<(Multiaddr, Multiaddr), Error> {
+        // With an explicit public socket the listen and advertised addresses
+        // must be identical. No wildcard, port forwarding or STUN override.
+        if let Self::Public(socket) = self {
+            let addr = path::quic_addr(socket);
+            return Ok((addr.clone(), addr));
+        }
+        let socket = Candidate::reserve(0, self == Self::Loopback).await?;
+        Ok((path::quic_addr(socket.bind), path::quic_addr(socket.public)))
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
-    let usage = "wan-meet auto|loopback <first-pin> <second-pin> <45..300 seconds>";
-    let [mode, first, second, seconds] = args.as_slice() else {
-        return Err(usage.into());
+    let [mode, first, second, seconds, tail @ ..] = args.as_slice() else {
+        return Err(USAGE.into());
     };
-    let local = match mode.to_str() {
-        Some("loopback") => true,
-        Some("auto") => false,
-        _ => return Err(usage.into()),
-    };
+    let key = Keypair::generate_ed25519();
+    let binding = Binding::parse(mode, tail, key.public().to_peer_id())?;
+    let local = binding == Binding::Loopback;
     let seconds = seconds
         .to_str()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|t| (45..=300).contains(t))
-        .ok_or(usage)?;
-    let a = Pin::parse(first.to_str().ok_or(usage)?, local)?;
-    let b = Pin::parse(second.to_str().ok_or(usage)?, local)?;
+        .ok_or(USAGE)?;
+    let a = Pin::parse(first.to_str().ok_or(USAGE)?, local)?;
+    let b = Pin::parse(second.to_str().ok_or(USAGE)?, local)?;
     if a.peer == b.peer || a.addr == b.addr {
-        return Err(usage.into());
+        return Err(USAGE.into());
     }
     let mut stop = crate::node_shutdown::Signals::install()?;
     let task = async {
-        let socket = Candidate::reserve(0, local).await?;
-        let (bind, public) = (path::quic_addr(socket.bind), path::quic_addr(socket.public));
-        drop(socket);
-        serve([a, b], Keypair::generate_ed25519(), local, bind, public).await
+        let (bind, public) = binding.addresses().await?;
+        serve([a, b], key, binding, bind, public).await
     };
     tokio::select! {
         result=task=>result,
@@ -212,7 +248,7 @@ pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
 pub(super) async fn serve(
     pins: [Pin; 2],
     key: Keypair,
-    local: bool,
+    binding: Binding,
     listen: Multiaddr,
     public: Multiaddr,
 ) -> Result<(), Error> {
@@ -226,15 +262,16 @@ pub(super) async fn serve(
         broker: key.public().to_peer_id(),
         peers: [pins[0].peer, pins[1].peer],
         live: [None, None],
-        local,
+        local: binding == Binding::Loopback,
     };
     let mut allowed = Allow::default();
     for p in desk.peers {
         allowed.allow_peer(p);
     }
+    let active = binding == Binding::Auto;
     let limits = ConnectionLimits::default()
         .with_max_pending_incoming(Some(4))
-        .with_max_pending_outgoing(Some(2))
+        .with_max_pending_outgoing(Some(if active { 2 } else { 0 }))
         .with_max_established(Some(2))
         .with_max_established_per_peer(Some(1));
     let mut swarm = SwarmBuilder::with_existing_identity(key)
@@ -263,7 +300,7 @@ pub(super) async fn serve(
             } if listener_id == listener && address == listen => {
                 println!("MEET {}", public.clone().with(Protocol::P2p(desk.broker)));
                 std::io::stdout().flush()?;
-                if !local {
+                if active {
                     // Only operator-supplied initial destinations can initiate a punch.
                     for pin in &pins {
                         swarm.dial(
@@ -296,7 +333,10 @@ pub(super) async fn serve(
                 peer_id,
                 connection_id,
                 ..
-            } => desk.detach(peer_id, connection_id),
+            } => {
+                desk.detach(peer_id, connection_id);
+                println!("MEET PARTICIPANT DISCONNECTED");
+            }
             SwarmEvent::Behaviour(ServerEvent::Exchange(rr::Event::Message {
                 peer,
                 connection_id,
@@ -326,6 +366,44 @@ mod tests {
     use super::super::Local;
     use super::*;
     use std::net::SocketAddrV4;
+
+    #[tokio::test]
+    async fn passive_helper_requires_an_explicit_literal_for_a_fixed_public_binding() {
+        let me = Keypair::generate_ed25519().public().to_peer_id();
+        let parse = |mode: &str, extra: &[&str]| {
+            let args = extra.iter().map(OsString::from).collect::<Vec<_>>();
+            Binding::parse(mode.as_ref(), &args, me)
+        };
+        assert_eq!(parse("auto", &[]).unwrap(), Binding::Auto);
+        assert_eq!(parse("loopback", &[]).unwrap(), Binding::Loopback);
+        assert_eq!(parse("passive", &[]).unwrap(), Binding::Passive);
+        assert!(parse("passive", &["--listen"]).is_err());
+        assert!(parse("passive", &["--listen", "1.1.1.1:4050", "extra"]).is_err());
+        for mode in ["auto", "loopback", "unknown"] {
+            assert!(parse(mode, &["--listen", "1.1.1.1:4050"]).is_err());
+        }
+        for bad in [
+            "0.0.0.0:4000",
+            "127.0.0.1:4000",
+            "10.0.0.1:4000",
+            "169.254.1.1:4000",
+            "100.64.0.1:4000",
+            "192.0.2.1:4000",
+            "198.18.1.2:4000",
+            "1.1.1.1:0",
+            "1.1.1.1:80",
+            "1.1.1.1:04050",
+            "host:4050",
+            "[::]:4050",
+        ] {
+            assert!(parse("passive", &["--listen", bad]).is_err());
+        }
+        // Pure address construction only. Never bind or contact this example.
+        let fixed = parse("passive", &["--listen", "1.1.1.1:4050"]).unwrap();
+        let (bind, public) = fixed.addresses().await.unwrap();
+        assert_eq!(bind, public);
+        assert_eq!(bind, path::quic_addr("1.1.1.1:4050".parse().unwrap()));
+    }
 
     fn ask(ordinal: u8) -> Challenge {
         Challenge {

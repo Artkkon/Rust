@@ -193,7 +193,7 @@ async fn stationary_node_keeps_its_helper_path_across_a_long_peer_interruption()
     let service = service::serve(
         [original_a.clone(), original_b.clone()],
         helper,
-        true,
+        service::Binding::Loopback,
         via.addr.clone(),
         via.addr.clone(),
     );
@@ -277,7 +277,7 @@ async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval()
     let service = service::serve(
         [original_a.clone(), original_b.clone()],
         helper,
-        true,
+        service::Binding::Loopback,
         via.addr.clone(),
         via.addr.clone(),
     );
