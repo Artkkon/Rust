@@ -88,13 +88,21 @@ impl std::error::Error for DirectError {
     }
 }
 pub(super) fn timed_out(route: &Route, error: &DialError) -> bool {
+    handshake_timeout(error, |addr| route.accepts(route.remote_peer, addr))
+}
+
+pub(super) fn helper_timed_out(pin: &Pin, error: &DialError) -> bool {
+    handshake_timeout(error, |addr| pin.matches(pin.peer, addr))
+}
+
+fn handshake_timeout(error: &DialError, accepts: impl FnOnce(&Multiaddr) -> bool) -> bool {
     let DialError::Transport(failures) = error else {
         return false;
     };
     let [(addr, TransportError::Other(e))] = failures.as_slice() else {
         return false;
     };
-    if !route.accepts(route.remote_peer, addr) {
+    if !accepts(addr) {
         return false;
     }
     let mut cause: Option<&(dyn std::error::Error + 'static)> = e.get_ref().map(|e| e as _);
@@ -255,6 +263,12 @@ pub(super) fn dial_helper<B: NetworkBehaviour>(
     let id = opts.connection_id();
     swarm.dial(opts).map_err(|_| "pair helper unreachable")?;
     Ok(id)
+}
+
+// Remove the previous helper before admitting the next one on this socket.
+// The allow-list also closes an existing authenticated connection.
+pub(super) fn retire_helper<B: NetworkBehaviour>(swarm: &mut Swarm<Endpoint<B>>, peer: PeerId) {
+    swarm.behaviour_mut().allowed.disallow_peer(peer);
 }
 
 pub(super) async fn circuit<B: NetworkBehaviour>(

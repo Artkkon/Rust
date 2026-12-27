@@ -315,7 +315,7 @@ To exercise UDP rebinding with the fixture build, start `rust wan-link-check aut
 
 The ordinary `rust p2p <port>` process can use one explicitly approved Circuit Relay v2 session when a direct QUIC handshake times out. Both nodes need the `demo-quic` build, the peer and contact settings above, and `DECENTRALHOST_WAN_ROAM=1`. The control channel cannot fetch a snapshot or host a workload.
 
-1. Choose one node to reserve the circuit (`DECENTRALHOST_WAN_RELAY=reserve`) and the other to dial it (`DECENTRALHOST_WAN_RELAY=dial`). Set these variables before starting each node. A missing relay setting or `0` keeps the direct-only policy. The [pair contact exchange](#automatic-contact-exchange-for-a-pinned-pair) uses its own `meet` mode. Use fresh, empty contact paths for an isolated test.
+1. Choose one node to reserve the circuit (`DECENTRALHOST_WAN_RELAY=reserve`) and the other to dial it (`DECENTRALHOST_WAN_RELAY=dial`). Set these variables before starting each node. A missing relay setting or `0` keeps the direct-only policy. The [pair contact exchange](#automatic-contact-exchange-for-a-pinned-pair) uses `meet` or [the optional `meet-dual` mode](#optional-standby-helper). Use fresh, empty contact paths for an isolated test.
 2. Collect both current `DH_WAN_CONTACT` values via a trusted coordinator. Start `rust demo-quic-relay auto <reserver-pin> <dialer-pin>` on a third reachable machine. This short-lived relay accepts exactly those two endpoints in those roles. Confirm that its `RELAY` output is the intended third peer and address.
 3. On each node atomically install **one** UTF-8 contact file. Line 1 is the other node's approved full QUIC address. Line 2 is the relay's approved full QUIC address, in the same format including its PeerId. Omit the output labels. A one-line file authorizes only the direct path. Extra lines, overlapping pins and an unauthorized relay are rejected. Keep the files private. Removing or changing the approval interrupts the current attempt at the next file check.
 4. A matching direct handshake timeout permits one circuit attempt for that approval. A peer mismatch, invalid response or unrelated transport error cannot trigger a fallback. `DH_WAN_STATUS:relaying` means setup. Only a fresh response from the pinned partner over the authenticated circuit gives `DH_WAN_STATUS:relayed`. Desktop expires both direct and relayed confirmations after ten seconds without a fresh response. Relay responses never teach the node a direct address.
@@ -335,6 +335,24 @@ With `demo-quic`, the opt-in `meet` mode can exchange a new contact after a dire
 
 This mode needs a reachable helper with an unchanged endpoint. NAT can prevent a new source from reaching it, or cause STUN and QUIC to see different addresses. An approval does not grant connectivity. The helper's deadline is absolute. An expired helper must be replaced explicitly. A successful process exit at expiry only reports that the time window ended. Check both endpoints for proof of contact.
 
+#### Optional standby helper
+
+For a pair with two approved helpers, set `DECENTRALHOST_WAN_ROAM=1` and `DECENTRALHOST_WAN_RELAY=meet-dual` on **both** nodes. Keep `DECENTRALHOST_WAN_PEER` and `DECENTRALHOST_WAN_CONTACT` as above. Start two independent `wan-meet` processes for the same pair. Allow enough time for both attempts within each helper's 45 to 300 second lifetime. Check reachability from both nodes, preferably in [passive mode](#check-helper-reachability). Both helpers can learn the pair's identities and public endpoints.
+
+Use the same helper order at both ends. Atomically install exactly three full QUIC pins in each private contact file, one per line in UTF-8 without a BOM (LF or CRLF, up to 160 bytes per line including its terminator).
+
+```text
+<partner-pin>
+<primary-helper-pin>
+<standby-helper-pin>
+```
+
+All three PeerIds and all three sockets must be distinct. Removing a line, changing a pin or removing the file cancels the current approval on the next check. A new helper identity needs explicit approval. Other modes reject a third pin.
+
+- A direct handshake timeout starts the primary attempt. If only one partner reaches the primary, successful helper polls alone cannot keep it there. The primary gets 15 seconds for the first signed partner response and 20 seconds after each valid response. The standby gets 30 seconds. A proof still expires after eight seconds.
+- A matching helper handshake timeout, a lost connection, a poll timeout or the absence of fresh proof permits one switch. The node retires the primary before dialing the standby on the same UDP listener. It starts a fresh challenge and drops any uncommitted proposal. A wrong identity or invalid proof stops the attempt without switching. There is no discovery or concurrent polling.
+- `standby` means the node is connecting to the second helper. Only a fresh partner proof produces `paired`. A separate direct heartbeat is required for `verified`. If both helpers are unavailable the ordinary node backs off and starts again with the direct path. Neither helper relays application data.
+
 #### Check helper reachability
 
 Before a live move, run the exercise below with `rust wan-meet passive <first-pin> <second-pin> 75` on the helper. It uses STUN for its own mapping and accepts incoming QUIC. It never initiates a connection to either participant. A successful `auto` startup can depend on simultaneous traffic to already known endpoints. If the same pair cannot register in `passive`, that helper has not demonstrated reachability from a new endpoint. Compare the client milestones and count the helper's `MEET PARTICIPANT AUTHENTICATED` events. The exit code on expiry says nothing about reachability.
@@ -350,7 +368,9 @@ Use the `demo-quic-fixture` build and three disposable processes. This exercise 
 3. Check both endpoints for `paired`. The moving client drops its transport after the initial 12-second observation period. After 12 more seconds it requests a different UDP port with the same temporary identity. The stationary client should report `stale` and keep polling. The changed address can reach its partner only through the helper.
 4. Look for `MEET RETRY AGREED` on both clients. This only confirms contact exchange. Each client must print `DIRECT CONFIRMED AFTER MEETING` after two direct heartbeat replies and exit with code 0. No second fallback is used. A helper timeout, a missing fresh proof or a direct timeout fails the exercise.
 
-Fixed diagnostic messages distinguish `MEET HELPER UNAVAILABLE`, `MEET HELPER CONNECTED`, `MEET POLL FAILED`, `MEET PROOF EXPIRED`, `MEET NO FRESH PROOF` and `FRESH CONTACT HANDSHAKE TIMED OUT`. They report the last observed stage. They cannot identify which router, filter or network caused a loss. Keep the initial contact records private.
+For a local four-process check, use `rust wan-link-check loopback --meet-move --standby` and `rust wan-link-check loopback --meet-follow --standby`. Start two instances of `rust wan-meet loopback <moving-pin> <stationary-pin> 120`. Give each client one private stdin line containing `<partner-pin> <primary-helper-pin> <standby-helper-pin>` separated by single spaces. Both clients have 110 seconds including setup. The moving client observes the initial pairing for 26 seconds before the 12-second interruption. With a healthy primary the standby should receive no registrations. The Rust test `one_sided_primary_loss_converges_on_the_standby_after_two_moves` simulates asymmetric loss with a silent local UDP socket. Run it with `cargo test --locked --offline --bin rust --features demo-quic-fixture one_sided_primary_loss`.
+
+Fixed diagnostic messages distinguish `MEET SWITCH TO STANDBY`, `MEET HELPER UNAVAILABLE`, `MEET HELPER CONNECTED`, `MEET POLL FAILED`, `MEET PROOF EXPIRED`, `MEET NO FRESH PROOF` and `FRESH CONTACT HANDSHAKE TIMED OUT`. They report the last observed stage. They cannot identify which router, filter or network caused a loss. Keep the initial contact records private.
 
 ### Native signed session
 

@@ -144,7 +144,7 @@ fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
     let baseline = (here.public, original.addr.clone());
     progress.last_pair = Some(baseline.clone());
     let start = Instant::now();
-    let mut window = Window::new([1; 16], start);
+    let mut window = Window::new([1; 16], start, false);
     window.confirmed(&mut progress, here, &original, moved.clone(), start);
     assert!(window.offer.is_some() && window.paired);
     assert_eq!(progress.target(&original, here.public), original);
@@ -162,8 +162,11 @@ fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
     // A replacement session may propose the same move again. Even an
     // agreed proposal is unusable if our own mapping changes a second time.
     let later = start + Duration::from_secs(17);
-    let mut again = Window::new([1; 16], later);
+    let mut again = Window::new([1; 16], later, true);
+    assert_eq!(again.stop, later + PRIMARY_WAIT);
     again.confirmed(&mut progress, here, &original, moved, later);
+    assert_eq!(again.stop, later + PRIMARY_REJOIN);
+    assert_eq!(again.pending.until, later + VALID);
     assert!(again.offer.is_some());
     progress.hint = again.offer.take();
     assert_eq!(
@@ -178,6 +181,15 @@ fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
 // authenticated helper path. Only the mobile side changes UDP socket.
 #[tokio::test]
 async fn stationary_node_keeps_its_helper_path_across_a_long_peer_interruption() {
+    interrupt_one(false).await;
+}
+
+#[tokio::test]
+async fn healthy_primary_handles_a_move_without_a_single_standby_packet() {
+    interrupt_one(true).await;
+}
+
+async fn interrupt_one(dual: bool) {
     use super::super::{probe::exercise, Approval};
 
     let a = Keypair::generate_ed25519();
@@ -197,10 +209,14 @@ async fn stationary_node_keeps_its_helper_path_across_a_long_peer_interruption()
         via.addr.clone(),
         via.addr.clone(),
     );
+    let silent = Candidate::reserve(0, true).await.unwrap();
+    let standby = dual.then(|| pin(&Keypair::generate_ed25519(), silent.bind));
+    let mut packet = [0; 1536];
     drop((left, right, center));
     let approved = |direct| Approval {
         direct,
         via: Some(via.clone()),
+        standby: standby.clone(),
     };
     let clients = async {
         tokio::try_join!(
@@ -212,7 +228,8 @@ async fn stationary_node_keeps_its_helper_path_across_a_long_peer_interruption()
     tokio::select! {
         result = service => panic!("helper ended early: {result:?}"),
         _ = clients => {},
-        _ = sleep(Duration::from_secs(52)) => panic!("missing direct confirmation"),
+        _ = silent.socket.recv_from(&mut packet), if dual => panic!("healthy primary abandoned"),
+        _ = sleep(Duration::from_secs(if dual { 68 } else { 52 })) => panic!("missing direct confirmation"),
     }
 }
 
@@ -241,7 +258,56 @@ async fn same_socket_rebind_is_bounded_and_never_chooses_a_different_port() {
 }
 
 #[tokio::test]
+async fn wrong_helper_identity_never_contacts_the_standby() {
+    use super::super::{probe::meet_only, Approval};
+    let client = Keypair::generate_ed25519();
+    let partner = Keypair::generate_ed25519();
+    let real_helper = Keypair::generate_ed25519();
+    let wrong = Keypair::generate_ed25519();
+    let left = Candidate::reserve(0, true).await.unwrap();
+    let right = Candidate::reserve(0, true).await.unwrap();
+    let primary = Candidate::reserve(0, true).await.unwrap();
+    let standby = Candidate::reserve(0, true).await.unwrap();
+    let here = local(left.bind);
+    let remote = pin(&partner, right.bind);
+    let via = pin(&wrong, primary.bind);
+    let approval = Approval {
+        direct: remote.clone(),
+        via: Some(via.clone()),
+        standby: Some(pin(&Keypair::generate_ed25519(), standby.bind)),
+    };
+    let service = service::serve(
+        [pin(&client, here.public), remote],
+        real_helper,
+        service::Binding::Loopback,
+        via.addr.clone(),
+        via.addr.clone(),
+    );
+    drop((left, primary));
+    let mut progress = Progress::new(Mode::Probe);
+    let mut packet = [0; 1536];
+    tokio::select! {
+        result = service => panic!("unexpected server exit: {result:?}"),
+        result = meet_only(&client, here, &approval, &mut progress) => {
+            assert!(matches!(result, Ok(End::Rejected)), "a different identity must stop this approval");
+        }
+        _ = standby.socket.recv_from(&mut packet) => panic!("unexpected standby dial"),
+        _ = sleep(Duration::from_secs(12)) => panic!("no identity decision"),
+    }
+    assert!(progress.hint.is_none() && progress.last_pair.is_none());
+}
+
+#[tokio::test]
+async fn one_sided_primary_loss_converges_on_the_standby_after_two_moves() {
+    move_both(true).await;
+}
+
+#[tokio::test]
 async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval() {
+    move_both(false).await;
+}
+
+async fn move_both(dual: bool) {
     let a = Keypair::generate_ed25519();
     let b = Keypair::generate_ed25519();
     let helper = Keypair::generate_ed25519();
@@ -255,9 +321,26 @@ async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval()
     let original_a = pin(&a, a0.bind);
     let original_b = pin(&b, b0.bind);
     let via = pin(&helper, center.bind);
+    // Both clients pin the same primary identity. For B its local view
+    // of that endpoint is a silent socket. A gets valid but empty reports.
+    let first = Keypair::generate_ed25519();
+    let reachable = Candidate::reserve(0, true).await.unwrap();
+    let silent = Candidate::reserve(0, true).await.unwrap();
+    let from_a = pin(&first, reachable.bind);
+    let from_b = pin(&first, silent.bind);
+    let helpers_a = if dual {
+        [Some(&from_a), Some(&via)]
+    } else {
+        [Some(&via), None]
+    };
+    let helpers_b = if dual {
+        [Some(&from_b), Some(&via)]
+    } else {
+        [Some(&via), None]
+    };
     let mode = Mode::Node {
         roaming: true,
-        backup: Some(Backup::Meet),
+        backup: Some(if dual { Backup::MeetDual } else { Backup::Meet }),
     };
     let (mut sa, mut sb) = (Progress::new(mode), Progress::new(mode));
 
@@ -266,14 +349,21 @@ async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval()
     drop((old_a, old_b));
     let direct = async {
         tokio::try_join!(
-            connected(&a, a0, &original_b, Some(via.clone()), &mut sa, mode),
-            connected(&b, b0, &original_a, Some(via.clone()), &mut sb, mode)
+            connected(&a, a0, &original_b, helpers_a, &mut sa, mode),
+            connected(&b, b0, &original_a, helpers_b, &mut sb, mode)
         )
     };
     assert!(timeout(Duration::from_secs(3), direct).await.is_err());
     assert!(sa.route.local_changed(a1) && sb.route.local_changed(b1));
     let _hold = tokio::join!(released(a0.bind.port()), released(b0.bind.port()));
-    drop((new_a, new_b, center));
+    drop((new_a, new_b, center, reachable));
+    let primary = service::serve(
+        [original_a.clone(), original_b.clone()],
+        first,
+        service::Binding::Loopback,
+        from_a.addr.clone(),
+        from_a.addr.clone(),
+    );
     let service = service::serve(
         [original_a.clone(), original_b.clone()],
         helper,
@@ -283,8 +373,8 @@ async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval()
     );
     let clients = async {
         let result = tokio::try_join!(
-            connected(&a, a1, &original_b, Some(via.clone()), &mut sa, mode),
-            connected(&b, b1, &original_a, Some(via.clone()), &mut sb, mode)
+            connected(&a, a1, &original_b, helpers_a, &mut sa, mode),
+            connected(&b, b1, &original_a, helpers_b, &mut sb, mode)
         );
         assert!(
             matches!(result, Ok((End::Reprobe, End::Reprobe))),
@@ -293,8 +383,9 @@ async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval()
     };
     tokio::select! {
         result=service=>panic!("broker ended early: {result:?}"),
+        result=primary, if dual => panic!("primary ended early: {result:?}"),
         _=clients=>{},
-        _=sleep(Duration::from_secs(25))=>panic!("both contact updates must complete"),
+        _=sleep(Duration::from_secs(if dual { 46 } else { 25 }))=>panic!("both contact updates must complete"),
     }
     // The supervisor retries after a two-second backoff.
     sleep(Duration::from_secs(2)).await;
@@ -317,8 +408,8 @@ async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval()
     assert_eq!(sb.route.target(&original_a), original_a);
     let direct = async {
         tokio::try_join!(
-            connected(&a, a1, &target_b, Some(via.clone()), &mut sa, mode),
-            connected(&b, b1, &target_a, Some(via.clone()), &mut sb, mode)
+            connected(&a, a1, &target_b, helpers_a, &mut sa, mode),
+            connected(&b, b1, &target_a, helpers_b, &mut sb, mode)
         )
     };
     assert!(timeout(Duration::from_secs(3), direct).await.is_err());

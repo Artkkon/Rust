@@ -197,19 +197,31 @@ impl Hint {
 // partner disappears, keep the working helper path briefly while it rebinds.
 // A successful poll alone can never extend this window or authorize a dial.
 const WAIT: Duration = Duration::from_secs(30);
+// A healthy primary with only one participant must yield to the standby.
+// After pairing, allow a little more time for a peer to re-register and
+// complete a fresh round trip. Neither interval changes the proof TTL.
+const PRIMARY_WAIT: Duration = Duration::from_secs(15);
+const PRIMARY_REJOIN: Duration = Duration::from_secs(20);
 
 struct Window {
     pending: Pending,
     stop: Instant,
+    rejoin: Duration,
     paired: bool,
     offer: Option<Hint>,
 }
 
 impl Window {
-    fn new(epoch: Nonce, now: Instant) -> Self {
+    fn new(epoch: Nonce, now: Instant, has_standby: bool) -> Self {
+        let (initial, rejoin) = if has_standby {
+            (PRIMARY_WAIT, PRIMARY_REJOIN)
+        } else {
+            (WAIT, WAIT)
+        };
         Self {
             pending: Pending::new(epoch, now),
-            stop: now + WAIT,
+            stop: now + initial,
+            rejoin,
             paired: false,
             offer: None,
         }
@@ -256,7 +268,7 @@ impl Window {
             self.offer = None;
             progress.last_pair = Some(endpoints);
         }
-        self.stop = now + WAIT;
+        self.stop = now + self.rejoin;
         self.paired = true;
         progress.failures = 0;
     }
@@ -267,14 +279,85 @@ fn failed(stage: &'static str) -> Error {
     stage.into()
 }
 
+struct Attempt<'a> {
+    via: &'a Pin,
+    other: Option<&'a Pin>,
+    secondary: bool,
+}
+
+enum Finish {
+    End(End),
+    Unavailable(&'static str),
+}
+
+// A single QUIC listener and at most one helper connection. Never carry
+// a helper's pending nonce, response, readiness or proposal to its successor.
 pub(super) async fn follow(
     swarm: &mut Swarm<path::Endpoint<Link>>,
     key: &Keypair,
     local: Local,
     target: &Pin,
     via: &Pin,
+    standby: Option<&Pin>,
     progress: &mut Progress,
 ) -> Result<End, Error> {
+    let primary = Attempt {
+        via,
+        other: standby,
+        secondary: false,
+    };
+    let next = match session(swarm, key, local, target, primary, progress).await? {
+        Finish::End(end) => return Ok(end),
+        Finish::Unavailable(reason) => {
+            let next = standby.ok_or_else(|| failed(reason))?;
+            println!("[WAN] MEET {reason}");
+            next
+        }
+    };
+    path::retire_helper(swarm, via.peer);
+    let release = async {
+        while swarm.is_connected(&via.peer) {
+            match swarm.select_next_some().await {
+                SwarmEvent::ConnectionClosed { peer_id, .. } if peer_id == via.peer => break,
+                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(super::LinkEvent::Meeting(
+                    rr::Event::OutboundFailure { peer, .. } | rr::Event::Message { peer, .. },
+                ))) if peer == via.peer => {}
+                SwarmEvent::ListenerError { .. }
+                | SwarmEvent::ListenerClosed { .. }
+                | SwarmEvent::ConnectionEstablished { .. }
+                | SwarmEvent::Behaviour(_)
+                | SwarmEvent::OutgoingConnectionError { .. } => {
+                    return Err(failed("RELEASE FAILED"));
+                }
+                _ => {}
+            }
+        }
+        Ok::<(), Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), release)
+        .await
+        .map_err(|_| failed("RELEASE TIMED OUT"))??;
+    println!("[WAN] MEET SWITCH TO STANDBY");
+    let secondary = Attempt {
+        via: next,
+        other: Some(via),
+        secondary: true,
+    };
+    match session(swarm, key, local, target, secondary, progress).await? {
+        Finish::End(end) => Ok(end),
+        Finish::Unavailable(reason) => Err(failed(reason)),
+    }
+}
+
+async fn session(
+    swarm: &mut Swarm<path::Endpoint<Link>>,
+    key: &Keypair,
+    local: Local,
+    target: &Pin,
+    attempt: Attempt<'_>,
+    progress: &mut Progress,
+) -> Result<Finish, Error> {
+    let via = attempt.via;
     let me = key.public().to_peer_id();
     let outgoing = Pair {
         broker: via.peer,
@@ -288,13 +371,17 @@ pub(super) async fn follow(
     };
     let partner = grant::peer_key(target.peer)?.to_bytes();
     let epoch = progress.route.local_epoch().ok_or("roaming disabled")?;
-    status("meeting");
+    status(if attempt.secondary {
+        "standby"
+    } else {
+        "meeting"
+    });
     let dial = path::dial_helper(swarm, via).map_err(|_| failed("HELPER UNAVAILABLE"))?;
     let mut link = None;
     let mut waiting = None;
     let start = Instant::now();
     let mut due = start + Duration::from_secs(10);
-    let mut window = Window::new(epoch, start);
+    let mut window = Window::new(epoch, start, attempt.other.is_some() && !attempt.secondary);
     let mut answer = None;
     let mut first_report = true;
     loop {
@@ -310,7 +397,7 @@ pub(super) async fn follow(
             println!("[WAN] MEET PROOF EXPIRED");
         }
         if now >= window.stop {
-            return Err(failed("NO FRESH PROOF"));
+            return Ok(Finish::Unavailable("NO FRESH PROOF"));
         }
         let Some(event) = event else {
             // Rotating a challenge must not cancel an in-flight poll or
@@ -322,7 +409,7 @@ pub(super) async fn follow(
                 return Err(failed("HELPER UNAVAILABLE"));
             }
             if waiting.is_some() {
-                return Err(failed("POLL TIMED OUT"));
+                return Ok(Finish::Unavailable("POLL TIMED OUT"));
             }
             let request = Poll {
                 partner,
@@ -375,7 +462,7 @@ pub(super) async fn follow(
             {
                 let (_, sent) = waiting.take().ok_or("missing poll")?;
                 if now >= due {
-                    return Err(failed("POLL TIMED OUT"));
+                    return Ok(Finish::Unavailable("POLL TIMED OUT"));
                 }
                 if sent != window.pending.ask {
                     // The challenge rotated during this poll. Even a positive
@@ -396,19 +483,20 @@ pub(super) async fn follow(
                         local.bind.ip().is_loopback(),
                         now,
                     ) else {
-                        return Ok(End::Rejected);
+                        return Ok(Finish::End(End::Rejected));
                     };
                     if Instant::now() >= before {
                         return Err(failed("LATE PROOF"));
                     }
                     if candidate.addr == via.addr
+                        || attempt.other.is_some_and(|h| candidate.addr == h.addr)
                         || candidate.addr == path::quic_addr(local.public)
                         || candidate.addr == path::quic_addr(local.bind)
                         || !progress
                             .route
                             .confirm_meeting(proof.epoch, &candidate, target)
                     {
-                        return Ok(End::Rejected);
+                        return Ok(Finish::End(End::Rejected));
                     }
                     window.confirmed(progress, local, target, candidate, now);
                     status("paired");
@@ -422,7 +510,7 @@ pub(super) async fn follow(
                     // Cancellation still drops the uncommitted proposal.
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     progress.hint = window.offer.take();
-                    return Ok(End::Reprobe);
+                    return Ok(Finish::End(End::Reprobe));
                 }
                 answer = response
                     .ask
@@ -433,18 +521,46 @@ pub(super) async fn follow(
             SwarmEvent::OutgoingConnectionError {
                 error: libp2p::swarm::DialError::WrongPeerId { .. },
                 ..
-            } => return Ok(End::Rejected),
-            SwarmEvent::OutgoingConnectionError { connection_id, .. } if connection_id == dial => {
-                return Err(failed("HELPER UNAVAILABLE"));
+            } => return Ok(Finish::End(End::Rejected)),
+            SwarmEvent::OutgoingConnectionError {
+                connection_id,
+                error,
+                ..
+            } if connection_id == dial => {
+                if path::helper_timed_out(via, &error) {
+                    return Ok(Finish::Unavailable("HELPER UNAVAILABLE"));
+                }
+                return Err(failed("HELPER SETUP FAILED"));
             }
             SwarmEvent::ConnectionClosed { connection_id, .. } if Some(connection_id) == link => {
-                return Err(failed("HELPER CLOSED"));
+                return Ok(Finish::Unavailable("HELPER CLOSED"));
             }
+            // Closing the old transport may queue its request failure after
+            // ConnectionClosed. It neither confirms nor cancels the next poll.
             SwarmEvent::Behaviour(path::EndpointEvent::Rpc(super::LinkEvent::Meeting(
-                rr::Event::OutboundFailure { .. },
-            ))) => return Err(failed("POLL FAILED")),
+                rr::Event::OutboundFailure { peer, .. } | rr::Event::Message { peer, .. },
+            ))) if attempt.secondary && attempt.other.is_some_and(|h| h.peer == peer) => {}
+            SwarmEvent::Behaviour(path::EndpointEvent::Rpc(super::LinkEvent::Meeting(
+                rr::Event::OutboundFailure {
+                    peer,
+                    connection_id,
+                    request_id,
+                    error,
+                },
+            ))) if peer == via.peer
+                && Some(connection_id) == link
+                && waiting.is_some_and(|(id, _)| id == request_id) =>
+            {
+                if matches!(
+                    error,
+                    rr::OutboundFailure::Timeout | rr::OutboundFailure::ConnectionClosed
+                ) {
+                    return Ok(Finish::Unavailable("POLL FAILED"));
+                }
+                return Err(failed("POLL PROTOCOL FAILED"));
+            }
+            SwarmEvent::ConnectionEstablished { .. } => return Ok(Finish::End(End::Rejected)),
             SwarmEvent::Behaviour(_)
-            | SwarmEvent::ConnectionEstablished { .. }
             | SwarmEvent::ConnectionClosed { .. }
             | SwarmEvent::OutgoingConnectionError { .. }
             | SwarmEvent::ListenerError { .. }

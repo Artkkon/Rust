@@ -1,52 +1,42 @@
 //! Disposable two-party exercise for the pinned helper. No on-disk node,
-//! approval updates, address handoff after startup, or second fallback.
+//! approval updates, address handoff after startup, or relay for data.
 use super::{
-    connected, meet, path, Approval, Candidate, End, Error, Link, Local, Mode, Pin, Progress,
-    MAX_CONTACT,
+    connected, meet, path, Approval, Backup, Candidate, End, Error, Link, Local, Mode, Pin,
+    Progress,
 };
 use futures::StreamExt;
 use libp2p::{identity::Keypair, swarm::SwarmEvent};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
-pub(super) fn approval(value: &str, local: bool, meeting: bool) -> Result<Approval, Error> {
-    let (other, helper) = if meeting {
-        let (p, h) = value.split_once(' ').ok_or("expected partner and helper")?;
-        if p.len() > MAX_CONTACT || h.len() > MAX_CONTACT {
-            return Err("oversized contact".into());
-        }
-        (p, Some(Pin::parse(h, local)?))
-    } else {
-        (value, None)
+pub(super) fn approval(value: &str, local: bool, mode: Option<Backup>) -> Result<Approval, Error> {
+    let count = match mode {
+        Some(Backup::MeetDual) => 3,
+        Some(Backup::Meet) => 2,
+        None => 1,
+        _ => return Err("unsupported diagnostic".into()),
     };
-    let direct = Pin::parse(other, local)?;
-    if helper
-        .as_ref()
-        .is_some_and(|h| h.peer == direct.peer || h.addr == direct.addr)
+    if value.contains(['\n', '\r'])
+        || value.split(' ').count() != count
+        || value.split(' ').any(str::is_empty)
     {
-        return Err("duplicate contact".into());
+        return Err("unexpected contact count".into());
     }
-    Ok(Approval {
-        direct,
-        via: helper,
-    })
-}
-
-fn distinct(key: &Keypair, local: Local, contact: &Pin) -> bool {
-    contact.peer != key.public().to_peer_id()
-        && contact.addr != path::quic_addr(local.public)
-        && contact.addr != path::quic_addr(local.bind)
+    let peer = Pin::parse(value.split(' ').next().ok_or("missing partner")?, local)?.peer;
+    Approval::parse(&value.replace(' ', "\n"), peer, local, mode)
+        .ok_or_else(|| "invalid diagnostic contacts".into())
 }
 
 // Begin at the same exchange used after a direct timeout. This isolates
 // re-registration even on networks where the initial direct path works.
-async fn meet_only(
+pub(super) async fn meet_only(
     key: &Keypair,
     here: Local,
-    partner: &Pin,
-    via: &Pin,
+    approved: &Approval,
     state: &mut Progress,
 ) -> Result<End, Error> {
+    let partner = &approved.direct;
+    let via = approved.via.as_ref().ok_or("missing meeting contact")?;
     let route = super::super::Route {
         listen: path::quic_addr(here.bind),
         remote: partner.addr.clone(),
@@ -72,7 +62,16 @@ async fn meet_only(
             _ => {}
         }
     }
-    meet::follow(&mut swarm, key, here, partner, via, state).await
+    meet::follow(
+        &mut swarm,
+        key,
+        here,
+        partner,
+        via,
+        approved.standby.as_ref(),
+        state,
+    )
+    .await
 }
 
 pub(super) async fn exercise(
@@ -81,17 +80,19 @@ pub(super) async fn exercise(
     approved: Approval,
     moving: bool,
 ) -> Result<(), Error> {
-    let peer = approved.direct;
-    let via = approved.via.ok_or("missing meeting contact")?;
+    let peer = &approved.direct;
     let local = initial.bind.ip().is_loopback();
-    if !distinct(key, initial, &peer) || !distinct(key, initial, &via) {
+    if approved.conflicts(key.public().to_peer_id(), initial, peer) {
         return Err("self contact".into());
     }
     let baseline = (initial.public, peer.addr.clone());
     let mut state = Progress::new(Mode::Probe);
     let here = if moving {
-        let first = meet_only(key, initial, &peer, &via, &mut state);
-        if timeout(Duration::from_secs(12), first).await.is_ok()
+        let first = meet_only(key, initial, &approved, &mut state);
+        let observation = if approved.standby.is_some() { 26 } else { 12 };
+        if timeout(Duration::from_secs(observation), first)
+            .await
+            .is_ok()
             || state.last_pair.as_ref() != Some(&baseline)
         {
             return Err("initial meeting not confirmed".into());
@@ -105,8 +106,7 @@ pub(super) async fn exercise(
         };
         if here.bind.port() == initial.bind.port()
             || here.public == initial.public
-            || !distinct(key, here, &peer)
-            || !distinct(key, here, &via)
+            || approved.conflicts(key.public().to_peer_id(), here, peer)
         {
             return Err("no distinct test mapping".into());
         }
@@ -116,7 +116,7 @@ pub(super) async fn exercise(
         initial
     };
 
-    let result = meet_only(key, here, &peer, &via, &mut state).await?;
+    let result = meet_only(key, here, &approved, &mut state).await?;
     if !matches!(result, End::Reprobe) || state.last_pair.as_ref() != Some(&baseline) {
         return Err("no agreed change from initial pair".into());
     }
@@ -128,11 +128,11 @@ pub(super) async fn exercise(
         return Err("mapping changed before direct attempt".into());
     }
     drop(socket);
-    let target = state.target(&peer, here.public);
-    if !state.refreshed || (target == peer) != moving {
+    let target = state.target(peer, here.public);
+    if !state.refreshed || (&target == peer) != moving {
         return Err("missing or unexpected updated contact".into());
     }
-    match connected(key, here, &target, None, &mut state, Mode::Probe).await? {
+    match connected(key, here, &target, [None, None], &mut state, Mode::Probe).await? {
         End::Complete => Ok(()),
         _ => Err("direct confirmation failed".into()),
     }
@@ -140,6 +140,7 @@ pub(super) async fn exercise(
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_CONTACT;
     use super::*;
     use libp2p::multiaddr::Protocol;
 
@@ -158,10 +159,22 @@ mod tests {
         let p = pin(4100);
         let h = pin(4101);
         let pair = format!("{p} {h}");
-        assert!(approval(&pair, true, true).unwrap().via.is_some());
-        assert!(approval(&pair, true, false).is_err());
-        assert!(approval(&pair, false, true).is_err());
-        assert!(approval(&p, true, false).unwrap().via.is_none());
+        assert!(approval(&pair, true, Some(Backup::Meet))
+            .unwrap()
+            .via
+            .is_some());
+        assert!(approval(&pair, true, None).is_err());
+        assert!(approval(&pair, false, Some(Backup::Meet)).is_err());
+        assert!(approval(&p, true, None).unwrap().via.is_none());
+        let standby = pin(4102);
+        let dual = format!("{pair} {standby}");
+        assert!(approval(&dual, true, Some(Backup::MeetDual))
+            .unwrap()
+            .standby
+            .is_some());
+        assert!(approval(&dual, true, Some(Backup::Meet)).is_err());
+        assert!(approval(&pair, true, Some(Backup::MeetDual)).is_err());
+        assert!(approval(&format!("{pair} {h}"), true, Some(Backup::MeetDual)).is_err());
         for value in [
             p.clone(),
             format!("{p} {p}"),
@@ -171,7 +184,7 @@ mod tests {
             format!("{pair} "),
             format!("{p} {}", "x".repeat(MAX_CONTACT + 1)),
         ] {
-            assert!(approval(&value, true, true).is_err());
+            assert!(approval(&value, true, Some(Backup::Meet)).is_err());
         }
     }
 }

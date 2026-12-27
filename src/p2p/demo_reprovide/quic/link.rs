@@ -82,12 +82,13 @@ fn contact(text: &str, peer: PeerId, local: bool) -> Option<Pin> {
     (pin.peer == peer).then_some(pin)
 }
 
-// The optional second line is part of the same operator approval. A role
-// must also be enabled at startup. Never accept a relay from a peer.
+// All destinations come from one operator approval, including the optional
+// standby. Only the explicit dual mode permits a third contact.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Approval {
     direct: Pin,
     via: Option<Pin>,
+    standby: Option<Pin>,
 }
 
 impl Approval {
@@ -95,28 +96,65 @@ impl Approval {
         Self {
             direct: pin,
             via: None,
+            standby: None,
         }
     }
 
-    fn parse(value: &str, peer: PeerId, local: bool, permit: bool) -> Option<Self> {
+    fn helpers(&self) -> [Option<&Pin>; 2] {
+        [self.via.as_ref(), self.standby.as_ref()]
+    }
+
+    fn conflicts(&self, me: PeerId, local: Local, target: &Pin) -> bool {
+        let own = |pin: &Pin| {
+            pin.peer == me
+                || pin.addr == quic_addr(local.public)
+                || pin.addr == quic_addr(local.bind)
+        };
+        own(target)
+            || self
+                .helpers()
+                .into_iter()
+                .flatten()
+                .any(|v| own(v) || v.peer == target.peer || v.addr == target.addr)
+    }
+
+    fn parse(value: &str, peer: PeerId, local: bool, mode: Option<Backup>) -> Option<Self> {
         let mut lines = value.split_inclusive('\n');
         let mut approval = Self::direct(contact(lines.next()?, peer, local)?);
-        if let Some(line) = lines.next() {
-            if !permit || lines.next().is_some() || line.len() > MAX_CONTACT {
-                return None;
-            }
-            let line = line
-                .strip_suffix("\r\n")
-                .or_else(|| line.strip_suffix('\n'))
-                .unwrap_or(line);
-            let via = Pin::parse(line, local).ok()?;
-            if via.peer == peer || via.addr == approval.direct.addr {
-                return None;
-            }
-            approval.via = Some(via);
+        let dual = mode == Some(Backup::MeetDual);
+        let Some(line) = lines.next() else {
+            return (!dual).then_some(approval);
+        };
+        mode?;
+        let via = helper_pin(line, local)?;
+        if via.peer == peer || via.addr == approval.direct.addr {
+            return None;
         }
-        Some(approval)
+        if dual {
+            let other = helper_pin(lines.next()?, local)?;
+            if other.peer == peer
+                || other.peer == via.peer
+                || other.addr == approval.direct.addr
+                || other.addr == via.addr
+            {
+                return None;
+            }
+            approval.standby = Some(other);
+        }
+        approval.via = Some(via);
+        lines.next().is_none().then_some(approval)
     }
+}
+
+fn helper_pin(line: &str, local: bool) -> Option<Pin> {
+    if line.len() > MAX_CONTACT {
+        return None;
+    }
+    let raw = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    Pin::parse(raw, local).ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,6 +162,7 @@ enum Backup {
     Reserve,
     Dial,
     Meet,
+    MeetDual,
 }
 
 fn relay_mode(value: Option<&std::ffi::OsStr>, roaming: bool) -> Option<Option<Backup>> {
@@ -133,6 +172,7 @@ fn relay_mode(value: Option<&std::ffi::OsStr>, roaming: bool) -> Option<Option<B
         Some(v) if roaming && v == "reserve" => Some(Some(Backup::Reserve)),
         Some(v) if roaming && v == "dial" => Some(Some(Backup::Dial)),
         Some(v) if roaming && v == "meet" => Some(Some(Backup::Meet)),
+        Some(v) if roaming && v == "meet-dual" => Some(Some(Backup::MeetDual)),
         _ => None,
     }
 }
@@ -149,13 +189,14 @@ fn local_path(path: &Path) -> bool {
     path.is_absolute()
 }
 
-fn read_contact(path: &Path, peer: PeerId, local: bool, permit: bool) -> Option<Approval> {
+fn read_contact(path: &Path, peer: PeerId, local: bool, mode: Option<Backup>) -> Option<Approval> {
     let file = crate::owner_file_access::open_regular(path, false).ok()?;
     let mut value = String::new();
-    file.take((MAX_CONTACT * 2 + 1) as u64)
+    let limit = if mode == Some(Backup::MeetDual) { 3 } else { 2 };
+    file.take((MAX_CONTACT * limit + 1) as u64)
         .read_to_string(&mut value)
         .ok()?;
-    Approval::parse(&value, peer, local, permit)
+    Approval::parse(&value, peer, local, mode)
 }
 
 // A removed, malformed or differently pinned contact revokes the live link.
@@ -164,13 +205,12 @@ async fn observe(
     path: PathBuf,
     peer: PeerId,
     local: bool,
-    permit: bool,
+    mode: Option<Backup>,
     out: watch::Sender<Option<Approval>>,
 ) {
     loop {
         let file = path.clone();
-        let mut read =
-            tokio::task::spawn_blocking(move || read_contact(&file, peer, local, permit));
+        let mut read = tokio::task::spawn_blocking(move || read_contact(&file, peer, local, mode));
         // Revoke on stalled storage. Keep at most one filesystem read in flight.
         let next = match tokio::time::timeout(Duration::from_secs(3), &mut read).await {
             Ok(result) => result.ok().flatten(),
@@ -231,7 +271,7 @@ pub(crate) fn for_node(
             {
                 let (tx, rx) = watch::channel(None);
                 tokio::select! {
-                    _ = observe(path, peer, false, backup.is_some(), tx) => {},
+                    _ = observe(path, peer, false, backup, tx) => {},
                     _ = supervise(&key, port, false, rx, Mode::Node { roaming, backup }) => {},
                 }
             }
@@ -454,15 +494,7 @@ async fn supervise(
             if pin.peer != approved.direct.peer || pin.peer == key.public().to_peer_id() {
                 return Err("self contact".into());
             }
-            if pin.addr == quic_addr(local.public)
-                || pin.addr == quic_addr(local.bind)
-                || approved.via.as_ref().is_some_and(|v| {
-                    v.peer == key.public().to_peer_id()
-                        || v.addr == pin.addr
-                        || v.addr == quic_addr(local.public)
-                        || v.addr == quic_addr(local.bind)
-                })
-            {
+            if approved.conflicts(key.public().to_peer_id(), local, &pin) {
                 status("rejected");
                 remote.changed().await?;
                 progress = Progress::new(mode);
@@ -479,7 +511,7 @@ async fn supervise(
                     progress = Progress::new(mode);
                     continue;
                 }
-                result = connected(key, local, &pin, approved.via, &mut progress, mode) => match result {
+                result = connected(key, local, &pin, approved.helpers(), &mut progress, mode) => match result {
                     Ok(End::Complete) => return Ok(()),
                     Ok(End::Reprobe) => println!("[WAN] RETRY WITH FRESH CONTACT"),
                     Ok(End::Rejected) => {
@@ -524,7 +556,7 @@ async fn connected(
     key: &Keypair,
     local: Local,
     pin: &Pin,
-    via: Option<Pin>,
+    helpers: [Option<&Pin>; 2],
     progress: &mut Progress,
     mode: Mode,
 ) -> Result<End, Error> {
@@ -543,10 +575,16 @@ async fn connected(
         } if !progress.tried_relay => backup,
         _ => None,
     };
-    let (meeting, via) = if backup == Some(Backup::Meet) {
+    let [via, standby] = helpers;
+    if (standby.is_some() != (backup == Some(Backup::MeetDual)))
+        || (standby.is_some() && via.is_none())
+    {
+        return Ok(End::Rejected);
+    }
+    let (meeting, via) = if matches!(backup, Some(Backup::Meet | Backup::MeetDual)) {
         (via, None)
     } else {
-        (None, via)
+        (None, via.cloned())
     };
     let route = super::Route {
         listen: listen.clone(),
@@ -625,8 +663,8 @@ async fn connected(
                     if progress.refreshed {
                         println!("[WAN] FRESH CONTACT HANDSHAKE TIMED OUT");
                     }
-                    if let Some(helper) = &meeting {
-                        return meet::follow(&mut swarm, key, local, pin, helper, progress).await;
+                    if let Some(helper) = meeting {
+                        return meet::follow(&mut swarm, key, local, pin, helper, standby, progress).await;
                     }
                     let via = route.via.as_ref().ok_or("no approved backup")?;
                     // One circuit attempt per approval. A late direct link, a
@@ -729,28 +767,47 @@ async fn connected(
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     use std::io::BufRead;
-    let usage = "wan-link-check auto|loopback [--move|--follow|--meet-move|--meet-follow]";
-    let (mode, meeting) = match args.as_slice() {
-        [_] => (Mode::Check, false),
-        [_, flag] if flag == "--move" => (Mode::Move, false),
-        [_, flag] if flag == "--follow" => (Mode::Follow, false),
-        [_, flag] if flag == "--meet-move" => (Mode::Move, true),
-        [_, flag] if flag == "--meet-follow" => (Mode::Follow, true),
+    let usage = "wan-link-check auto|loopback [--move|--follow|--meet-move [--standby]|--meet-follow [--standby]]";
+    let [transport, flags @ ..] = args.as_slice() else {
+        return Err(usage.into());
+    };
+    let (mode, meeting) = match flags {
+        [] => (Mode::Check, None),
+        [flag] if flag == "--move" => (Mode::Move, None),
+        [flag] if flag == "--follow" => (Mode::Follow, None),
+        [flag, extra @ ..] if flag == "--meet-move" || flag == "--meet-follow" => {
+            let mode = if flag == "--meet-move" {
+                Mode::Move
+            } else {
+                Mode::Follow
+            };
+            let backup = match extra {
+                [] => Backup::Meet,
+                [option] if option == "--standby" => Backup::MeetDual,
+                _ => return Err(usage.into()),
+            };
+            (mode, Some(backup))
+        }
         _ => return Err(usage.into()),
     };
-    let local = match &args[..1] {
-        [mode] if mode == "auto" => false,
-        [mode] if mode == "loopback" => true,
+    let local = match transport.to_str() {
+        Some("auto") => false,
+        Some("loopback") => true,
         _ => return Err(usage.into()),
+    };
+    let seconds = if meeting == Some(Backup::MeetDual) {
+        110
+    } else {
+        75
     };
     let mut stop = crate::node_shutdown::Signals::install()?;
     let test = async {
         let key = Keypair::generate_ed25519();
         let (tx, mut rx) = watch::channel(None);
-        let limit = if meeting {
-            MAX_CONTACT * 2
-        } else {
-            MAX_CONTACT
+        let limit = match meeting {
+            Some(Backup::MeetDual) => MAX_CONTACT * 3,
+            Some(_) => MAX_CONTACT * 2,
+            None => MAX_CONTACT,
         };
         let input = async {
             let (send, receive) = tokio::sync::oneshot::channel();
@@ -773,7 +830,7 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
             std::future::pending::<Result<(), Error>>().await
         };
         let run = async {
-            if meeting {
+            if meeting.is_some() {
                 let socket = Candidate::reserve(0, local).await?;
                 socket.announce(key.public().to_peer_id())?;
                 let (here, approved) = socket.ready(&mut rx).await?;
@@ -788,7 +845,7 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
         }
     };
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(75), test) => result.map_err(|_| "link check expired")?,
+        result = tokio::time::timeout(Duration::from_secs(seconds), test) => result.map_err(|_| "link check expired")?,
         _ = stop.wait() => Err("link check interrupted".into()),
     }
 }
@@ -852,16 +909,19 @@ mod tests {
         );
         assert_eq!(relay_mode(Some("dial".as_ref()), false), None);
         assert_eq!(relay_mode(Some("1".as_ref()), true), None);
-        assert!(Approval::parse(&one, p, false, true).unwrap().via.is_none());
+        assert!(Approval::parse(&one, p, false, Some(Backup::Dial))
+            .unwrap()
+            .via
+            .is_none());
         assert_eq!(
-            Approval::parse(&file, p, false, true)
+            Approval::parse(&file, p, false, Some(Backup::Dial))
                 .unwrap()
                 .via
                 .unwrap()
                 .peer,
             via
         );
-        assert!(Approval::parse(&file, p, false, false).is_none());
+        assert!(Approval::parse(&file, p, false, None).is_none());
         for bad in [
             format!("{one}\n\n"),
             format!("{file}{two}"),
@@ -872,8 +932,104 @@ mod tests {
             file.replace("9012", "443"),
             file.replace(&two, &(two.clone() + "/p2p-circuit")),
         ] {
-            assert!(Approval::parse(&bad, p, false, true).is_none());
+            assert!(Approval::parse(&bad, p, false, Some(Backup::Dial)).is_none());
         }
+    }
+
+    #[test]
+    fn only_a_dual_approval_accepts_exactly_two_distinct_helpers() {
+        let p = peer();
+        let h = peer();
+        let s = peer();
+        let addr = |port, key| format!("/ip4/127.0.0.1/udp/{port}/quic-v1/p2p/{key}");
+        let other = addr(5300, p);
+        let primary = addr(5301, h);
+        let second = addr(5302, s);
+        let two = format!("{other}\n{primary}");
+        let three = format!("{two}\n{second}");
+        let dual = Some(Backup::MeetDual);
+        assert_eq!(relay_mode(Some("meet-dual".as_ref()), false), None);
+        assert_eq!(relay_mode(Some("meet-dual".as_ref()), true), Some(dual));
+        for mode in [
+            None,
+            Some(Backup::Reserve),
+            Some(Backup::Dial),
+            Some(Backup::Meet),
+        ] {
+            assert!(Approval::parse(&three, p, true, mode).is_none());
+        }
+        let approved = Approval::parse(&three, p, true, dual).unwrap();
+        assert_eq!(approved.via.as_ref().unwrap().peer, h);
+        assert_eq!(approved.standby.as_ref().unwrap().peer, s);
+        assert_eq!(
+            Approval::parse(&format!("{three}\n").replace('\n', "\r\n"), p, true, dual),
+            Some(approved.clone())
+        );
+        let local = Local {
+            bind: "127.0.0.1:6101".parse().unwrap(),
+            public: "127.0.0.1:6102".parse().unwrap(),
+        };
+        let me = peer();
+        assert!(!approved.conflicts(me, local, &approved.direct));
+        assert!(approved.conflicts(s, local, &approved.direct));
+        let collision = destination(p, "127.0.0.1:5302".parse().unwrap());
+        assert!(approved.conflicts(me, local, &collision));
+        for bad in [
+            other.clone(),
+            two.clone(),
+            format!("{two}\n"),
+            format!("{three}\n\n"),
+            format!("{three}\n{second}"),
+            format!("{two}\n{primary}"),
+            format!("{two}\n{}", addr(5302, h)),
+            format!("{two}\n{}", addr(5302, p)),
+            format!("{two}\n{}", addr(5300, s)),
+            format!("{two}\n{}", addr(5301, s)),
+            format!("{two}\n{}", addr(80, s)),
+            format!("{two}\n{second}/p2p-circuit"),
+            format!("{two}\n{}", "x".repeat(MAX_CONTACT + 1)),
+        ] {
+            assert!(Approval::parse(&bad, p, true, dual).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_the_standby_replaces_the_whole_approval_and_removing_it_revokes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dual.contact");
+        let p = peer();
+        let h = peer();
+        let s = peer();
+        let prefix = format!(
+            "/ip4/127.0.0.1/udp/6200/quic-v1/p2p/{p}\n/ip4/127.0.0.1/udp/6201/quic-v1/p2p/{h}\n"
+        );
+        let file = |port| format!("{prefix}/ip4/127.0.0.1/udp/{port}/quic-v1/p2p/{s}\n");
+        let (tx, mut rx) = watch::channel(None);
+        std::fs::write(&path, file(6202)).unwrap();
+        let observer = tokio::spawn(observe(path.clone(), p, true, Some(Backup::MeetDual), tx));
+        let first = timeout(Duration::from_secs(5), rx.wait_for(Option::is_some))
+            .await
+            .unwrap()
+            .unwrap()
+            .clone()
+            .unwrap();
+        std::fs::write(&path, file(6203)).unwrap();
+        timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let next = rx.borrow_and_update().clone().unwrap();
+        assert_eq!(next.direct, first.direct);
+        assert_eq!(next.via, first.via);
+        assert_ne!(next.standby, first.standby);
+        std::fs::write(&path, prefix).unwrap();
+        timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rx.borrow().is_none());
+        observer.abort();
+        let _ = observer.await;
     }
 
     #[tokio::test]
@@ -887,7 +1043,7 @@ mod tests {
         };
         std::fs::write(&path, file(9000)).unwrap();
         let (tx, mut rx) = watch::channel(None);
-        let watcher = tokio::spawn(observe(path.clone(), p, false, true, tx));
+        let watcher = tokio::spawn(observe(path.clone(), p, false, Some(Backup::Dial), tx));
         let next = async |rx: &mut watch::Receiver<Option<Approval>>| {
             timeout(Duration::from_secs(5), rx.changed())
                 .await
@@ -938,8 +1094,8 @@ mod tests {
             super::super::hub::serve_on(true, pa, pb, hub, via.addr.clone(), via.addr.clone());
         let clients = async {
             let pair = tokio::try_join!(
-                connected(&a, la, &aimed_at_b, Some(via.clone()), &mut sa, ma),
-                connected(&b, lb, &aimed_at_a, Some(via.clone()), &mut sb, mb),
+                connected(&a, la, &aimed_at_b, [Some(&via), None], &mut sa, ma),
+                connected(&b, lb, &aimed_at_a, [Some(&via), None], &mut sb, mb),
             );
             panic!("control channel ended before expiry: {:?}", pair.err());
         };
@@ -991,7 +1147,7 @@ mod tests {
         let record = |id, port| format!("/ip4/192.0.2.1/udp/{port}/quic-v1/p2p/{id}");
         let (tx, mut rx) = watch::channel(None);
         std::fs::write(&path, record(id, 8080)).unwrap();
-        let watcher = tokio::spawn(observe(path.clone(), id, false, false, tx));
+        let watcher = tokio::spawn(observe(path.clone(), id, false, None, tx));
         let changed = async |rx: &mut watch::Receiver<Option<Approval>>| {
             timeout(Duration::from_secs(5), rx.changed())
                 .await
@@ -1009,9 +1165,9 @@ mod tests {
         watcher.abort();
         let _ = watcher.await;
         std::fs::write(&path, vec![b'x'; MAX_CONTACT + 1]).unwrap();
-        assert!(read_contact(&path, id, false, false).is_none());
+        assert!(read_contact(&path, id, false, None).is_none());
         std::fs::remove_file(&path).unwrap();
-        assert!(read_contact(&path, id, false, false).is_none());
+        assert!(read_contact(&path, id, false, None).is_none());
     }
 
     #[tokio::test]
