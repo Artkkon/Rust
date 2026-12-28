@@ -35,6 +35,7 @@ use tokio::{
 
 const PERIOD: Duration = Duration::from_secs(3);
 const DEADLINE: Duration = Duration::from_secs(5);
+const PORT_WAIT: Duration = Duration::from_secs(5);
 const MAX_CONTACT: usize = 160;
 type Nonce = [u8; 16];
 
@@ -370,18 +371,20 @@ impl Candidate {
     // Retry only the same port, before the existing deadline. Do not query
     // STUN on every bind attempt or extend a signed contact's lifetime.
     async fn rebind(port: u16, local: bool, until: Option<Instant>) -> Result<Self, Error> {
-        Self::bind_on(port, local.then_some(Ipv4Addr::LOCALHOST), until).await
+        let direct = local.then_some(Ipv4Addr::LOCALHOST);
+        let socket = Self::bind_socket(port, direct, until).await?;
+        Self::from_socket(socket, local).await
     }
 
-    async fn bind_on(
+    async fn bind_socket(
         port: u16,
         direct: Option<Ipv4Addr>,
         until: Option<Instant>,
-    ) -> Result<Self, Error> {
+    ) -> std::io::Result<UdpSocket> {
         let ip = direct.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let socket = loop {
+        loop {
             match UdpSocket::bind((ip, port)).await {
-                Ok(socket) => break socket,
+                Ok(socket) => return Ok(socket),
                 Err(err)
                     if port != 0
                         && err.kind() == std::io::ErrorKind::AddrInUse
@@ -389,11 +392,17 @@ impl Candidate {
                             .is_some_and(|t| Instant::now() + Duration::from_millis(100) < t) =>
                 {
                     sleep(Duration::from_millis(100)).await;
+                    if until.is_some_and(|t| Instant::now() >= t) {
+                        return Err(err);
+                    }
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(err),
             }
-        };
-        if direct.is_some() {
+        }
+    }
+
+    async fn from_socket(socket: UdpSocket, direct: bool) -> Result<Self, Error> {
+        if direct {
             let std::net::SocketAddr::V4(bind) = socket.local_addr()? else {
                 return Err("IPv4 required".into());
             };
@@ -549,6 +558,44 @@ impl Progress {
             .or(self.release_until.take())
     }
 
+    async fn bind_next(
+        &mut self,
+        port: u16,
+        direct: Option<Ipv4Addr>,
+        approved: Option<&Pin>,
+    ) -> Result<Candidate, Error> {
+        let until = self.bind_deadline();
+        let socket = match Candidate::bind_socket(port, direct, until).await {
+            Ok(socket) => socket,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                let Some(hint) = self
+                    .hint
+                    .as_ref()
+                    .filter(|h| h.unchanged_pair(port, &self.route, approved))
+                else {
+                    return Err(err.into());
+                };
+                // A closing QUIC socket may outlive the agreement. Discard the
+                // contact before waiting for the original port. Only the previously
+                // verified operator pin remains eligible for an ordinary direct try.
+                let expires = hint.until;
+                self.hint = None;
+                self.refreshed = false;
+                if Instant::now() < expires {
+                    sleep_until(expires).await;
+                }
+                let release = expires + PORT_WAIT;
+                if Instant::now() >= release {
+                    return Err(err.into());
+                }
+                println!("[WAN] RETRY EXPIRED WAITING FOR ORIGINAL PORT");
+                Candidate::bind_socket(port, direct, Some(release)).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        Candidate::from_socket(socket, direct.is_some()).await
+    }
+
     fn retry(&mut self) -> Duration {
         let delay = (2u64 << self.failures.min(5)).min(60);
         self.failures = self.failures.saturating_add(1);
@@ -585,8 +632,13 @@ impl SocketPlan {
             // interrupt socket acquisition and mapping checks on any change.
             let mut approval = remote.clone();
             let prepare = async {
-                let until = progress.bind_deadline();
-                let candidate = Candidate::bind_on(self.port, self.direct, until).await?;
+                let pin = remote
+                    .borrow()
+                    .as_ref()
+                    .map(|approval| approval.direct.clone());
+                let candidate = progress
+                    .bind_next(self.port, self.direct, pin.as_ref())
+                    .await?;
                 self.port = candidate.bind.port();
                 if self.last_public != Some(candidate.public) {
                     candidate.announce(me)?;
@@ -665,7 +717,7 @@ async fn supervise(
                     Ok(End::Reprobe) => println!("[WAN] RETRY WITH FRESH CONTACT"),
                     Ok(End::HelpersExhausted) => {
                         println!("[WAN] MEET HELPERS EXHAUSTED");
-                        progress.release_until = Some(Instant::now() + Duration::from_secs(5));
+                        progress.release_until = Some(Instant::now() + PORT_WAIT);
                     }
                     Ok(End::Rejected) => {
                         status("rejected");

@@ -264,6 +264,99 @@ async fn same_socket_rebind_is_bounded_and_never_chooses_a_different_port() {
 }
 
 #[tokio::test]
+async fn late_port_release_discards_the_hint_and_never_promotes_a_changed_contact() {
+    use super::super::Pong;
+    let held = Candidate::reserve(0, true).await.unwrap();
+    let here = local(held.bind);
+    let port = held.bind.port();
+    let peer = Keypair::generate_ed25519();
+    let approved = pin(&peer, "127.0.0.1:6100".parse().unwrap());
+    let other = pin(&peer, "127.0.0.1:6200".parse().unwrap());
+    let initial = || {
+        let mut state = Progress::new(Mode::Probe);
+        let echo = [1; 16];
+        assert!(state
+            .route
+            .confirm(
+                &mut Some((1, echo)),
+                1,
+                Pong::Roaming([echo, [2; 16]]),
+                Instant::now() + VALID,
+                here,
+                &approved
+            )
+            .is_some());
+        state
+    };
+    let direct = Some(Ipv4Addr::LOCALHOST);
+    let different_peer = pin(
+        &Keypair::generate_ed25519(),
+        "127.0.0.1:6100".parse().unwrap(),
+    );
+    for (candidate, public, approval) in [
+        (other.clone(), here.public, Some(&approved)),
+        (different_peer, here.public, Some(&approved)),
+        (
+            approved.clone(),
+            "127.0.0.1:6400".parse().unwrap(),
+            Some(&approved),
+        ),
+        (approved.clone(), here.public, Some(&other)),
+        (approved.clone(), here.public, None),
+    ] {
+        let mut state = initial();
+        state.hint = Some(Hint {
+            pin: candidate,
+            public,
+            until: Instant::now(),
+        });
+        let result = timeout(
+            Duration::from_secs(1),
+            state.bind_next(port, direct, approval),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(state.target(&approved, here.public) == approved);
+        assert!(!state.refreshed && state.history.endpoints.is_none());
+    }
+    // A long scheduler delay cannot open a new five-second window.
+    let mut late = initial();
+    late.refreshed = true;
+    late.hint = Some(Hint {
+        pin: approved.clone(),
+        public: here.public,
+        until: Instant::now() - super::super::PORT_WAIT,
+    });
+    let expired = timeout(
+        Duration::from_secs(1),
+        late.bind_next(port, direct, Some(&approved)),
+    )
+    .await
+    .unwrap();
+    assert!(expired.is_err() && late.hint.is_none() && !late.refreshed);
+    assert!(late.bind_deadline().is_none() && late.history.endpoints.is_none());
+
+    let mut state = initial();
+    let expires = Instant::now() + Duration::from_millis(250);
+    state.hint = Some(Hint {
+        pin: approved.clone(),
+        public: here.public,
+        until: expires,
+    });
+    let release = async {
+        tokio::time::sleep_until(expires + Duration::from_millis(150)).await;
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(state.bind_next(port, direct, Some(&approved)), release);
+    let fresh = result.expect("release within the separate port wait");
+    assert!(fresh.bind == here.bind && Instant::now() >= expires);
+    assert!(state.hint.is_none());
+    assert!(state.target(&approved, fresh.public) == approved);
+    assert!(!state.refreshed && state.history.endpoints.is_none());
+}
+
+#[tokio::test]
 async fn wrong_helper_identity_never_contacts_the_standby() {
     use super::super::{probe::meet_only, Approval};
     let client = Keypair::generate_ed25519();
@@ -526,13 +619,26 @@ fn retry_schedule_uses_new_challenges_and_survives_helper_switches() {
 // handshakes must time out on the original ports before the rendezvous.
 #[tokio::test]
 async fn reissue_while_rebinding_discards_unspent_hint_route_and_delay() {
+    reissue_on_busy_port(false).await;
+}
+
+#[tokio::test]
+async fn reissue_during_late_port_release_cancels_the_extra_wait() {
+    reissue_on_busy_port(true).await;
+}
+
+async fn reissue_on_busy_port(after_expiry: bool) {
     use super::super::{Approval, Pong, SocketPlan};
     let me = peer();
     let partner = Keypair::generate_ed25519();
     let right = Candidate::reserve(0, true).await.unwrap();
     let moved = Candidate::reserve(0, true).await.unwrap();
     let original = pin(&partner, right.bind);
-    let learned = pin(&partner, moved.bind);
+    let learned = if after_expiry {
+        original.clone()
+    } else {
+        pin(&partner, moved.bind)
+    };
     let approved = Approval::direct(original.clone());
     let (tx, mut rx) = tokio::sync::watch::channel(Some(approved.clone()));
     let mode = Mode::Node {
@@ -575,7 +681,7 @@ async fn reissue_while_rebinding_discards_unspent_hint_route_and_delay() {
     progress.hint = Some(Hint {
         pin: learned,
         public: here.public,
-        until,
+        until: if after_expiry { Instant::now() } else { until },
     });
     progress.release_until = Some(until);
     progress.retry();
@@ -799,32 +905,38 @@ async fn resume_pair(miss_first: bool) {
             matches!(result, Ok(End::Reprobe)),
             "both participants must agree on a retry"
         );
-        let until = state.bind_deadline().expect("signed deadline required");
+        let until = state.hint.as_ref().expect("signed contact required").until;
         let delay = state.retry();
         assert_eq!(delay, Duration::from_secs(2));
         sleep(delay).await;
-        let bound = Candidate::rebind(here.bind.port(), true, Some(until))
+        let bound = state
+            .bind_next(here.bind.port(), Some(Ipv4Addr::LOCALHOST), Some(pin))
             .await
-            .expect("the agreed UDP port must be released before contact expiry");
-        assert!(
-            Instant::now() < until,
-            "late rebind cannot use the agreement"
-        );
+            .expect("original UDP port must be released");
         assert!(bound.bind == here.bind);
-        bound
+        if state.hint.is_none() {
+            assert!(Instant::now() >= until && !state.refreshed);
+        }
+        (bound, until)
     };
     let clients = async {
         let mut sockets = (left, right);
-        for round in 0..=u8::from(miss_first) {
+        let mut second = false;
+        loop {
             let (left, right) = sockets;
             // On the second outage A uses the first agreement. B stays
             // offline past its deadline and must discard its copy.
-            sockets = tokio::join!(recover(&a, left, here, &pb, &mut sa, round == 1), async {
-                sleep(Duration::from_secs(10)).await;
-                recover(&b, right, there, &pa, &mut sb, false).await
-            });
+            let (a_result, b_result) =
+                tokio::join!(recover(&a, left, here, &pb, &mut sa, second), async {
+                    sleep(Duration::from_secs(10)).await;
+                    recover(&b, right, there, &pa, &mut sb, false).await
+                });
+            if !miss_first || second {
+                break (a_result, b_result);
+            }
+            sockets = (a_result.0, b_result.0);
+            second = true;
         }
-        sockets
     };
     // Keep polling the helper while the old connections drain. It is
     // dropped before either endpoint is allowed to make a direct attempt.
@@ -833,10 +945,22 @@ async fn resume_pair(miss_first: bool) {
         result = clients => result,
         _ = sleep(Duration::from_secs(if miss_first { 67 } else { 32 }) + VALID) => panic!("meeting and port release did not complete"),
     };
-    drop(sockets);
-    assert_eq!(sa.target(&pb, here.public), pb);
-    assert_eq!(sb.target(&pa, there.public), pa);
-    assert!(sa.refreshed && sb.refreshed);
+    let ((left, a_until), (right, b_until)) = sockets;
+    drop((left, right));
+    for (state, pin, public, until) in [
+        (&mut sa, &pb, here.public, a_until),
+        (&mut sb, &pa, there.public, b_until),
+    ] {
+        let before = Instant::now();
+        assert!(state.target(pin, public) == *pin);
+        if state.refreshed {
+            assert!(before < until);
+        } else {
+            // The late path cannot spend a stale proposal, even if it
+            // points at the exact same endpoint as the original pin.
+            assert!(Instant::now() >= until && state.route.has_confirmed_direct());
+        }
+    }
     direct(&mut sa, &mut sb).await;
     assert!(sa.history.endpoints.is_none() && sb.history.endpoints.is_none());
 }

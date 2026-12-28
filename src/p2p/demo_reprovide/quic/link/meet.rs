@@ -247,6 +247,15 @@ pub(super) struct Hint {
     pub(super) until: Instant,
 }
 impl Hint {
+    pub(super) fn unchanged_pair(
+        &self,
+        port: u16,
+        route: &super::Route,
+        approved: Option<&Pin>,
+    ) -> bool {
+        approved == Some(&self.pin) && route.unchanged_pair(port, self.public, &self.pin)
+    }
+
     pub(super) fn take(self, now: Instant, public: SocketAddrV4) -> Option<Pin> {
         (now < self.until && public == self.public).then_some(self.pin)
     }

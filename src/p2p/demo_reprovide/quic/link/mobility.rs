@@ -97,6 +97,15 @@ impl Route {
         self.last.is_some()
     }
 
+    pub fn unchanged_pair(&self, port: u16, public: SocketAddrV4, pin: &Pin) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            last.local.bind.port() == port
+                && last.local.public == public
+                && last.original == pin.addr
+                && last.remote == *pin
+        })
+    }
+
     pub fn local_changed(&self, local: Local) -> bool {
         self.last.as_ref().is_some_and(|v| v.local != local)
     }

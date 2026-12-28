@@ -369,6 +369,8 @@ These are minimum delays. Both sides must be ready. A response to an earlier cha
 
 Desktop shows `paired` when the partner replied through the helper, `paired_wait` during the delay and `paired_limit` when no coordinated attempts remain for those endpoints. Each of these states expires after eight seconds without a new proof. A direct dial accepted by the transport produces `direct_retry`. Only a fresh direct heartbeat produces `verified`. The cap applies to helper-coordinated attempts. Ordinary direct retries after a helper session ends keep their normal backoff.
 
+A closing QUIC socket can keep the original UDP port busy past the eight-second deadline. If the agreed endpoints match the last direct exchange and the partner still matches the operator's original pin, DH discards the signed contact and waits up to five more seconds for that port. This wait never spends an agreed attempt. An ordinary direct retry still needs a fresh heartbeat. A change to the approval cancels the wait.
+
 Run `cargo test --locked --offline --bin rust --features demo-quic-fixture unchanged_pair` for two local outages on unchanged ports. In the longer exercise only one node uses the first agreement. The other discards it after expiry. The test stops the helper after the new agreement and requires two direct replies at each endpoint. Run the same command with the filter `retry_schedule` to check the timing boundaries and the three-attempt cap with a simulated clock.
 
 #### Optional standby helper
