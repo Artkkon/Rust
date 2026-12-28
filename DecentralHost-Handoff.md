@@ -4,7 +4,7 @@
 
 ## Откуда продолжить
 
-- [Фиксированная пара в LAN, a7a1444](#lan-direct-diagnostic) — режим добавлен. Первичная попытка Ryzen и Ubuntu завершилась по тайм-ауту. Далее отдельно проверить Acer и Ubuntu в одной домашней сети.
+- [Прямой QUIC в LAN, a7a1444](#lan-direct-diagnostic) — Acer и Ubuntu подтвердили связь и восстановились после разрыва. Ryzen и Ubuntu завершились по тайм-ауту. Автоматический выбор LAN в приложении ещё предстоит реализовать.
 
 - [Независимый возврат UDP-портов в тесте Windows, 4216af0](#wan-windows-port-release) — два локальных прогона успешны. [Повторный сбой в Windows CI](#lan-direct-diagnostic).
 
@@ -80,6 +80,7 @@ GPT проверил OUTCOME-01–07 с ограничениями. Послед
 
 - Ryzen, Windows. `cargo test --locked --offline --all-targets --features demo-quic-fixture --no-fail-fast` — 898 прошли, 0 ошибок, 41 игнорируемый. Прошли `rustfmt` по списку CI, `cargo check --offline --locked --all-targets --features demo-quic`, `cargo build --offline --locked --bin rust --features demo-quic-fixture` и 6 отказов CLI при неверных настройках. Предупреждения компилятора остаются. Qwen4 предложила проверки выбора интерфейса, границ подсети и изменения адреса. Исполнение и сверка — Codex.
 - Ubuntu дома. Сборка в отдельном каталоге на основе 952e5f6 с теми же четырьмя исходными файлами. Идентификаторы Git каждого из них сверены с a7a1444. `cargo test --offline --locked --bin rust --features demo-quic-fixture` с фильтром `link::probe` — 4 прошли. С фильтром `unchanged_pair -- --test-threads=2` — 3 прошли.
+- Acer (Windows) и Ubuntu (Linux) в одной домашней сети. Контрольный обмен UDP прошёл в обе стороны, 3 из 3. На Acer использована отдельная сборка тех же исходников с проверкой Git, `cargo build --offline --locked --bin rust --features demo-quic-fixture -j 3`. На обеих машинах запущен `rust wan-link-check lan --bind <local-ipv4/prefix>`. После однократного обмена контактами оба узла получили по два `verified`. Acer выполнил один `TEST DISCONNECT`. Оба перешли через `reconnecting`, получили ещё по два `verified`, выдали `RECONNECTED` и завершились с кодом 0. Повторный обмен контактами не потребовался. Это проверка восстановления в одной подсети без смены сети. [CI на 0ae7395](https://github.com/Artkkon/Rust/actions/runs/52262016245) прошёл на Windows и Linux.
 - Ryzen и Ubuntu приняли контакты. Оба завершились по тайм-ауту с кодом 1 до подтверждения. По три контрольные UDP-датаграммы с каждого из двух Wi-Fi-адресов Ryzen не достигли тестового приёмника Ubuntu. На Ryzen активен VPN, который также объявляет маршрут к этой подсети. Причина потери не установлена. VPN, маршруты и сетевое оборудование не менялись.
 
 Отдельно [CI на 952e5f6](https://github.com/Artkkon/Rust/actions/runs/52259176604) прошёл на Linux. На Windows после согласования второго повтора снова возник `AddrInUse`. Изменения 4216af0 недостаточно. Дальше проверить поведение при удержании порта за пределами срока контакта, не продлевая его. Физические межсетевые опыты пока отложены.
