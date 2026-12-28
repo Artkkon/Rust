@@ -525,6 +525,205 @@ fn retry_schedule_uses_new_challenges_and_survives_helper_switches() {
 // the second participant returns the dialer is already at the helper. Both
 // handshakes must time out on the original ports before the rendezvous.
 #[tokio::test]
+async fn reissue_while_rebinding_discards_unspent_hint_route_and_delay() {
+    use super::super::{Approval, Pong, SocketPlan};
+    let me = peer();
+    let partner = Keypair::generate_ed25519();
+    let right = Candidate::reserve(0, true).await.unwrap();
+    let moved = Candidate::reserve(0, true).await.unwrap();
+    let original = pin(&partner, right.bind);
+    let learned = pin(&partner, moved.bind);
+    let approved = Approval::direct(original.clone());
+    let (tx, mut rx) = tokio::sync::watch::channel(Some(approved.clone()));
+    let mode = Mode::Node {
+        roaming: true,
+        backup: None,
+    };
+    let mut progress = Progress::new(mode);
+    let mut socket = SocketPlan {
+        port: 0,
+        local: true,
+        last_public: None,
+        activated: false,
+    };
+    let (here, _) = socket
+        .prepare(me, &mut rx, &mut progress, mode)
+        .await
+        .unwrap()
+        .unwrap();
+    let held = Candidate::reserve(socket.port, true).await.unwrap();
+    let previous = progress.route.local_epoch();
+    let until = Instant::now() + VALID;
+    let echo = [3; 16];
+    for remote in [&original, &learned] {
+        assert!(progress
+            .route
+            .confirm(
+                &mut Some((1, echo)),
+                1,
+                Pong::Roaming([echo, [2; 16]]),
+                until,
+                here,
+                remote
+            )
+            .is_some());
+    }
+    assert!(progress.route.target(&original) == learned);
+    progress
+        .history
+        .selected(here.public, &learned, Instant::now());
+    progress.hint = Some(Hint {
+        pin: learned,
+        public: here.public,
+        until,
+    });
+    progress.release_until = Some(until);
+    progress.retry();
+
+    // Poll once while another owner holds the port. No sleep or ordering
+    // assumption: both updates land before the next poll sees the same pins.
+    {
+        let next = socket.prepare(me, &mut rx, &mut progress, mode);
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        tx.send_replace(None);
+        tx.send_replace(Some(approved));
+        // A new grant has no old port-release deadline. It must see the
+        // occupied socket immediately instead of waiting out the old hint.
+        assert!(timeout(Duration::from_secs(2), next)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none());
+    }
+    assert!(progress.route.local_epoch() != previous);
+    assert!(!progress.route.has_confirmed_direct() && progress.route.peer_epoch().is_none());
+    assert!(progress.history.endpoints.is_none() && progress.history.next.is_none());
+    assert!(progress.hint.is_none() && progress.bind_deadline().is_none());
+    assert_eq!(progress.failures, 0);
+    drop(held);
+    let (fresh, approval) = socket
+        .prepare(me, &mut rx, &mut progress, mode)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fresh == here);
+    assert!(progress.target(&approval.direct, fresh.public) == original);
+    assert!(!progress.refreshed);
+}
+
+#[tokio::test]
+async fn revoking_during_retry_wait_requires_new_approval_and_fresh_direct_replies() {
+    use super::super::{observe, probe::meet_only, supervise, Approval, TEST_STATUS};
+    use tokio::sync::{mpsc, watch};
+
+    async fn wait_for(events: &mut mpsc::UnboundedReceiver<&'static str>, expected: &str) {
+        loop {
+            let name = events.recv().await.unwrap();
+            if name == expected {
+                return;
+            }
+            assert_ne!(
+                name, "rejected",
+                "unexpected rejection while waiting for {expected}"
+            );
+        }
+    }
+
+    let mut a = Keypair::generate_ed25519();
+    let mut b = Keypair::generate_ed25519();
+    if a.public().to_peer_id() < b.public().to_peer_id() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let helper = Keypair::generate_ed25519();
+    let center = Candidate::reserve(0, true).await.unwrap();
+    let left = Candidate::reserve(0, true).await.unwrap();
+    let right = Candidate::reserve(0, true).await.unwrap();
+    let (here, there) = (local(left.bind), local(right.bind));
+    let (pa, pb) = (pin(&a, here.bind), pin(&b, there.bind));
+    let via = pin(&helper, center.bind);
+    let mode = Mode::Node {
+        roaming: true,
+        backup: Some(Backup::Meet),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approval");
+    let pins = format!("{}\n{}\n", pb.full(), via.full());
+    std::fs::write(&path, &pins).unwrap();
+    let (tx, rx) = watch::channel(None);
+    let watcher = observe(path.clone(), pb.peer, true, Some(Backup::Meet), tx);
+    let (signal, mut events) = mpsc::unbounded_channel();
+    let node = TEST_STATUS.scope(signal, supervise(&a, here.bind.port(), true, rx, mode));
+    let broker = service::serve(
+        [pa.clone(), pb.clone()],
+        helper,
+        service::Binding::Loopback,
+        via.addr.clone(),
+        via.addr.clone(),
+    );
+    let approval = Approval {
+        direct: pa.clone(),
+        via: Some(via),
+        standby: None,
+    };
+    drop((left, right, center));
+    let partner = async {
+        let mut old = Progress::new(mode);
+        let direct = connected(&b, there, &pa, [None, None], &mut old, Mode::Probe).await;
+        assert!(matches!(direct, Ok(End::Complete)));
+        wait_for(&mut events, "verified").await;
+
+        // B leaves the direct port silent but remains available at the helper.
+        let silent = released(there.bind.port()).await;
+        wait_for(&mut events, "awaiting").await;
+        drop(silent);
+        let result = meet_only(&b, there, &approval, &mut old).await;
+        assert!(matches!(result, Ok(End::Reprobe)));
+        let silent = released(there.bind.port()).await;
+        wait_for(&mut events, "direct_retry").await;
+        wait_for(&mut events, "awaiting").await;
+        drop(silent);
+        // Keep the second meeting alive until A has a real cooldown.
+        tokio::select! {
+            _ = wait_for(&mut events, "paired_wait") => {}
+            _ = meet_only(&b, there, &approval, &mut old) => panic!("second meeting ended early"),
+        }
+        std::fs::remove_file(&path).unwrap();
+        wait_for(&mut events, "revoked").await;
+        let silent = released(there.bind.port()).await;
+        let mut buf = [0; 2048];
+        assert!(
+            timeout(Duration::from_secs(3), silent.socket.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        assert!(events.try_recv().is_err());
+
+        // Reissue exactly the same pins. No old hint or helper timer is
+        // allowed to delay the direct attempt or certify it without replies.
+        std::fs::write(&path, &pins).unwrap();
+        assert_eq!(events.recv().await, Some("connecting"));
+        silent.socket.recv_from(&mut buf).await.unwrap();
+        assert!(events.try_recv().is_err());
+        drop(silent);
+        let mut fresh = Progress::new(mode);
+        let direct = connected(&b, there, &pa, [None, None], &mut fresh, Mode::Probe).await;
+        assert!(matches!(direct, Ok(End::Complete)));
+        assert!(fresh.direct_requests >= 2);
+        assert!(old.route.peer_epoch().is_some() && fresh.route.peer_epoch().is_some());
+        assert!(old.route.peer_epoch() != fresh.route.peer_epoch());
+        assert_eq!(events.recv().await, Some("verified"));
+    };
+    tokio::select! {
+        _ = watcher => panic!("watcher stopped"),
+        _ = node => panic!("node stopped"),
+        _ = broker => panic!("helper stopped"),
+        _ = partner => {}
+        _ = sleep(Duration::from_secs(85)) => panic!("approval cycle did not complete"),
+    }
+}
+
+#[tokio::test]
 async fn unchanged_pair_reconnects_before_a_healthy_helper_expires() {
     resume_pair(false).await;
 }

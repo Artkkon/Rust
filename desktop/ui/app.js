@@ -81,6 +81,7 @@ function setText(id, value) { const el = $(id); if (el) el.textContent = value; 
 function renderWan(data) {
   const links = new Map([
     ["waiting", "Ждём адрес"], ["connecting", "Подключаемся"],
+    ["revoked", "Разрешение отозвано"],
     ["direct_retry", "Повторяем прямое подключение"],
     ["meeting", "Запрашиваем контакт"], ["standby", "Подключаемся к резервному посреднику"],
     ["awaiting", "Посредник на связи, ждём партнёра"],

@@ -58,8 +58,12 @@ impl Route {
         self.epoch
     }
 
+    pub fn peer_epoch(&self) -> Option<Nonce> {
+        self.last.as_ref().map(|v| v.epoch).or(self.meeting_epoch)
+    }
+
     pub fn confirm_meeting(&mut self, epoch: Nonce, candidate: &Pin, target: &Pin) -> bool {
-        let known = self.last.as_ref().map(|v| v.epoch).or(self.meeting_epoch);
+        let known = self.peer_epoch();
         if self.epoch.is_none()
             || candidate.peer != target.peer
             || known.map_or(candidate.addr != target.addr, |prior| prior != epoch)

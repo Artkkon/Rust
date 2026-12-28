@@ -8,6 +8,7 @@ impl WanState {
     pub(super) fn observe(&mut self, line: &str, now: Instant) {
         let name = match line {
             "waiting" => "waiting",
+            "revoked" => "revoked",
             "connecting" => "connecting",
             "direct_retry" => "direct_retry",
             "changed" | "reconnecting" => "reconnecting",
@@ -82,6 +83,24 @@ mod tests {
             state.snapshot(start + Duration::from_secs(11)),
             Some("reconnecting")
         );
+    }
+
+    #[test]
+    fn revocation_replaces_live_status_until_the_next_attempt() {
+        let start = Instant::now();
+        let mut state = WanState::default();
+        for previous in ["verified", "relayed", "paired_wait", "direct_retry"] {
+            state.observe(previous, start);
+            state.observe("revoked", start);
+            assert_eq!(
+                state.snapshot(start + Duration::from_secs(60)),
+                Some("revoked")
+            );
+        }
+        state.observe("revoked extra", start);
+        assert_eq!(state.snapshot(start), Some("unknown"));
+        state.observe("connecting", start);
+        assert_eq!(state.snapshot(start), Some("connecting"));
     }
 
     #[test]

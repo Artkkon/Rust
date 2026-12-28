@@ -189,14 +189,75 @@ fn local_path(path: &Path) -> bool {
     path.is_absolute()
 }
 
-fn read_contact(path: &Path, peer: PeerId, local: bool, mode: Option<Backup>) -> Option<Approval> {
+// Compare the opened object as well as the approved pins. Publishing a
+// new file with the same pins is a new grant, even between two polls.
+// Keep this local to the watcher. No path, handle or file ID goes on wire.
+#[derive(PartialEq, Eq)]
+struct FileIdentity {
+    volume: u64,
+    index: u128,
+    created: Option<std::time::SystemTime>,
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_: &std::fs::File) -> Option<FileIdentity> {
+    None
+}
+
+#[cfg(any(unix, windows))]
+fn file_identity(file: &std::fs::File) -> Option<FileIdentity> {
+    let metadata = file.metadata().ok()?;
+    #[cfg(unix)]
+    let (volume, index) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), u128::from(metadata.ino()))
+    };
+    #[cfg(windows)]
+    let (volume, index) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        };
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: file owns the live handle throughout this synchronous
+        // call. FileIdInfo takes exactly one writable FILE_ID_INFO.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        (
+            info.VolumeSerialNumber,
+            u128::from_le_bytes(info.FileId.Identifier),
+        )
+    };
+    Some(FileIdentity {
+        volume,
+        index,
+        created: metadata.created().ok(),
+    })
+}
+
+fn read_contact(
+    path: &Path,
+    peer: PeerId,
+    local: bool,
+    mode: Option<Backup>,
+) -> Option<(Approval, FileIdentity)> {
     let file = crate::owner_file_access::open_regular(path, false).ok()?;
+    let identity = file_identity(&file)?;
     let mut value = String::new();
     let limit = if mode == Some(Backup::MeetDual) { 3 } else { 2 };
     file.take((MAX_CONTACT * limit + 1) as u64)
         .read_to_string(&mut value)
         .ok()?;
-    Approval::parse(&value, peer, local, mode)
+    Some((Approval::parse(&value, peer, local, mode)?, identity))
 }
 
 // A removed, malformed or differently pinned contact revokes the live link.
@@ -208,6 +269,7 @@ async fn observe(
     mode: Option<Backup>,
     out: watch::Sender<Option<Approval>>,
 ) {
+    let mut previous = None;
     loop {
         let file = path.clone();
         let mut read = tokio::task::spawn_blocking(move || read_contact(&file, peer, local, mode));
@@ -215,13 +277,17 @@ async fn observe(
         let next = match tokio::time::timeout(Duration::from_secs(3), &mut read).await {
             Ok(result) => result.ok().flatten(),
             Err(_) => {
+                previous = None;
                 out.send_replace(None);
                 let _ = read.await;
                 continue;
             }
         };
+        let (next, identity) = next.unzip();
+        let replaced = identity != previous;
+        previous = identity;
         out.send_if_modified(|old| {
-            if *old == next {
+            if !replaced && *old == next {
                 return false;
             }
             *old = next;
@@ -231,7 +297,15 @@ async fn observe(
     }
 }
 
-fn status(name: &str) {
+// Scope observations to a single supervisor, even in concurrent tests.
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_STATUS: tokio::sync::mpsc::UnboundedSender<&'static str>;
+}
+
+fn status(name: &'static str) {
+    #[cfg(test)]
+    let _ = TEST_STATUS.try_with(|out| out.send(name));
     println!("DH_WAN_STATUS:{name}");
 }
 
@@ -476,42 +550,91 @@ impl Progress {
     }
 }
 
+// The UDP port and the previously announced mapping belong to the node.
+// Permission to use a learned route belongs to one approval only.
+struct SocketPlan {
+    port: u16,
+    local: bool,
+    last_public: Option<SocketAddrV4>,
+    activated: bool,
+}
+
+impl SocketPlan {
+    async fn prepare(
+        &mut self,
+        me: PeerId,
+        remote: &mut watch::Receiver<Option<Approval>>,
+        progress: &mut Progress,
+        mode: Mode,
+    ) -> Result<Option<(Local, Approval)>, Error> {
+        loop {
+            // Bootstrap can announce our own contact before the first approval.
+            // After revocation, wait without binding, probing STUN or dialing.
+            if self.activated && remote.borrow().is_none() {
+                status("revoked");
+                remote.wait_for(Option::is_some).await?;
+                *progress = Progress::new(mode);
+            }
+            // wait_for can consume an update, so use an independent cursor to
+            // interrupt socket acquisition and mapping checks on any change.
+            let mut approval = remote.clone();
+            let prepare = async {
+                let until = progress.bind_deadline();
+                let candidate = Candidate::rebind(self.port, self.local, until).await?;
+                self.port = candidate.bind.port();
+                if self.last_public != Some(candidate.public) {
+                    candidate.announce(me)?;
+                    self.last_public = Some(candidate.public);
+                }
+                if remote.borrow().is_none() {
+                    status("waiting");
+                }
+                candidate.ready(remote).await
+            };
+            let prepared = tokio::select! {
+                biased;
+                change = approval.changed(), if self.activated => {
+                    change?;
+                    *remote = approval;
+                    *progress = Progress::new(mode);
+                    status("changed");
+                    continue;
+                }
+                result = prepare => result,
+            };
+            if approval.has_changed()? {
+                *progress = Progress::new(mode);
+            }
+            self.activated |= prepared.is_ok();
+            return Ok(prepared.ok());
+        }
+    }
+}
+
 async fn supervise(
     key: &Keypair,
-    mut port: u16,
+    port: u16,
     local: bool,
     mut remote: watch::Receiver<Option<Approval>>,
     mode: Mode,
 ) -> Result<(), Error> {
+    let me = key.public().to_peer_id();
     let mut progress = Progress::new(mode);
-    let mut last_public = None;
+    let mut socket = SocketPlan {
+        port,
+        local,
+        last_public: None,
+        activated: false,
+    };
     loop {
-        // Use a separate watch cursor. wait_for consumes changes even if the
-        // file was revoked and reapproved during STUN with identical bytes.
-        let approval = remote.clone();
-        let prepare = async {
-            let until = progress.bind_deadline();
-            let candidate = Candidate::rebind(port, local, until).await?;
-            port = candidate.bind.port();
-            if last_public != Some(candidate.public) {
-                candidate.announce(key.public().to_peer_id())?;
-                last_public = Some(candidate.public);
-            }
-            if remote.borrow().is_none() {
-                status("waiting");
-            }
-            candidate.ready(&mut remote).await
-        };
-        let prepared = prepare.await;
-        if approval.has_changed()? {
-            progress = Progress::new(mode);
-        }
-        if let Ok((local, approved)) = prepared {
+        if let Some((local, approved)) =
+            socket.prepare(me, &mut remote, &mut progress, mode).await?
+        {
             let pin = progress.target(&approved.direct, local.public);
-            if pin.peer != approved.direct.peer || pin.peer == key.public().to_peer_id() {
+            if pin.peer != approved.direct.peer || pin.peer == me {
                 return Err("self contact".into());
             }
-            if approved.conflicts(key.public().to_peer_id(), local, &pin) {
+            if approved.conflicts(me, local, &pin) {
                 status("rejected");
                 remote.changed().await?;
                 progress = Progress::new(mode);
@@ -547,10 +670,11 @@ async fn supervise(
         }
         #[cfg(any(test, feature = "demo-quic-fixture"))]
         if std::mem::take(&mut progress.rebind) {
-            port = 0;
+            socket.port = 0;
         }
         status("reconnecting");
         tokio::select! {
+            biased;
             result = remote.changed() => { result?; progress = Progress::new(mode); },
             _ = sleep(progress.retry()) => {}
         }
@@ -1164,6 +1288,61 @@ mod tests {
         }
         p.failures = u32::MAX;
         assert_eq!(p.retry(), Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn identical_atomic_reissue_is_one_change_and_stable_reads_are_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval");
+        let replacement = dir.path().join("replacement");
+        let id = peer();
+        let value = format!("/ip4/127.0.0.1/udp/6200/quic-v1/p2p/{id}\n");
+        std::fs::write(&path, &value).unwrap();
+        std::fs::write(&replacement, &value).unwrap();
+        // Keep both size and modification time equal across replacement.
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let (tx, mut rx) = watch::channel(None);
+        let observer = observe(path.clone(), id, true, None, tx);
+        let check = async {
+            let original = rx.wait_for(Option::is_some).await.unwrap().clone();
+            let quiet = Duration::from_millis(2500);
+            std::fs::write(&path, &value).unwrap();
+            assert!(timeout(quiet, rx.changed()).await.is_err());
+            std::fs::rename(&replacement, &path).unwrap();
+            timeout(Duration::from_secs(5), rx.changed())
+                .await
+                .expect("identical replacement must invalidate the old session")
+                .unwrap();
+            assert!(rx.borrow_and_update().as_ref() == original.as_ref());
+            assert!(timeout(quiet, rx.changed()).await.is_err());
+
+            // Changing the pins in place is still a rotation, even when
+            // object identity, length and modification time are unchanged.
+            let updated = value.replacen("/udp/6200/", "/udp/6201/", 1);
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(updated.as_bytes()).unwrap();
+            file.set_modified(modified).unwrap();
+            drop(file);
+            timeout(Duration::from_secs(5), rx.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let latest = rx.borrow_and_update();
+            assert!(latest
+                .as_ref()
+                .is_some_and(|p| p.direct.full().to_string() == updated.trim()));
+        };
+        tokio::select! {
+            _ = observer => panic!("watcher stopped"),
+            _ = check => {},
+            _ = tokio::time::sleep(Duration::from_secs(14)) => panic!("no file decision"),
+        }
     }
 
     #[tokio::test]

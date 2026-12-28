@@ -10,7 +10,7 @@ name = "dh-owner"
 path = "src/owner.rs"
 
 [features]
-demo-quic = ["libp2p/quic"]
+demo-quic = ["libp2p/quic", "windows-sys/Win32_Storage_FileSystem"]
 demo-quic-fixture = ["demo-quic"]
 
 [dependencies]
