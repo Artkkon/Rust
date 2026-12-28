@@ -1,6 +1,7 @@
 //! Opt-in availability of one explicitly trusted DH neighbour. The optional
 //! meeting protocol exchanges signed heartbeat contacts only. This swarm cannot
 //! consume a read grant, serve a relay or cause a hosting operation.
+mod auto;
 mod lan;
 use lan::Lan;
 pub(crate) mod meet;
@@ -273,6 +274,17 @@ async fn observe(
     mode: Option<Backup>,
     out: watch::Sender<Option<Approval>>,
 ) {
+    observe_file(path, peer, scope, mode, out, false).await;
+}
+
+async fn observe_file(
+    path: PathBuf,
+    peer: PeerId,
+    scope: Scope,
+    mode: Option<Backup>,
+    out: watch::Sender<Option<Approval>>,
+    mut report_initial: bool,
+) {
     let mut previous = None;
     loop {
         let file = path.clone();
@@ -282,13 +294,16 @@ async fn observe(
             Ok(result) => result.ok().flatten(),
             Err(_) => {
                 previous = None;
+                report_initial = false;
                 out.send_replace(None);
                 let _ = read.await;
                 continue;
             }
         };
         let (next, identity) = next.unzip();
-        let replaced = identity != previous;
+        // In auto mode an initial absence is information too. Wait for
+        // both local reads before deciding whether to contact STUN.
+        let replaced = std::mem::take(&mut report_initial) || identity != previous;
         previous = identity;
         out.send_if_modified(|old| {
             if !replaced && *old == next {
@@ -437,13 +452,19 @@ pub(crate) fn for_node(
         "DECENTRALHOST_LAN_CONTACT",
     ]
     .map(std::env::var_os);
+    let auto_port = std::env::var_os("DECENTRALHOST_AUTO_LAN_PORT");
     let enabled = matches!(action, crate::p2p::NodeAction::ListenOnly)
-        && wan.iter().chain(&lan).any(Option::is_some);
+        && (auto_port.is_some() || wan.iter().chain(&lan).any(Option::is_some));
     let key = enabled.then(|| key.clone());
     async move {
         if let Some(key) = key {
             if port >= 1024 {
-                if let Some(link) = NodeLink::parse(key.public().to_peer_id(), wan, lan) {
+                let me = key.public().to_peer_id();
+                if let Some(value) = auto_port {
+                    if let Some(pair) = auto::Pair::parse(me, port, &value, wan, lan) {
+                        pair.run(&key).await;
+                    }
+                } else if let Some(link) = NodeLink::parse(me, wan, lan) {
                     link.run(&key, port).await;
                 }
             }
@@ -594,6 +615,8 @@ struct Progress {
     release_until: Option<Instant>,
     refreshed: bool,
     history: meet::History,
+    // In automatic mode only the selector publishes a verified route.
+    proof: Option<watch::Sender<Instant>>,
     #[cfg(test)]
     relay_replies: usize,
     #[cfg(test)]
@@ -616,6 +639,7 @@ impl Progress {
             release_until: None,
             refreshed: false,
             history: meet::History::default(),
+            proof: None,
             #[cfg(test)]
             relay_replies: 0,
             #[cfg(test)]
@@ -694,10 +718,15 @@ impl Progress {
     }
 
     fn retry(&mut self) -> Duration {
-        let delay = (2u64 << self.failures.min(5)).min(60);
+        let delay = retry_delay(self.failures);
         self.failures = self.failures.saturating_add(1);
-        Duration::from_secs(delay)
+        delay
     }
+}
+
+fn retry_delay(failures: u32) -> Duration {
+    let delay = (2u64 << failures.min(5)).min(60);
+    Duration::from_secs(delay)
 }
 
 // The UDP port and the previously announced mapping belong to the node.
@@ -956,6 +985,9 @@ async fn connected(
                     }
                     observed = progress.route.candidate(pin, local, peer_id, &endpoint);
                     if observed.is_none() {
+                        if progress.proof.is_some() {
+                            return Ok(End::Rejected);
+                        }
                         return Err("unexpected link".into());
                     }
                     link = Some(connection_id);
@@ -1028,7 +1060,11 @@ async fn connected(
                         }
                         progress.failures = 0;
                         progress.history = meet::History::default();
-                        status("verified");
+                        if let Some(proof) = &progress.proof {
+                            proof.send_replace(Instant::now());
+                        } else {
+                            status("verified");
+                        }
                         match mode {
                             Mode::Node { .. } => { finishing = false; }
                             #[cfg(any(test, feature = "demo-quic-fixture"))]

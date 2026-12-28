@@ -35,7 +35,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev patchelf libayatana-appindicator3-dev
       - name: Check formatting of the manifest, sandbox and WAN link
-        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/p2p/demo_reprovide/stun.rs src/p2p/demo_reprovide/quic/link.rs src/p2p/demo_reprovide/quic/link/lan.rs src/p2p/demo_reprovide/quic/link/mobility.rs src/p2p/demo_reprovide/quic/link/probe.rs src/p2p/demo_reprovide/quic/link/meet.rs src/p2p/demo_reprovide/quic/link/meet/service.rs src/p2p/demo_reprovide/quic/link/meet/tests.rs src/p2p/demo_reprovide/quic/path.rs src/p2p/demo_reprovide/quic/hub.rs desktop/src-tauri/src/wan.rs
+        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/p2p/demo_reprovide/stun.rs src/p2p/demo_reprovide/quic/link.rs src/p2p/demo_reprovide/quic/link/auto.rs src/p2p/demo_reprovide/quic/link/lan.rs src/p2p/demo_reprovide/quic/link/mobility.rs src/p2p/demo_reprovide/quic/link/probe.rs src/p2p/demo_reprovide/quic/link/meet.rs src/p2p/demo_reprovide/quic/link/meet/service.rs src/p2p/demo_reprovide/quic/link/meet/tests.rs src/p2p/demo_reprovide/quic/path.rs src/p2p/demo_reprovide/quic/hub.rs desktop/src-tauri/src/wan.rs
       - name: Check desktop frontend syntax
         run: |
           for file in desktop/ui/*.js; do
@@ -68,7 +68,7 @@ jobs:
       - name: Generate Tauri icon resource
         run: python scripts/generate-windows-icon.py
       - name: Check formatting of the manifest, sandbox and WAN link
-        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/p2p/demo_reprovide/stun.rs src/p2p/demo_reprovide/quic/link.rs src/p2p/demo_reprovide/quic/link/lan.rs src/p2p/demo_reprovide/quic/link/mobility.rs src/p2p/demo_reprovide/quic/link/probe.rs src/p2p/demo_reprovide/quic/link/meet.rs src/p2p/demo_reprovide/quic/link/meet/service.rs src/p2p/demo_reprovide/quic/link/meet/tests.rs src/p2p/demo_reprovide/quic/path.rs src/p2p/demo_reprovide/quic/hub.rs desktop/src-tauri/src/wan.rs
+        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/p2p/demo_reprovide/stun.rs src/p2p/demo_reprovide/quic/link.rs src/p2p/demo_reprovide/quic/link/auto.rs src/p2p/demo_reprovide/quic/link/lan.rs src/p2p/demo_reprovide/quic/link/mobility.rs src/p2p/demo_reprovide/quic/link/probe.rs src/p2p/demo_reprovide/quic/link/meet.rs src/p2p/demo_reprovide/quic/link/meet/service.rs src/p2p/demo_reprovide/quic/link/meet/tests.rs src/p2p/demo_reprovide/quic/path.rs src/p2p/demo_reprovide/quic/hub.rs desktop/src-tauri/src/wan.rs
       - name: Check desktop frontend syntax
         shell: pwsh
         run: |

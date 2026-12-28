@@ -13,6 +13,8 @@ impl WanState {
             "direct_retry" => "direct_retry",
             "changed" | "reconnecting" => "reconnecting",
             "verified" => "verified",
+            "verified_lan" => "verified_lan",
+            "verified_wan" => "verified_wan",
             "relaying" => "relaying",
             "relayed" => "relayed",
             "meeting" => "meeting",
@@ -31,7 +33,7 @@ impl WanState {
     pub(super) fn snapshot(&self, now: Instant) -> Option<&'static str> {
         let (name, at) = self.0?;
         let lifetime = match name {
-            "verified" | "relayed" => 10,
+            "verified" | "verified_lan" | "verified_wan" | "relayed" => 10,
             "paired" | "paired_wait" | "paired_limit" => 8,
             _ => return Some(name),
         };
@@ -45,6 +47,25 @@ impl WanState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_route_requires_a_fresh_exact_report_after_each_change() {
+        let start = Instant::now();
+        let mut state = WanState::default();
+        for name in ["verified_lan", "verified_wan"] {
+            state.observe(name, start);
+            assert_eq!(state.snapshot(start), Some(name));
+            assert_eq!(
+                state.snapshot(start + Duration::from_secs(10)),
+                Some("stale")
+            );
+            state.observe(name, start);
+            state.observe("revoked", start);
+            assert_eq!(state.snapshot(start), Some("revoked"));
+            state.observe(&format!("{name} extra"), start);
+            assert_eq!(state.snapshot(start), Some("unknown"));
+        }
+    }
 
     #[test]
     fn broker_setup_is_not_a_pair_proof_and_a_proof_expires() {
