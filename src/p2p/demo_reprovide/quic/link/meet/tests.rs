@@ -778,52 +778,59 @@ async fn resume_pair(miss_first: bool) {
         via.addr.clone(),
         via.addr.clone(),
     );
-    let reclaim = async |sa: &mut Progress, sb: &mut Progress| {
-        sleep(Duration::from_secs(2)).await;
-        let (left, right) = tokio::join!(
-            Candidate::rebind(here.bind.port(), true, sa.bind_deadline()),
-            Candidate::rebind(there.bind.port(), true, sb.bind_deadline())
+    // Each supervisor starts its own backoff as soon as its agreement
+    // arrives. Waiting for the slower peer first spends the faster peer's
+    // signed lifetime, especially while Windows still owns a closing socket.
+    let recover = async |key: &Keypair,
+                         socket: Candidate,
+                         here: Local,
+                         pin: &Pin,
+                         state: &mut Progress,
+                         retry: bool| {
+        drop(socket);
+        assert!(state.target(pin, here.public) == *pin);
+        assert_eq!(state.refreshed, retry);
+        assert!(state.hint.is_none());
+        let result = connected(key, here, pin, [Some(&via), None], state, mode).await;
+        assert!(
+            matches!(result, Ok(End::Reprobe)),
+            "both participants must agree on a retry"
         );
-        (left.unwrap(), right.unwrap())
+        let until = state.bind_deadline().expect("signed deadline required");
+        let delay = state.retry();
+        assert_eq!(delay, Duration::from_secs(2));
+        sleep(delay).await;
+        let bound = Candidate::rebind(here.bind.port(), true, Some(until))
+            .await
+            .expect("the agreed UDP port must be released before contact expiry");
+        assert!(
+            Instant::now() < until,
+            "late rebind cannot use the agreement"
+        );
+        assert!(bound.bind == here.bind);
+        bound
     };
     let clients = async {
         let mut sockets = (left, right);
         for round in 0..=u8::from(miss_first) {
             let (left, right) = sockets;
-            drop(left);
             // On the second outage A uses the first agreement. B stays
             // offline past its deadline and must discard its copy.
-            assert_eq!(sa.target(&pb, here.public), pb);
-            assert_eq!(sa.refreshed, round == 1);
-            let delayed = async {
+            sockets = tokio::join!(recover(&a, left, here, &pb, &mut sa, round == 1), async {
                 sleep(Duration::from_secs(10)).await;
-                drop(right);
-                assert_eq!(sb.target(&pa, there.public), pa);
-                assert!(!sb.refreshed && sb.hint.is_none());
-                connected(&b, there, &pa, [Some(&via), None], &mut sb, mode).await
-            };
-            let result = tokio::try_join!(
-                connected(&a, here, &pb, [Some(&via), None], &mut sa, mode),
-                delayed
-            );
-            assert!(
-                matches!(result, Ok((End::Reprobe, End::Reprobe))),
-                "both participants must agree on a retry"
-            );
-            if !miss_first || round == 1 {
-                break;
-            }
-            sockets = reclaim(&mut sa, &mut sb).await;
+                recover(&b, right, there, &pa, &mut sb, false).await
+            });
         }
+        sockets
     };
-    tokio::select! {
+    // Keep polling the helper while the old connections drain. It is
+    // dropped before either endpoint is allowed to make a direct attempt.
+    let sockets = tokio::select! {
         result = broker => panic!("helper ended early: {result:?}"),
-        _ = clients => {},
-        _ = sleep(Duration::from_secs(if miss_first { 67 } else { 32 })) => panic!("unchanged contacts must not keep both participants at the helper"),
-    }
-    // No helper from this point on. Both agreed hints must still be fresh
-    // when the original sockets are reclaimed, even though the pins match.
-    drop(reclaim(&mut sa, &mut sb).await);
+        result = clients => result,
+        _ = sleep(Duration::from_secs(if miss_first { 67 } else { 32 }) + VALID) => panic!("meeting and port release did not complete"),
+    };
+    drop(sockets);
     assert_eq!(sa.target(&pb, here.public), pb);
     assert_eq!(sb.target(&pa, there.public), pa);
     assert!(sa.refreshed && sb.refreshed);
