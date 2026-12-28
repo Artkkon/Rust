@@ -385,9 +385,24 @@ If the standby is also unavailable, `MEET HELPERS EXHAUSTED` marks the return to
 
 #### Check helper reachability
 
-Before a live move, run the exercise below with `rust wan-meet passive <first-pin> <second-pin> 75` on the helper. It uses STUN for its own mapping and accepts incoming QUIC. It never initiates a connection to either participant. A successful `auto` startup can depend on simultaneous traffic to already known endpoints. If the same pair cannot register in `passive`, that helper has not demonstrated reachability from a new endpoint. Compare the client milestones and count the helper's `MEET PARTICIPANT AUTHENTICATED` events. The exit code on expiry says nothing about reachability.
+Use `demo-quic-fixture` on both clients. Run this check before the movement exercise. It measures whether two specific participants can meet through this helper using their current mappings. The helper keeps serving for the entire requested period, even after a successful meeting.
 
-On a dedicated host with a directly assigned public IPv4 address, an operator can append `--listen <public-ipv4:port>` to the `passive` command. This skips STUN on the helper and binds the exact advertised socket. The address must be present on that host. Use one literal address and an available UDP port of 1024 or higher. There is no wildcard bind, address translation, listener installation or firewall change. The same two pinned identities, source checks and 45 to 300 second limit apply. Endpoints still use their own STUN mappings. This option is separate from changing network configuration on any existing node.
+1. Start `rust wan-link-check auto --meet-check` on each client. Exchange the two fresh contact lines privately. Verify the identities by a trusted channel. The clients still use STUN and require public QUIC contacts.
+2. On the helper choose **one** of the commands below. Give it the clients' two distinct full QUIC pins. The allowed lifetime is 45 to 300 seconds. A passive helper only accepts inbound connections from the pinned pair.
+3. After the helper binds, verify its new identity. Privately send each client one stdin line containing `<other-client-pin> <helper-pin>`, separated by a single space. Omit the printed prefixes. Supply both inputs close together, within the 75-second client window. Each client observes the helper for 12 seconds. Neither client changes ports or attempts a direct connection during this check.
+4. Require `[WAN] MEET PEER PROOF VERIFIED` and exit 0 on both clients. The helper must report `MEET PAIR PROOFS VERIFIED`, `MEET DISTINCT PARTICIPANTS 2/2` and exit 0. This establishes that the two peers exchanged fresh signed answers through the helper during the run. To test re-registration and direct recovery, repeat with fresh pins using the [movement exercise](#reproduce-a-one-sided-interruption).
+
+| Helper environment | Command |
+| --- | --- |
+| Discover its own mapping with STUN | `rust wan-meet passive <first-pin> <second-pin> 75 --require-pair` |
+| Public IPv4 assigned directly to the host | `rust wan-meet passive <first-pin> <second-pin> 75 --listen <public-ipv4:port> --require-pair` |
+| An existing UDP forwarding rule | `rust wan-meet passive <first-pin> <second-pin> 75 --bind <private-ipv4:port> --advertise <public-ipv4:port> --require-pair` |
+
+For an existing rule, `--bind` is the RFC 1918 address and UDP port on the helper. `--advertise` is the public IPv4 address and UDP port that the operator has already mapped to that socket. The two ports may differ. Use canonical IPv4 literals and decimal ports from 1024 through 65535. Both explicit modes skip STUN on the helper. They do not configure, inspect or verify the router rule. If the socket cannot bind, the command fails. Only the public contact is announced. Private addresses remain invalid as participant and helper pins in network mode.
+
+At expiry, `--require-pair` returns an error unless the helper verified a signed response from each authenticated participant with overlapping validity on the same two live connections. A reconnect by one peer still counts as one identity. Earlier proofs cannot be combined across disconnects. The summary records whether a meeting ever succeeded during this run. Without the flag, normal expiry still exits 0 even for an idle standby. An active `auto` helper may succeed through simultaneous traffic without demonstrating passive reachability.
+
+For a local rehearsal substitute `loopback` for `auto` on both clients and for `passive` on the helper, omit explicit addresses and retain `--require-pair`. Run `cargo test --locked --offline --bin rust --features demo-quic-fixture meet::service` for parser, proof lifetime and two-client tests including distinct local UDP ports. A local pass cannot establish whether a physical router forwards QUIC or supports hairpin NAT.
 
 #### Reproduce a one-sided interruption
 

@@ -226,8 +226,8 @@ async fn interrupt_one(dual: bool) {
     };
     let clients = async {
         tokio::try_join!(
-            exercise(&a, a0, approved(original_b), false),
-            exercise(&b, b0, approved(original_a), true)
+            exercise(&a, a0, approved(original_b), Mode::Follow),
+            exercise(&b, b0, approved(original_a), Mode::Move)
         )
         .expect("both nodes must obtain fresh proofs and re-establish direct QUIC");
     };

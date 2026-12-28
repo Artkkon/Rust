@@ -78,8 +78,14 @@ pub(super) async fn exercise(
     key: &Keypair,
     initial: Local,
     approved: Approval,
-    moving: bool,
+    mode: Mode,
 ) -> Result<(), Error> {
+    let moving = match mode {
+        Mode::Move => true,
+        Mode::Follow => false,
+        Mode::Probe if approved.standby.is_none() => false,
+        _ => return Err("unsupported meeting role".into()),
+    };
     let peer = &approved.direct;
     let local = initial.bind.ip().is_loopback();
     if approved.conflicts(key.public().to_peer_id(), initial, peer) {
@@ -87,15 +93,22 @@ pub(super) async fn exercise(
     }
     let baseline = (initial.public, peer.addr.clone());
     let mut state = Progress::new(Mode::Probe);
-    let here = if moving {
+    let here = if moving || mode == Mode::Probe {
+        // Keep polling for the whole observation window so the other
+        // participant can receive its own answer before we disconnect.
         let first = meet_only(key, initial, &approved, &mut state);
         let observation = if approved.standby.is_some() { 26 } else { 12 };
         if timeout(Duration::from_secs(observation), first)
             .await
             .is_ok()
             || state.history.endpoints.as_ref() != Some(&baseline)
+            || state.route.peer_epoch().is_none()
         {
             return Err("initial meeting not confirmed".into());
+        }
+        if mode == Mode::Probe {
+            println!("[WAN] MEET PEER PROOF VERIFIED");
+            return Ok(());
         }
         println!("[WAN] TEST MEETING INTERRUPTED");
         sleep(Duration::from_secs(12)).await;

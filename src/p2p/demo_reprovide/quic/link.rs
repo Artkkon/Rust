@@ -918,7 +918,7 @@ async fn connected(
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     use std::io::BufRead;
-    let usage = "wan-link-check auto|loopback [--move|--follow|--meet-move [--standby]|--meet-follow [--standby]]";
+    let usage = "wan-link-check auto|loopback [--move|--follow|--meet-check|--meet-move [--standby]|--meet-follow [--standby]]";
     let [transport, flags @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -926,6 +926,7 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
         [] => (Mode::Check, None),
         [flag] if flag == "--move" => (Mode::Move, None),
         [flag] if flag == "--follow" => (Mode::Follow, None),
+        [flag] if flag == "--meet-check" => (Mode::Probe, Some(Backup::Meet)),
         [flag, extra @ ..] if flag == "--meet-move" || flag == "--meet-follow" => {
             let mode = if flag == "--meet-move" {
                 Mode::Move
@@ -985,7 +986,7 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
                 let socket = Candidate::reserve(0, local).await?;
                 socket.announce(key.public().to_peer_id())?;
                 let (here, approved) = socket.ready(&mut rx).await?;
-                probe::exercise(&key, here, approved, mode == Mode::Move).await
+                probe::exercise(&key, here, approved, mode).await
             } else {
                 supervise(&key, 0, local, rx, mode).await
             }

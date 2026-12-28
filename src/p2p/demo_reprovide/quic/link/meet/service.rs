@@ -12,7 +12,12 @@ use libp2p::{
     swarm::{dial_opts::DialOpts, ConnectionId, NetworkBehaviour, SwarmEvent},
     Multiaddr, PeerId, SwarmBuilder,
 };
-use std::{ffi::OsString, io::Write, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Write,
+    net::SocketAddrV4,
+    time::Duration,
+};
 use tokio::time::Instant;
 
 #[derive(NetworkBehaviour)]
@@ -35,6 +40,9 @@ struct Live {
     last: Option<Instant>,
     ready: bool,
     question: Option<Question>,
+    // A verified response belongs to its signer on this connection. The
+    // other peer can rotate its challenge immediately after consuming it.
+    proved_until: Option<Instant>,
 }
 
 struct Desk {
@@ -52,7 +60,7 @@ impl Desk {
             .ok_or_else(|| "unexpected participant".into())
     }
 
-    fn attach(&mut self, peer: PeerId, id: ConnectionId, addr: &Multiaddr) -> Result<(), Error> {
+    fn attach(&mut self, peer: PeerId, id: ConnectionId, addr: &Multiaddr) -> Result<usize, Error> {
         let i = self.index(peer)?;
         let mut source = addr.clone();
         if source.iter().last() == Some(Protocol::P2p(peer)) {
@@ -78,8 +86,9 @@ impl Desk {
             last: None,
             ready: false,
             question: None,
+            proved_until: None,
         });
-        Ok(())
+        Ok(i)
     }
 
     fn detach(&mut self, peer: PeerId, id: ConnectionId) {
@@ -88,10 +97,19 @@ impl Desk {
                 self.live[i] = None;
                 if let Some(other) = &mut self.live[1 - i] {
                     other.question = None;
+                    other.proved_until = None;
                     other.ready = false;
                 }
             }
         }
+    }
+
+    fn paired(&self, now: Instant) -> bool {
+        self.live.iter().all(|slot| {
+            slot.as_ref()
+                .and_then(|c| c.proved_until)
+                .is_some_and(|expires| now < expires)
+        })
     }
 
     fn poll(
@@ -145,6 +163,7 @@ impl Desk {
                     return Err("contact differs from authenticated source".into());
                 }
                 q.answer = Some(answer);
+                here.proved_until = Some(q.expires);
             }
             if q.answer.is_none() {
                 ask = Some(q.ask);
@@ -171,38 +190,73 @@ impl Desk {
     }
 }
 
-const USAGE: &str = "wan-meet auto|loopback|passive <first-pin> <second-pin> <45..300 seconds> [--listen <public-ipv4:port> (passive only)]";
+const USAGE: &str = "wan-meet auto|loopback|passive <first-pin> <second-pin> <45..300 seconds> [--listen <public-ipv4:port> | --bind <private-ipv4:port> --advertise <public-ipv4:port>] [--require-pair] (addresses for passive only, require-pair for passive or loopback)";
+
+fn literal(value: &OsStr) -> Result<SocketAddrV4, Error> {
+    let text = value.to_str().ok_or(USAGE)?;
+    let socket: SocketAddrV4 = text.parse().map_err(|_| USAGE)?;
+    if socket.port() < 1024 || socket.to_string() != text {
+        return Err(USAGE.into());
+    }
+    Ok(socket)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Binding {
     Loopback,
     Auto,
     Passive,
-    Public(std::net::SocketAddrV4),
+    Public(SocketAddrV4),
+    Forwarded {
+        bind: SocketAddrV4,
+        advertised: SocketAddrV4,
+    },
 }
 
 impl Binding {
-    fn parse(name: &std::ffi::OsStr, tail: &[OsString], me: PeerId) -> Result<Self, Error> {
+    fn options(name: &OsStr, tail: &[OsString], me: PeerId) -> Result<(Self, bool), Error> {
+        let (addresses, require_pair) = match tail {
+            [args @ .., flag] if flag == "--require-pair" => (args, true),
+            _ => (tail, false),
+        };
+        let binding = Self::parse(name, addresses, me)?;
+        if binding == Self::Auto && require_pair {
+            return Err(USAGE.into());
+        }
+        Ok((binding, require_pair))
+    }
+
+    fn parse(name: &OsStr, tail: &[OsString], me: PeerId) -> Result<Self, Error> {
         match (name.to_str(), tail) {
             (Some("loopback"), []) => Ok(Self::Loopback),
             (Some("auto"), []) => Ok(Self::Auto),
             (Some("passive"), []) => Ok(Self::Passive),
-            (Some("passive"), [option, literal]) if option == "--listen" => {
-                let text = literal.to_str().ok_or(USAGE)?;
-                let socket: std::net::SocketAddrV4 = text.parse().map_err(|_| USAGE)?;
-                if socket.to_string() != text {
-                    return Err(USAGE.into());
-                }
+            (Some("passive"), [option, address]) if option == "--listen" => {
+                let socket = literal(address)?;
                 super::checked_pin(me, socket, false)?;
                 Ok(Self::Public(socket))
+            }
+            (Some("passive"), [first, inside, second, outside])
+                if first == "--bind" && second == "--advertise" =>
+            {
+                let bind = literal(inside)?;
+                if !bind.ip().is_private() {
+                    return Err(USAGE.into());
+                }
+                let advertised = literal(outside)?;
+                super::checked_pin(me, advertised, false)?;
+                Ok(Self::Forwarded { bind, advertised })
             }
             _ => Err(USAGE.into()),
         }
     }
 
     async fn addresses(self) -> Result<(Multiaddr, Multiaddr), Error> {
-        // With an explicit public socket the listen and advertised addresses
-        // must be identical. No wildcard, port forwarding or STUN override.
+        // A mapping supplied by the operator is never a dial target for
+        // this process. Do not query STUN or fall back to another port.
+        if let Self::Forwarded { bind, advertised } = self {
+            return Ok((path::quic_addr(bind), path::quic_addr(advertised)));
+        }
         if let Self::Public(socket) = self {
             let addr = path::quic_addr(socket);
             return Ok((addr.clone(), addr));
@@ -212,13 +266,40 @@ impl Binding {
     }
 }
 
+// Per-run evidence only. Reconnecting the same peer cannot fill the
+// other slot. Proofs must overlap before we latch the successful meeting.
+#[derive(Default)]
+struct Admission {
+    seen: [bool; 2],
+    paired: bool,
+}
+
+impl Admission {
+    fn observe(&mut self, desk: &Desk, now: Instant) {
+        if !self.paired && desk.paired(now) {
+            self.paired = true;
+            println!("MEET PAIR PROOFS VERIFIED");
+        }
+    }
+
+    fn expired(&self, require_pair: bool) -> Result<(), Error> {
+        let count = self.seen.iter().filter(|&&seen| seen).count();
+        println!("MEET DISTINCT PARTICIPANTS {count}/2");
+        println!("MEET EXPIRED");
+        if require_pair && !self.paired {
+            return Err("meeting expired without overlapping pair proofs".into());
+        }
+        Ok(())
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
     let [mode, first, second, seconds, tail @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
     let key = Keypair::generate_ed25519();
-    let binding = Binding::parse(mode, tail, key.public().to_peer_id())?;
+    let (binding, require_pair) = Binding::options(mode, tail, key.public().to_peer_id())?;
     let local = binding == Binding::Loopback;
     let seconds = seconds
         .to_str()
@@ -231,26 +312,47 @@ pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
         return Err(USAGE.into());
     }
     let mut stop = crate::node_shutdown::Signals::install()?;
+    let mut admission = Admission::default();
     let task = async {
         let (bind, public) = binding.addresses().await?;
-        serve([a, b], key, binding, bind, public).await
+        serve_observed([a, b], key, binding, bind, public, &mut admission).await
     };
-    tokio::select! {
-        result=task=>result,
-        _=tokio::time::sleep(Duration::from_secs(seconds))=>{
-            println!("MEET EXPIRED");
-            Ok(())
-        },
-        _=stop.wait()=>Err("pair meeting interrupted".into())
+    let expired = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(seconds), task) => result,
+        _ = stop.wait() => return Err("pair meeting interrupted".into()),
+    };
+    match expired {
+        Ok(result) => result,
+        Err(_) => admission.expired(require_pair),
     }
 }
 
+#[cfg(test)]
 pub(super) async fn serve(
     pins: [Pin; 2],
     key: Keypair,
     binding: Binding,
     listen: Multiaddr,
     public: Multiaddr,
+) -> Result<(), Error> {
+    serve_observed(
+        pins,
+        key,
+        binding,
+        listen,
+        public,
+        &mut Admission::default(),
+    )
+    .await
+}
+
+async fn serve_observed(
+    pins: [Pin; 2],
+    key: Keypair,
+    binding: Binding,
+    listen: Multiaddr,
+    public: Multiaddr,
+    admission: &mut Admission,
 ) -> Result<(), Error> {
     if pins
         .iter()
@@ -319,14 +421,18 @@ pub(super) async fn serve(
                 endpoint,
                 ..
             } => {
-                if endpoint.is_relayed()
-                    || desk
-                        .attach(peer_id, connection_id, endpoint.get_remote_address())
-                        .is_err()
-                {
+                if endpoint.is_relayed() {
                     swarm.close_connection(connection_id);
-                } else {
-                    println!("MEET PARTICIPANT AUTHENTICATED");
+                    continue;
+                }
+                match desk.attach(peer_id, connection_id, endpoint.get_remote_address()) {
+                    Ok(index) => {
+                        admission.seen[index] = true;
+                        println!("MEET PARTICIPANT AUTHENTICATED");
+                    }
+                    Err(_) => {
+                        swarm.close_connection(connection_id);
+                    }
                 }
             }
             SwarmEvent::ConnectionClosed {
@@ -346,6 +452,7 @@ pub(super) async fn serve(
                     },
             })) => match desk.poll(peer, connection_id, request, Instant::now()) {
                 Ok(reply) => {
+                    admission.observe(&desk, Instant::now());
                     let _ = swarm.behaviour_mut().exchange.send_response(channel, reply);
                 }
                 Err(_) => {
@@ -403,6 +510,231 @@ mod tests {
         let (bind, public) = fixed.addresses().await.unwrap();
         assert_eq!(bind, public);
         assert_eq!(bind, path::quic_addr("1.1.1.1:4050".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn forwarded_binding_is_explicit_passive_and_never_relaxes_peer_pins() {
+        let me = Keypair::generate_ed25519().public().to_peer_id();
+        let parse = |mode: &str, extra: &[&str]| {
+            let args = extra.iter().map(OsString::from).collect::<Vec<_>>();
+            Binding::options(mode.as_ref(), &args, me)
+        };
+        // Parse and derive addresses only, no DNS, bind or dial.
+        let public = "1.1.1.1:45000";
+        let private = "192.168.10.8:4050";
+        let flags = ["--bind", private, "--advertise", public, "--require-pair"];
+        let (forwarded, strict) = parse("passive", &flags).unwrap();
+        assert!(strict);
+        let (listen, advertised) = forwarded.addresses().await.unwrap();
+        assert_eq!(listen, path::quic_addr(private.parse().unwrap()));
+        assert_eq!(advertised, path::quic_addr(public.parse().unwrap()));
+        assert!(Pin::parse(&listen.with(Protocol::P2p(me)).to_string(), false).is_err());
+        assert_eq!(parse("passive", &flags[..4]).unwrap(), (forwarded, false));
+        assert_eq!(
+            parse("loopback", &["--require-pair"]).unwrap(),
+            (Binding::Loopback, true)
+        );
+        assert_eq!(
+            parse("passive", &["--require-pair"]).unwrap(),
+            (Binding::Passive, true)
+        );
+        assert!(!parse("passive", &["--listen", public]).unwrap().1);
+        assert!(parse("auto", &["--require-pair"]).is_err());
+        for mode in ["loopback", "auto"] {
+            assert!(parse(mode, &flags[..4]).is_err());
+        }
+        for args in [
+            &flags[..2],
+            &flags[2..4],
+            &["--listen", private, "--advertise", public],
+            &["--advertise", public, "--bind", private],
+            &[
+                "--bind",
+                private,
+                "--advertise",
+                public,
+                "--require-pair",
+                "--require-pair",
+            ],
+        ] {
+            assert!(parse("passive", args).is_err());
+        }
+        for invalid in [
+            "0.0.0.0:4000",
+            "127.0.0.1:4000",
+            "169.254.1.1:4000",
+            "100.64.0.1:4000",
+            "224.0.0.1:4000",
+            "192.0.2.1:4000",
+            "host:4000",
+            "[::1]:4000",
+            "10.0.0.1:1023",
+            "10.0.0.1:04050",
+            "1.1.1.1:80",
+            "1.1.1.1:045000",
+        ] {
+            assert!(parse("passive", &["--bind", invalid, "--advertise", public]).is_err());
+            assert!(parse("passive", &["--bind", private, "--advertise", invalid]).is_err());
+        }
+        assert!(parse("passive", &["--bind", public, "--advertise", public]).is_err());
+        assert!(parse("passive", &["--bind", private, "--advertise", private]).is_err());
+    }
+
+    #[test]
+    fn admission_needs_overlapping_proofs_on_the_same_two_live_connections() {
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let (first, second) = (a.public().to_peer_id(), b.public().to_peer_id());
+        let broker = Keypair::generate_ed25519().public().to_peer_id();
+        let mut desk = Desk {
+            broker,
+            peers: [first, second],
+            live: [None, None],
+            local: true,
+        };
+        let mut evidence = Admission::default();
+        assert!(evidence.expired(false).is_ok());
+        assert!(evidence.expired(true).is_err());
+        let ca = ConnectionId::new_unchecked(1);
+        let cb = ConnectionId::new_unchecked(2);
+        let here: SocketAddrV4 = "127.0.0.1:4310".parse().unwrap();
+        let there: SocketAddrV4 = "127.0.0.1:4311".parse().unwrap();
+        let old = ConnectionId::new_unchecked(3);
+        evidence.seen[desk.attach(first, old, &path::quic_addr(here)).unwrap()] = true;
+        desk.detach(first, old);
+        evidence.seen[desk.attach(first, ca, &path::quic_addr(here)).unwrap()] = true;
+        assert_eq!(evidence.seen, [true, false]);
+        assert!(evidence.expired(true).is_err());
+        evidence.seen[desk.attach(second, cb, &path::quic_addr(there)).unwrap()] = true;
+        assert!(evidence.expired(true).is_err());
+
+        let now = Instant::now();
+        let sign = |key: &Keypair, recipient, bind, n, other| {
+            Pair {
+                broker,
+                signer: key.public().to_peer_id(),
+                recipient,
+            }
+            .sign(key, Local { bind, public: bind }, [n; 16], ask(other))
+            .unwrap()
+        };
+        desk.poll(first, ca, poll(second, 1, None), now).unwrap();
+        let answer = sign(&b, first, there, 2, 1);
+        desk.poll(second, cb, poll(first, 2, Some(answer)), now)
+            .unwrap();
+        evidence.observe(&desk, now);
+        assert!(evidence.expired(true).is_err());
+        let later = now + Duration::from_secs(1);
+        let report = desk.poll(first, ca, poll(second, 1, None), later).unwrap();
+        assert!(report.answer.is_some());
+        // A consumes B's reply and rotates its nonce before its own answer
+        // reaches the desk. Both proofs are still within the original TTL.
+        let answer = sign(&a, second, here, 1, 2);
+        let mut rotated = poll(second, 1, Some(answer));
+        rotated.ask.nonce = [99; 16];
+        let later = later + Duration::from_secs(1);
+        desk.poll(first, ca, rotated, later).unwrap();
+        evidence.observe(&desk, later);
+        assert!(evidence.expired(true).is_ok());
+        assert!(!desk.paired(now + VALID));
+        desk.detach(first, ca);
+        desk.attach(first, old, &path::quic_addr(here)).unwrap();
+        assert!(!desk.paired(later));
+        assert!(desk.live[1].as_ref().unwrap().proved_until.is_none());
+        // The helper reports historical success, not current reachability.
+        assert!(evidence.expired(true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn two_clients_verify_the_pair_through_a_distinct_loopback_port() {
+        use super::super::super::{probe::exercise, Approval, Mode};
+
+        // Only these two local clients can use this in-process UDP fixture.
+        // Each has a separate translated source socket at the helper. The
+        // advertised socket never accepts a connection on behalf of the helper.
+        let reserve = || Candidate::reserve(0, true);
+        let inside = reserve().await.unwrap();
+        let outside = reserve().await.unwrap();
+        let left = reserve().await.unwrap();
+        let right = reserve().await.unwrap();
+        let map_a = reserve().await.unwrap();
+        let map_b = reserve().await.unwrap();
+        let here = Local {
+            bind: left.bind,
+            public: map_a.bind,
+        };
+        let there = Local {
+            bind: right.bind,
+            public: map_b.bind,
+        };
+        let listener = inside.bind;
+        // Inject local addresses below the CLI policy. No other interface
+        // is used, and production --bind still rejects loopback.
+        let (listen, advertised) = Binding::Forwarded {
+            bind: listener,
+            advertised: outside.bind,
+        }
+        .addresses()
+        .await
+        .unwrap();
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let helper = Keypair::generate_ed25519();
+        let pa = super::super::checked_pin(a.public().to_peer_id(), here.public, true).unwrap();
+        let pb = super::super::checked_pin(b.public().to_peer_id(), there.public, true).unwrap();
+        let via = Pin {
+            peer: helper.public().to_peer_id(),
+            addr: advertised.clone(),
+        };
+        let approval = |direct| Approval {
+            direct,
+            via: Some(via.clone()),
+            standby: None,
+        };
+        let (to_a, to_b) = (approval(pa.clone()), approval(pb.clone()));
+        let mut admission = Admission::default();
+        drop((inside, left, right));
+        let forward = async {
+            let (mut front, mut back_a, mut back_b) = ([0; 2048], [0; 2048], [0; 2048]);
+            loop {
+                tokio::select! {
+                    packet = outside.socket.recv_from(&mut front) => {
+                        let (n, src) = packet.unwrap();
+                        let mapped = if src == here.bind.into() { &map_a }
+                            else if src == there.bind.into() { &map_b }
+                            else { continue };
+                        mapped.socket.send_to(&front[..n], listener).await.unwrap();
+                    }
+                    packet = map_a.socket.recv_from(&mut back_a) => {
+                        let (n, src) = packet.unwrap();
+                        if src == listener.into() {
+                            outside.socket.send_to(&back_a[..n], here.bind).await.unwrap();
+                        }
+                    }
+                    packet = map_b.socket.recv_from(&mut back_b) => {
+                        let (n, src) = packet.unwrap();
+                        if src == listener.into() {
+                            outside.socket.send_to(&back_b[..n], there.bind).await.unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let clients = async {
+            tokio::try_join!(
+                exercise(&a, here, to_b, Mode::Probe),
+                exercise(&b, there, to_a, Mode::Probe),
+            )
+        };
+        tokio::select! {
+            _ = serve_observed([pa, pb], helper, Binding::Loopback, listen, advertised, &mut admission)
+                => panic!("helper ended early"),
+            _ = forward => panic!("local mapping stopped"),
+            result = clients => assert!(result.is_ok(), "both clients must verify the pair"),
+            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("two replies required"),
+        }
+        assert_eq!(admission.seen, [true; 2]);
+        assert!(admission.expired(true).is_ok());
     }
 
     fn ask(ordinal: u8) -> Challenge {
