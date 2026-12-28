@@ -332,7 +332,7 @@ async fn node_retries_direct_after_both_helpers_time_out_without_reapproval() {
         backup: Some(Backup::MeetDual),
     };
     drop(left);
-    let node = supervise(&a, here.bind.port(), true, rx, mode);
+    let node = supervise(&a, here.bind.port(), Some(Ipv4Addr::LOCALHOST), rx, mode);
     let partner = async {
         let mut buf = [0; 2048];
         let mut main_buf = [0; 2048];
@@ -542,7 +542,7 @@ async fn reissue_while_rebinding_discards_unspent_hint_route_and_delay() {
     let mut progress = Progress::new(mode);
     let mut socket = SocketPlan {
         port: 0,
-        local: true,
+        direct: Some(Ipv4Addr::LOCALHOST),
         last_public: None,
         activated: false,
     };
@@ -653,7 +653,10 @@ async fn revoking_during_retry_wait_requires_new_approval_and_fresh_direct_repli
     let (tx, rx) = watch::channel(None);
     let watcher = observe(path.clone(), pb.peer, true, Some(Backup::Meet), tx);
     let (signal, mut events) = mpsc::unbounded_channel();
-    let node = TEST_STATUS.scope(signal, supervise(&a, here.bind.port(), true, rx, mode));
+    let node = TEST_STATUS.scope(
+        signal,
+        supervise(&a, here.bind.port(), Some(Ipv4Addr::LOCALHOST), rx, mode),
+    );
     let broker = service::serve(
         [pa.clone(), pb.clone()],
         helper,

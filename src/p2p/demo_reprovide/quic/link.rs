@@ -346,7 +346,7 @@ pub(crate) fn for_node(
                 let (tx, rx) = watch::channel(None);
                 tokio::select! {
                     _ = observe(path, peer, false, backup, tx) => {},
-                    _ = supervise(&key, port, false, rx, Mode::Node { roaming, backup }) => {},
+                    _ = supervise(&key, port, None, rx, Mode::Node { roaming, backup }) => {},
                 }
             }
             status("rejected");
@@ -370,11 +370,15 @@ impl Candidate {
     // Retry only the same port, before the existing deadline. Do not query
     // STUN on every bind attempt or extend a signed contact's lifetime.
     async fn rebind(port: u16, local: bool, until: Option<Instant>) -> Result<Self, Error> {
-        let ip = if local {
-            Ipv4Addr::LOCALHOST
-        } else {
-            Ipv4Addr::UNSPECIFIED
-        };
+        Self::bind_on(port, local.then_some(Ipv4Addr::LOCALHOST), until).await
+    }
+
+    async fn bind_on(
+        port: u16,
+        direct: Option<Ipv4Addr>,
+        until: Option<Instant>,
+    ) -> Result<Self, Error> {
+        let ip = direct.unwrap_or(Ipv4Addr::UNSPECIFIED);
         let socket = loop {
             match UdpSocket::bind((ip, port)).await {
                 Ok(socket) => break socket,
@@ -389,7 +393,7 @@ impl Candidate {
                 Err(err) => return Err(err.into()),
             }
         };
-        if local {
+        if direct.is_some() {
             let std::net::SocketAddr::V4(bind) = socket.local_addr()? else {
                 return Err("IPv4 required".into());
             };
@@ -428,7 +432,9 @@ impl Candidate {
                 .ok_or("no contact")?;
             Ok::<_, Error>(pin)
         };
-        let pin = if self.bind.ip().is_loopback() {
+        // Direct fixtures advertise the bound socket itself. WAN always
+        // maps a private bind to a different public endpoint through STUN.
+        let pin = if self.bind == self.public {
             wait.await?
         } else {
             stun::hold(&self.socket, self.public, wait).await?
@@ -554,7 +560,7 @@ impl Progress {
 // Permission to use a learned route belongs to one approval only.
 struct SocketPlan {
     port: u16,
-    local: bool,
+    direct: Option<Ipv4Addr>,
     last_public: Option<SocketAddrV4>,
     activated: bool,
 }
@@ -580,7 +586,7 @@ impl SocketPlan {
             let mut approval = remote.clone();
             let prepare = async {
                 let until = progress.bind_deadline();
-                let candidate = Candidate::rebind(self.port, self.local, until).await?;
+                let candidate = Candidate::bind_on(self.port, self.direct, until).await?;
                 self.port = candidate.bind.port();
                 if self.last_public != Some(candidate.public) {
                     candidate.announce(me)?;
@@ -605,6 +611,9 @@ impl SocketPlan {
             if approval.has_changed()? {
                 *progress = Progress::new(mode);
             }
+            if self.direct.is_some() && self.port == 0 && prepared.is_err() {
+                return Err("cannot bind the requested local interface".into());
+            }
             self.activated |= prepared.is_ok();
             return Ok(prepared.ok());
         }
@@ -614,7 +623,7 @@ impl SocketPlan {
 async fn supervise(
     key: &Keypair,
     port: u16,
-    local: bool,
+    direct: Option<Ipv4Addr>,
     mut remote: watch::Receiver<Option<Approval>>,
     mode: Mode,
 ) -> Result<(), Error> {
@@ -622,7 +631,7 @@ async fn supervise(
     let mut progress = Progress::new(mode);
     let mut socket = SocketPlan {
         port,
-        local,
+        direct,
         last_public: None,
         activated: false,
     };
@@ -660,6 +669,10 @@ async fn supervise(
                     }
                     Ok(End::Rejected) => {
                         status("rejected");
+                        // A diagnostic has one immutable approval on stdin.
+                        if !matches!(mode, Mode::Node { .. }) {
+                            return Err("diagnostic peer rejected".into());
+                        }
                         remote.changed().await?;
                         progress = Progress::new(mode);
                         continue;
@@ -918,11 +931,19 @@ async fn connected(
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     use std::io::BufRead;
-    let usage = "wan-link-check auto|loopback [--move|--follow|--meet-check|--meet-move [--standby]|--meet-follow [--standby]]";
+    let usage = "wan-link-check auto|loopback [--move|--follow|--meet-check|--meet-move [--standby]|--meet-follow [--standby]] or wan-link-check lan --bind <private-ipv4/prefix>";
     let [transport, flags @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
+    let lan = match (transport.to_str(), flags) {
+        (Some("lan"), [flag, host]) if flag == "--bind" => {
+            Some(probe::Lan::parse(host.to_str().ok_or(usage)?)?)
+        }
+        (Some("auto" | "loopback"), _) => None,
+        _ => return Err(usage.into()),
+    };
     let (mode, meeting) = match flags {
+        _ if lan.is_some() => (Mode::Check, None),
         [] => (Mode::Check, None),
         [flag] if flag == "--move" => (Mode::Move, None),
         [flag] if flag == "--follow" => (Mode::Follow, None),
@@ -942,11 +963,10 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
         }
         _ => return Err(usage.into()),
     };
-    let local = match transport.to_str() {
-        Some("auto") => false,
-        Some("loopback") => true,
-        _ => return Err(usage.into()),
-    };
+    let local = transport == "loopback";
+    let direct = lan
+        .map(|subnet| subnet.ip)
+        .or(local.then_some(Ipv4Addr::LOCALHOST));
     let seconds = if meeting == Some(Backup::MeetDual) {
         110
     } else {
@@ -976,8 +996,11 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
             }
             let raw = std::str::from_utf8(&line).map_err(|_| "invalid contact")?;
             let value = raw.strip_suffix('\n').ok_or("missing contact")?;
-            let approved =
-                probe::approval(value.strip_suffix('\r').unwrap_or(value), local, meeting)?;
+            let value = value.strip_suffix('\r').unwrap_or(value);
+            let approved = match lan {
+                Some(subnet) => subnet.approval(value)?,
+                None => probe::approval(value, local, meeting)?,
+            };
             tx.send(Some(approved)).map_err(|_| "contact rejected")?;
             std::future::pending::<Result<(), Error>>().await
         };
@@ -988,7 +1011,7 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
                 let (here, approved) = socket.ready(&mut rx).await?;
                 probe::exercise(&key, here, approved, mode).await
             } else {
-                supervise(&key, 0, local, rx, mode).await
+                supervise(&key, 0, direct, rx, mode).await
             }
         };
         tokio::select! {
@@ -1408,8 +1431,8 @@ mod tests {
         drop((left, right));
         timeout(Duration::from_secs(25), async {
             tokio::try_join!(
-                supervise(&a, aport, true, a_rx, first),
-                supervise(&b, bport, true, b_rx, second),
+                supervise(&a, aport, Some(Ipv4Addr::LOCALHOST), a_rx, first),
+                supervise(&b, bport, Some(Ipv4Addr::LOCALHOST), b_rx, second),
             )
         })
         .await

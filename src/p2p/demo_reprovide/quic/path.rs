@@ -35,6 +35,19 @@ pub(super) struct Pin {
 }
 impl Pin {
     pub(super) fn parse(text: &str, local: bool) -> Result<Self, &'static str> {
+        Self::parse_scoped(text, |ip| {
+            if local {
+                ip == Ipv4Addr::LOCALHOST
+            } else {
+                !ip.is_loopback() && !ip.is_private()
+            }
+        })
+    }
+
+    pub(super) fn parse_scoped(
+        text: &str,
+        allows: impl FnOnce(Ipv4Addr) -> bool,
+    ) -> Result<Self, &'static str> {
         let bad = "expected a pinned QUIC v1 address";
         let mut addr: Multiaddr = text.parse().map_err(|_| bad)?;
         if addr.to_string() != text {
@@ -50,11 +63,7 @@ impl Pin {
                     && ip.octets()[0] != 0
                     && ip.octets()[0] < 224
                     && !ip.is_link_local()
-                    && (if local {
-                        *ip == Ipv4Addr::LOCALHOST
-                    } else {
-                        !ip.is_loopback() && !ip.is_private()
-                    }) =>
+                    && allows(*ip) =>
             {
                 Ok(Self { peer, addr })
             }

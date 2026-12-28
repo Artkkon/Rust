@@ -311,6 +311,14 @@ Renewal discards learned destinations, pending helper contacts, retry timers and
 
 Run `cargo test --locked --offline --bin rust --features demo-quic-fixture revoking_during_retry_wait` for the local QUIC, helper and file watcher exercise. Use the filters `identical_atomic_reissue` and `reissue_while_rebinding` for file replacement and cancellation with a busy port.
 
+#### Direct check on one private LAN
+
+With the `demo-quic-fixture` build, run `rust wan-link-check lan --bind <local-ipv4/prefix>` on each machine. Use the actual host IPv4 address and prefix length shown for the intended LAN interface on each device. The declared subnet must fit entirely inside an RFC 1918 range. Network and broadcast addresses, prefixes longer than 30 bits, and alternate forms of the literal are rejected. The command binds that address on an OS-selected UDP port. The OS is responsible for routing and filtering. Supplying a prefix describes the permitted destination range and does not change or inspect the host's network configuration.
+
+Exchange the two temporary `DH_WAN_CONTACT` values privately and verify both identities independently. Enter only the other participant's full contact, one line on stdin without the prefix, within the 75-second window. Each side requires one distinct unicast host in its declared subnet, the precise UDP port and the pinned peer. The diagnostic uses no STUN server, helper, discovery or roaming. It cannot change VPN, routing or firewall settings. This option is separate from the public WAN contact policy.
+
+Require a verified exchange on both machines, one deliberate `[WAN] TEST DISCONNECT`, then `[WAN] RECONNECTED` and exit 0 on both. A timeout does not identify which device or route dropped traffic. If two routers use overlapping ranges, matching address prefixes alone cannot establish LAN reachability. This check covers the QUIC heartbeat only.
+
 ### WAN address changes
 
 For direct reconnection after one participant changes networks, opt in on **both** hosts with `DECENTRALHOST_WAN_ROAM=1` alongside the approved peer and contact file above. This selects heartbeat v2. Absent or `0` keeps the original fixed-address v1 channel. A configuration mismatch cannot negotiate a lower version. Initial contact still requires the exact address and PeerId from the operator. File changes reset the learned route. Remove the contact to revoke access.
