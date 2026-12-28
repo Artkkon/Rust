@@ -337,11 +337,21 @@ This mode needs a reachable helper with an unchanged endpoint. NAT can prevent a
 
 #### Recovery with unchanged addresses
 
-In `meet` and `meet-dual`, a pair that previously exchanged direct heartbeats can recover even if both public addresses and ports stayed the same. If each direct handshake times out, each side needs a new signed answer from its partner and both must signal readiness through the same helper. They can then retry the direct link once without waiting for the helper to expire. This needs no extra setting or file update.
+In `meet` and `meet-dual`, a pair that previously exchanged direct heartbeats can recover even if both public addresses and ports stayed the same. After a direct handshake timeout, each node needs a new signed answer from its partner and both must signal readiness through the same helper. This needs no extra setting or file update.
 
-The node spends that attempt when it selects the fresh contact. A discarded proposal does not spend it. If the retry fails, further proofs for those same endpoints cannot repeatedly trigger another dial, even through the standby. A changed mapping remains eligible for a new agreement. A successful direct heartbeat allows recovery from a later outage. Fresh approvals start without any prior direct history.
+Each node can select up to three agreed contacts in a row for the same pair of endpoints during an outage.
 
-Desktop distinguishes `paired` (the partner replied through the helper), `direct_retry` (the transport accepted the new direct attempt) and `verified` (a fresh direct heartbeat arrived). To exercise the interruption locally run `cargo test --locked --offline --bin rust --features demo-quic-fixture unchanged_pair`. The two participants resume at different times on their original UDP ports. The test stops the helper after agreement and requires two direct replies at each endpoint.
+| Coordinated attempt | Earliest eligible challenge |
+| --- | --- |
+| First | On reaching the helper after the direct timeout |
+| Second | 20 seconds after selecting the first contact |
+| Third | 40 seconds after selecting the second contact |
+
+These are minimum delays. Both sides must be ready. A response to an earlier challenge cannot unlock a later attempt, even if it arrives after the delay. The eight-second validity limits still apply. The node only spends an attempt when it selects a valid contact. If one side missed the previous agreement, it can wait for the other to become eligible again. Changing helpers preserves the count. Selecting a changed mapping starts a new sequence. A fresh direct heartbeat clears the history. Replacing the approval also clears the previously verified route.
+
+Desktop shows `paired` when the partner replied through the helper, `paired_wait` during the delay and `paired_limit` when no coordinated attempts remain for those endpoints. Each of these states expires after eight seconds without a new proof. A direct dial accepted by the transport produces `direct_retry`. Only a fresh direct heartbeat produces `verified`. The cap applies to helper-coordinated attempts. Ordinary direct retries after a helper session ends keep their normal backoff.
+
+Run `cargo test --locked --offline --bin rust --features demo-quic-fixture unchanged_pair` for two local outages on unchanged ports. In the longer exercise only one node uses the first agreement. The other discards it after expiry. The test stops the helper after the new agreement and requires two direct replies at each endpoint. Run the same command with the filter `retry_schedule` to check the timing boundaries and the three-attempt cap with a simulated clock.
 
 #### Optional standby helper
 

@@ -142,10 +142,10 @@ fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
         backup: Some(Backup::Meet),
     });
     let baseline = (here.public, original.addr.clone());
-    progress.last_pair = Some(baseline.clone());
+    progress.history.endpoints = Some(baseline.clone());
     let start = Instant::now();
     let mut window = Window::new([1; 16], start, false);
-    window.confirmed(&mut progress, here, &original, moved.clone(), start);
+    window.confirmed(&mut progress, here, &original, moved.clone(), start, start);
     assert!(window.offer.is_some() && window.paired);
     assert_eq!(progress.target(&original, here.public), original);
     assert!(!progress.refreshed);
@@ -156,7 +156,7 @@ fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
     assert!(!window.paired && window.offer.is_none());
     assert!(!window.rotate(start + VALID * 2));
     assert_eq!(window.stop, start + WAIT);
-    assert_eq!(progress.last_pair, Some(baseline.clone()));
+    assert_eq!(progress.history.endpoints, Some(baseline.clone()));
     assert!(progress.hint.is_none());
 
     // A replacement session may propose the same move again. Even an
@@ -164,9 +164,9 @@ fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
     let later = start + Duration::from_secs(17);
     let mut again = Window::new([1; 16], later, true);
     assert_eq!(again.stop, later + PRIMARY_WAIT);
-    again.confirmed(&mut progress, here, &original, moved, later);
+    again.confirmed(&mut progress, here, &original, moved, later, later);
     assert_eq!(again.stop, later + PRIMARY_REJOIN);
-    assert_eq!(again.pending.until, later + VALID);
+    assert_eq!(again.pending.until(), later + VALID);
     assert!(again.offer.is_some());
     progress.hint = again.offer.take();
     progress.release_until = Some(later + WAIT);
@@ -180,7 +180,7 @@ fn a_proposal_is_discarded_on_expiry_and_does_not_spend_a_retry() {
     progress.release_until = Some(later + POLL);
     assert_eq!(progress.bind_deadline(), Some(later + POLL));
     assert_eq!(progress.bind_deadline(), None);
-    assert_eq!(progress.last_pair, Some(baseline));
+    assert_eq!(progress.history.endpoints, Some(baseline));
 }
 
 // The stationary side must survive loss of proof without rebuilding its
@@ -300,7 +300,7 @@ async fn wrong_helper_identity_never_contacts_the_standby() {
         _ = standby.socket.recv_from(&mut packet) => panic!("unexpected standby dial"),
         _ = sleep(Duration::from_secs(12)) => panic!("no identity decision"),
     }
-    assert!(progress.hint.is_none() && progress.last_pair.is_none());
+    assert!(progress.hint.is_none() && progress.history.endpoints.is_none());
 }
 
 // Run the actual node supervisor with one immutable approval. Only the
@@ -383,7 +383,7 @@ async fn node_retries_direct_after_both_helpers_time_out_without_reapproval() {
 }
 
 #[test]
-fn unchanged_pair_needs_a_prior_direct_reply_and_can_only_retry_once() {
+fn unchanged_pair_needs_a_prior_direct_reply_and_respects_the_delay() {
     use super::super::Pong;
     let here = local("127.0.0.1:5100".parse().unwrap());
     let key = Keypair::generate_ed25519();
@@ -399,7 +399,7 @@ fn unchanged_pair_needs_a_prior_direct_reply_and_can_only_retry_once() {
     let proof = |state: &mut Progress, at: Instant, candidate: &Pin, primary| {
         assert!(state.route.confirm_meeting(epoch, candidate, &partner));
         let mut window = Window::new(state.route.local_epoch().unwrap(), at, primary);
-        window.confirmed(state, here, &partner, candidate.clone(), at);
+        window.confirmed(state, here, &partner, candidate.clone(), at, at);
         window.offer
     };
 
@@ -434,19 +434,91 @@ fn unchanged_pair_needs_a_prior_direct_reply_and_can_only_retry_once() {
     // An abandoned proposal never reaches the dialer. A new helper must
     // obtain a new proof and can propose the same pair again.
     assert!(proof(&mut live, now, &partner, true).is_some());
-    assert!(live.hint.is_none() && live.last_pair.is_none());
+    assert!(live.hint.is_none() && live.history.endpoints.is_none());
     live.hint = proof(&mut live, now, &partner, false);
     assert_eq!(live.target(&partner, here.public), partner);
     assert!(live.refreshed && live.hint.is_none());
 
-    // A failed dial cannot be rearmed by another fresh response, even on
-    // the other helper. An actual address change is still eligible.
+    // Changing helpers does not bypass the delay. A changed endpoint
+    // remains eligible immediately.
     assert!(proof(&mut live, now + POLL, &partner, true).is_none());
-    assert!(proof(&mut live, now + WAIT, &partner, false).is_none());
+    assert!(proof(&mut live, now + POLL * 2, &partner, false).is_none());
+    assert!(proof(&mut live, now + WAIT, &partner, false).is_some());
     assert!(proof(&mut live, now + WAIT, &next, false).is_some());
     assert_eq!(live.route.target(&partner), partner);
     let mut reapproved = Progress::new(mode);
     assert!(proof(&mut reapproved, now, &partner, true).is_none());
+}
+
+#[test]
+fn retry_schedule_uses_new_challenges_and_survives_helper_switches() {
+    use super::super::Pong;
+    let key = Keypair::generate_ed25519();
+    let here = local("127.0.0.1:5200".parse().unwrap());
+    let there = local("127.0.0.1:6300".parse().unwrap());
+    let partner = pin(&key, there.public);
+    let brokers = [peer(), peer()];
+    let recipient = peer();
+    let mut state = Progress::new(Mode::Node {
+        roaming: true,
+        backup: Some(Backup::MeetDual),
+    });
+    let t = Instant::now();
+    let epoch = [4; 16];
+    let echo = [5; 16];
+    state
+        .route
+        .confirm(
+            &mut Some((1, echo)),
+            1,
+            Pong::Roaming([echo, epoch]),
+            t + VALID,
+            here,
+            &partner,
+        )
+        .unwrap();
+    state.history.selected(here.public, &partner, t);
+
+    // Every row is a new signed exchange. The second offer is received
+    // at 22s but selected at 26s, so the third challenge must wait until 66s.
+    let check = |state: &mut Progress, broker: usize, sent: Duration, arrived: u64, expected| {
+        let issued = t + sent;
+        let now = t + Duration::from_secs(arrived);
+        let mut window = Window::new(state.route.local_epoch().unwrap(), issued, broker == 0);
+        let pair = Pair {
+            broker: brokers[broker],
+            signer: partner.peer,
+            recipient,
+        };
+        let signed = pair.sign(&key, there, epoch, window.pending.ask).unwrap();
+        let candidate = window.pending.accept(&pair, &signed, true, now).unwrap();
+        assert!(state
+            .route
+            .confirm_meeting(signed.epoch, &candidate, &partner));
+        let result = window.confirmed(state, here, &partner, candidate, issued, now);
+        assert_eq!(result, expected);
+        assert_eq!(window.offer.is_some(), expected == Decision::Propose);
+        window.offer
+    };
+    let sec = Duration::from_secs;
+    let tick = Duration::from_nanos(1);
+    check(&mut state, 0, sec(20) - tick, 21, Decision::Wait);
+    let second = check(&mut state, 1, sec(20), 22, Decision::Propose).unwrap();
+    let selected = t + sec(26);
+    let pin = second.take(selected, here.public).unwrap();
+    state.history.selected(here.public, &pin, selected);
+    check(&mut state, 1, sec(66) - tick, 67, Decision::Wait);
+    let third = check(&mut state, 0, sec(66), 68, Decision::Propose).unwrap();
+    let selected = t + sec(72);
+    let pin = third.take(selected, here.public).unwrap();
+    state.history.selected(here.public, &pin, selected);
+    check(&mut state, 0, sec(120), 121, Decision::Exhausted);
+    check(&mut state, 1, sec(300), 301, Decision::Exhausted);
+
+    // A selected new mapping gets its own schedule.
+    let changed = "127.0.0.1:5201".parse().unwrap();
+    state.history.selected(changed, &partner, t + sec(302));
+    assert_eq!(state.history.repeat(t + sec(322)), Decision::Propose);
 }
 
 // The direct dialer returns first while the other socket is silent. When
@@ -454,6 +526,15 @@ fn unchanged_pair_needs_a_prior_direct_reply_and_can_only_retry_once() {
 // handshakes must time out on the original ports before the rendezvous.
 #[tokio::test]
 async fn unchanged_pair_reconnects_before_a_healthy_helper_expires() {
+    resume_pair(false).await;
+}
+
+#[tokio::test]
+async fn unchanged_pair_recovers_after_only_one_peer_spends_the_first_hint() {
+    resume_pair(true).await;
+}
+
+async fn resume_pair(miss_first: bool) {
     let mut a = Keypair::generate_ed25519();
     let mut b = Keypair::generate_ed25519();
     if a.public().to_peer_id() < b.public().to_peer_id() {
@@ -490,7 +571,7 @@ async fn unchanged_pair_reconnects_before_a_healthy_helper_expires() {
     };
     direct(&mut sa, &mut sb).await;
     let (left, right) = tokio::join!(released(here.bind.port()), released(there.bind.port()));
-    drop((left, center));
+    drop(center);
     let broker = service::serve(
         [pa.clone(), pb.clone()],
         helper,
@@ -498,39 +579,57 @@ async fn unchanged_pair_reconnects_before_a_healthy_helper_expires() {
         via.addr.clone(),
         via.addr.clone(),
     );
+    let reclaim = async |sa: &mut Progress, sb: &mut Progress| {
+        sleep(Duration::from_secs(2)).await;
+        let (left, right) = tokio::join!(
+            Candidate::rebind(here.bind.port(), true, sa.bind_deadline()),
+            Candidate::rebind(there.bind.port(), true, sb.bind_deadline())
+        );
+        (left.unwrap(), right.unwrap())
+    };
     let clients = async {
-        let delayed = async {
-            sleep(Duration::from_secs(10)).await;
-            drop(right);
-            connected(&b, there, &pa, [Some(&via), None], &mut sb, mode).await
-        };
-        let result = tokio::try_join!(
-            connected(&a, here, &pb, [Some(&via), None], &mut sa, mode),
-            delayed
-        );
-        assert!(
-            matches!(result, Ok((End::Reprobe, End::Reprobe))),
-            "both participants must agree on a retry"
-        );
+        let mut sockets = (left, right);
+        for round in 0..=u8::from(miss_first) {
+            let (left, right) = sockets;
+            drop(left);
+            // On the second outage A uses the first agreement. B stays
+            // offline past its deadline and must discard its copy.
+            assert_eq!(sa.target(&pb, here.public), pb);
+            assert_eq!(sa.refreshed, round == 1);
+            let delayed = async {
+                sleep(Duration::from_secs(10)).await;
+                drop(right);
+                assert_eq!(sb.target(&pa, there.public), pa);
+                assert!(!sb.refreshed && sb.hint.is_none());
+                connected(&b, there, &pa, [Some(&via), None], &mut sb, mode).await
+            };
+            let result = tokio::try_join!(
+                connected(&a, here, &pb, [Some(&via), None], &mut sa, mode),
+                delayed
+            );
+            assert!(
+                matches!(result, Ok((End::Reprobe, End::Reprobe))),
+                "both participants must agree on a retry"
+            );
+            if !miss_first || round == 1 {
+                break;
+            }
+            sockets = reclaim(&mut sa, &mut sb).await;
+        }
     };
     tokio::select! {
         result = broker => panic!("helper ended early: {result:?}"),
         _ = clients => {},
-        _ = sleep(Duration::from_secs(32)) => panic!("unchanged contacts must not keep both participants at the helper"),
+        _ = sleep(Duration::from_secs(if miss_first { 67 } else { 32 })) => panic!("unchanged contacts must not keep both participants at the helper"),
     }
     // No helper from this point on. Both agreed hints must still be fresh
     // when the original sockets are reclaimed, even though the pins match.
-    sleep(Duration::from_secs(2)).await;
-    let (left, right) = tokio::join!(
-        Candidate::rebind(here.bind.port(), true, sa.bind_deadline()),
-        Candidate::rebind(there.bind.port(), true, sb.bind_deadline())
-    );
-    drop((left.unwrap(), right.unwrap()));
+    drop(reclaim(&mut sa, &mut sb).await);
     assert_eq!(sa.target(&pb, here.public), pb);
     assert_eq!(sb.target(&pa, there.public), pa);
     assert!(sa.refreshed && sb.refreshed);
     direct(&mut sa, &mut sb).await;
-    assert!(sa.last_pair.is_none() && sb.last_pair.is_none());
+    assert!(sa.history.endpoints.is_none() && sb.history.endpoints.is_none());
 }
 
 #[tokio::test]

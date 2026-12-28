@@ -19,6 +19,8 @@ impl WanState {
             "awaiting" => "awaiting",
             "stale" => "stale",
             "paired" => "paired",
+            "paired_wait" => "paired_wait",
+            "paired_limit" => "paired_limit",
             "rejected" => "rejected",
             _ => "unknown",
         };
@@ -29,7 +31,7 @@ impl WanState {
         let (name, at) = self.0?;
         let lifetime = match name {
             "verified" | "relayed" => 10,
-            "paired" => 8,
+            "paired" | "paired_wait" | "paired_limit" => 8,
             _ => return Some(name),
         };
         if now.saturating_duration_since(at) >= Duration::from_secs(lifetime) {
@@ -55,15 +57,16 @@ mod tests {
         assert_eq!(state.snapshot(start), Some("unknown"));
         state.observe("awaiting", start);
         assert_eq!(state.snapshot(start), Some("awaiting"));
-        state.observe("paired", start);
-        assert_eq!(
-            state.snapshot(start + Duration::from_secs(7)),
-            Some("paired")
-        );
-        assert_eq!(
-            state.snapshot(start + Duration::from_secs(8)),
-            Some("stale")
-        );
+        for phase in ["paired", "paired_wait", "paired_limit"] {
+            state.observe(phase, start);
+            assert_eq!(state.snapshot(start + Duration::from_secs(7)), Some(phase));
+            assert_eq!(
+                state.snapshot(start + Duration::from_secs(8)),
+                Some("stale")
+            );
+        }
+        state.observe("paired_wait extra", start);
+        assert_eq!(state.snapshot(start), Some("unknown"));
         state.observe("stale", start + Duration::from_secs(8));
         assert_eq!(
             state.snapshot(start + Duration::from_secs(9)),
@@ -85,7 +88,7 @@ mod tests {
     fn direct_retry_requires_a_new_reply_before_confirmation() {
         let start = Instant::now();
         let mut state = WanState::default();
-        for previous in ["verified", "paired"] {
+        for previous in ["verified", "paired", "paired_wait", "paired_limit"] {
             state.observe(previous, start);
             state.observe("direct_retry", start);
             assert_eq!(state.snapshot(start), Some("direct_retry"));

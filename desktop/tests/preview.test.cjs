@@ -634,6 +634,8 @@ test("WAN status requires a running node and suppresses arbitrary text", async (
     ["standby", "Подключаемся к резервному посреднику"],
     ["awaiting", "Посредник на связи, ждём партнёра"],
     ["paired", "Партнёр ответил через посредника"],
+    ["paired_wait", "Ответ через посредника. Ждём повтора"],
+    ["paired_limit", "Ответ через посредника. Лимит повторов исчерпан"],
     ["direct_retry", "Повторяем прямое подключение"],
     ["direct_retry extra", "Нет данных"],
     ["relaying", "Подключаемся через Relay"],

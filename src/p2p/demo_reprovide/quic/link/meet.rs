@@ -154,7 +154,7 @@ fn checked_pin(peer: PeerId, socket: SocketAddrV4, local: bool) -> Result<Pin, E
 // dial candidate. Only a separate direct heartbeat can commit a direct path.
 struct Pending {
     ask: Challenge,
-    until: Instant,
+    issued: Instant,
 }
 impl Pending {
     fn new(epoch: Nonce, now: Instant) -> Self {
@@ -163,8 +163,11 @@ impl Pending {
                 epoch,
                 nonce: rand::random(),
             },
-            until: now + VALID,
+            issued: now,
         }
+    }
+    fn until(&self) -> Instant {
+        self.issued + VALID
     }
     fn accept(
         &mut self,
@@ -173,12 +176,68 @@ impl Pending {
         local: bool,
         now: Instant,
     ) -> Result<Pin, Error> {
-        if now >= self.until || self.ask != proof.challenge {
+        if now >= self.until() || self.ask != proof.challenge {
             return Err("stale contact response".into());
         }
         let pin = peer.verify(proof, local)?;
         *self = Self::new(self.ask.epoch, now);
         Ok(pin)
+    }
+}
+
+// Per approval, shared by both helpers. A cold pairing only establishes
+// a baseline. A selected hint starts a bounded schedule for those endpoints.
+// No challenge created before the next deadline can authorize that retry.
+type Endpoints = (SocketAddrV4, libp2p::Multiaddr);
+
+#[derive(Default)]
+pub(super) struct History {
+    pub(super) endpoints: Option<Endpoints>,
+    next: Option<Retry>,
+}
+
+enum Retry {
+    Second(Instant),
+    Third(Instant),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Observe,
+    Propose,
+    Wait,
+    Exhausted,
+}
+
+impl Decision {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Observe | Self::Propose => "paired",
+            Self::Wait => "paired_wait",
+            Self::Exhausted => "paired_limit",
+        }
+    }
+}
+
+impl History {
+    pub(super) fn selected(&mut self, public: SocketAddrV4, pin: &Pin, now: Instant) {
+        let pair = (public, pin.addr.clone());
+        self.next = if self.endpoints.as_ref() != Some(&pair) {
+            Some(Retry::Second(now + Duration::from_secs(20)))
+        } else if matches!(self.next, Some(Retry::Second(_))) {
+            Some(Retry::Third(now + Duration::from_secs(40)))
+        } else {
+            None
+        };
+        self.endpoints = Some(pair);
+    }
+
+    fn repeat(&self, issued: Instant) -> Decision {
+        match self.next {
+            Some(Retry::Second(at) | Retry::Third(at)) if issued >= at => Decision::Propose,
+            Some(_) => Decision::Wait,
+            None => Decision::Exhausted,
+        }
     }
 }
 
@@ -228,7 +287,7 @@ impl Window {
     }
 
     fn rotate(&mut self, now: Instant) -> bool {
-        if now < self.pending.until {
+        if now < self.pending.until() {
             return false;
         }
         self.pending = Pending::new(self.pending.ask.epoch, now);
@@ -244,18 +303,18 @@ impl Window {
         local: Local,
         target: &Pin,
         candidate: Pin,
+        issued: Instant,
         now: Instant,
-    ) {
+    ) -> Decision {
         let endpoints = (local.public, candidate.addr.clone());
-        // A direct heartbeat clears last_pair. If the next handshake times
-        // out, let the peers coordinate once even when neither address moved.
-        // Selecting the agreed hint records both endpoints in Progress::target.
-        // Fresh helper replies alone cannot authorize a second identical try.
-        let propose = match &progress.last_pair {
-            Some(previous) => previous != &endpoints,
-            None => progress.route.has_confirmed_direct() || candidate.addr != target.addr,
+        let direct = progress.route.has_confirmed_direct();
+        let decision = match &progress.history.endpoints {
+            Some(previous) if previous != &endpoints => Decision::Propose,
+            Some(_) if direct => progress.history.repeat(issued),
+            None if direct || candidate.addr != target.addr => Decision::Propose,
+            _ => Decision::Observe,
         };
-        if propose {
+        if decision == Decision::Propose {
             if self.offer.as_ref().is_none_or(|h| h.pin != candidate) {
                 if candidate.addr != target.addr {
                     println!("[WAN] NEW PEER CONTACT VERIFIED");
@@ -268,15 +327,16 @@ impl Window {
             self.offer = Some(Hint {
                 pin: candidate,
                 public: local.public,
-                until: self.pending.until,
+                until: self.pending.until(),
             });
         } else {
             self.offer = None;
-            progress.last_pair = Some(endpoints);
+            progress.history.endpoints.get_or_insert(endpoints);
         }
         self.stop = now + self.rejoin;
         self.paired = true;
         progress.failures = 0;
+        decision
     }
 }
 
@@ -394,7 +454,7 @@ async fn session(
     let mut answer = None;
     let mut first_report = true;
     loop {
-        let wake = due.min(window.stop).min(window.pending.until);
+        let wake = due.min(window.stop).min(window.pending.until());
         let event = tokio::select! {
             biased;
             _ = sleep_until(wake) => None,
@@ -485,7 +545,8 @@ async fn session(
                 }
                 let requested = window.offer.as_ref().map(|h| h.pin.clone());
                 if let Some(proof) = response.answer {
-                    let before = window.pending.until.min(due).min(window.stop);
+                    let issued = window.pending.issued;
+                    let before = window.pending.until().min(due).min(window.stop);
                     let Ok(candidate) = window.pending.accept(
                         &incoming,
                         &proof,
@@ -507,8 +568,9 @@ async fn session(
                     {
                         return Ok(Finish::End(End::Rejected));
                     }
-                    window.confirmed(progress, local, target, candidate, now);
-                    status("paired");
+                    let decision =
+                        window.confirmed(progress, local, target, candidate, issued, now);
+                    status(decision.status());
                 }
                 if response.retry
                     && window.offer.as_ref().is_some_and(|h| {

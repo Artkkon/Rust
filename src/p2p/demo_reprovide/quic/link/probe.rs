@@ -93,7 +93,7 @@ pub(super) async fn exercise(
         if timeout(Duration::from_secs(observation), first)
             .await
             .is_ok()
-            || state.last_pair.as_ref() != Some(&baseline)
+            || state.history.endpoints.as_ref() != Some(&baseline)
         {
             return Err("initial meeting not confirmed".into());
         }
@@ -117,7 +117,7 @@ pub(super) async fn exercise(
     };
 
     let result = meet_only(key, here, &approved, &mut state).await?;
-    if !matches!(result, End::Reprobe) || state.last_pair.as_ref() != Some(&baseline) {
+    if !matches!(result, End::Reprobe) || state.history.endpoints.as_ref() != Some(&baseline) {
         return Err("no agreed change from initial pair".into());
     }
     println!("[WAN] MEET RETRY AGREED");

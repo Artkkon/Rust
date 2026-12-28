@@ -407,7 +407,7 @@ struct Progress {
     hint: Option<meet::Hint>,
     release_until: Option<Instant>,
     refreshed: bool,
-    last_pair: Option<(SocketAddrV4, libp2p::Multiaddr)>,
+    history: meet::History,
     #[cfg(test)]
     relay_replies: usize,
     #[cfg(test)]
@@ -429,7 +429,7 @@ impl Progress {
             hint: None,
             release_until: None,
             refreshed: false,
-            last_pair: None,
+            history: meet::History::default(),
             #[cfg(test)]
             relay_replies: 0,
             #[cfg(test)]
@@ -446,10 +446,11 @@ impl Progress {
     fn target(&mut self, original: &Pin, public: SocketAddrV4) -> Pin {
         self.refreshed = false;
         if let Some(hint) = self.hint.take() {
-            if let Some(pin) = hint.take(Instant::now(), public) {
+            let now = Instant::now();
+            if let Some(pin) = hint.take(now, public) {
                 // Commit the attempt only when its agreed mapping is actually
                 // selected. A broken meeting must not spend the next retry.
-                self.last_pair = Some((public, pin.addr.clone()));
+                self.history.selected(public, &pin, now);
                 self.refreshed = true;
                 return pin;
             }
@@ -740,7 +741,7 @@ async fn connected(
                             println!("[WAN] PEER ADDRESS VERIFIED");
                         }
                         progress.failures = 0;
-                        progress.last_pair = None;
+                        progress.history = meet::History::default();
                         status("verified");
                         match mode {
                             Mode::Node { .. } => { finishing = false; }
