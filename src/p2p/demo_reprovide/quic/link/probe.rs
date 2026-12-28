@@ -9,46 +9,6 @@ use libp2p::{identity::Keypair, swarm::SwarmEvent};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
-// Only the explicitly selected interface and its declared RFC 1918 subnet
-// participate. This policy is confined to the bounded diagnostic.
-#[derive(Clone, Copy)]
-pub(super) struct Lan {
-    pub(super) ip: std::net::Ipv4Addr,
-    first: u32,
-    last: u32,
-}
-
-impl Lan {
-    pub(super) fn parse(text: &str) -> Result<Self, Error> {
-        use std::net::Ipv4Addr;
-        let bad = "expected a private IPv4 host and subnet prefix";
-        let (host, width) = text.split_once('/').ok_or(bad)?;
-        let ip = host.parse::<Ipv4Addr>().map_err(|_| bad)?;
-        let prefix: u32 = width.parse().map_err(|_| bad)?;
-        if !(8..=30).contains(&prefix) || format!("{ip}/{prefix}") != text {
-            return Err(bad.into());
-        }
-        let mask = u32::MAX << (32 - prefix);
-        let first = u32::from(ip) & mask;
-        let last = first | !mask;
-        if !Ipv4Addr::from(first).is_private()
-            || !Ipv4Addr::from(last).is_private()
-            || !(first + 1..last).contains(&u32::from(ip))
-        {
-            return Err(bad.into());
-        }
-        Ok(Self { ip, first, last })
-    }
-
-    pub(super) fn approval(self, value: &str) -> Result<Approval, Error> {
-        let peer = Pin::parse_scoped(value, |ip| {
-            ip != self.ip && ip.is_private() && (self.first + 1..self.last).contains(&u32::from(ip))
-        })
-        .map_err(|_| "expected a distinct pinned QUIC host in the selected private subnet")?;
-        Ok(Approval::direct(peer))
-    }
-}
-
 pub(super) fn approval(value: &str, local: bool, mode: Option<Backup>) -> Result<Approval, Error> {
     let count = match mode {
         Some(Backup::MeetDual) => 3,
@@ -193,7 +153,7 @@ pub(super) async fn exercise(
 
 #[cfg(test)]
 mod tests {
-    use super::super::MAX_CONTACT;
+    use super::super::{Lan, MAX_CONTACT};
     use super::*;
     use libp2p::multiaddr::Protocol;
 

@@ -1,6 +1,8 @@
 //! Opt-in availability of one explicitly trusted DH neighbour. The optional
 //! meeting protocol exchanges signed heartbeat contacts only. This swarm cannot
 //! consume a read grant, serve a relay or cause a hosting operation.
+mod lan;
+use lan::Lan;
 pub(crate) mod meet;
 mod mobility;
 #[cfg(any(test, feature = "demo-quic-fixture"))]
@@ -71,14 +73,18 @@ impl Link {
     }
 }
 
+fn contact_line(value: &str) -> &str {
+    value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .unwrap_or(value)
+}
+
 fn contact(text: &str, peer: PeerId, local: bool) -> Option<Pin> {
     if text.len() > MAX_CONTACT {
         return None;
     }
-    let text = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
+    let text = contact_line(text);
     let pin = Pin::parse(text, local).ok()?;
     (pin.peer == peer).then_some(pin)
 }
@@ -151,10 +157,7 @@ fn helper_pin(line: &str, local: bool) -> Option<Pin> {
     if line.len() > MAX_CONTACT {
         return None;
     }
-    let raw = line
-        .strip_suffix("\r\n")
-        .or_else(|| line.strip_suffix('\n'))
-        .unwrap_or(line);
+    let raw = contact_line(line);
     Pin::parse(raw, local).ok()
 }
 
@@ -248,7 +251,7 @@ fn file_identity(file: &std::fs::File) -> Option<FileIdentity> {
 fn read_contact(
     path: &Path,
     peer: PeerId,
-    local: bool,
+    scope: Scope,
     mode: Option<Backup>,
 ) -> Option<(Approval, FileIdentity)> {
     let file = crate::owner_file_access::open_regular(path, false).ok()?;
@@ -258,7 +261,7 @@ fn read_contact(
     file.take((MAX_CONTACT * limit + 1) as u64)
         .read_to_string(&mut value)
         .ok()?;
-    Some((Approval::parse(&value, peer, local, mode)?, identity))
+    Some((scope.parse(&value, peer, mode)?, identity))
 }
 
 // A removed, malformed or differently pinned contact revokes the live link.
@@ -266,14 +269,14 @@ fn read_contact(
 async fn observe(
     path: PathBuf,
     peer: PeerId,
-    local: bool,
+    scope: Scope,
     mode: Option<Backup>,
     out: watch::Sender<Option<Approval>>,
 ) {
     let mut previous = None;
     loop {
         let file = path.clone();
-        let mut read = tokio::task::spawn_blocking(move || read_contact(&file, peer, local, mode));
+        let mut read = tokio::task::spawn_blocking(move || read_contact(&file, peer, scope, mode));
         // Revoke on stalled storage. Keep at most one filesystem read in flight.
         let next = match tokio::time::timeout(Duration::from_secs(3), &mut read).await {
             Ok(result) => result.ok().flatten(),
@@ -310,44 +313,138 @@ fn status(name: &'static str) {
     println!("DH_WAN_STATUS:{name}");
 }
 
+// Select one address policy once at startup. A missing or malformed LAN
+// setting must never silently select STUN or the public WAN contact parser.
+#[derive(Clone, Copy)]
+enum Scope {
+    Wan,
+    Lan(Lan),
+    #[cfg(test)]
+    Loopback,
+}
+
+impl Scope {
+    fn parse(self, value: &str, peer: PeerId, backup: Option<Backup>) -> Option<Approval> {
+        match self {
+            Self::Wan => Approval::parse(value, peer, false, backup),
+            #[cfg(test)]
+            Self::Loopback => Approval::parse(value, peer, true, backup),
+            Self::Lan(lan) => {
+                if backup.is_some() || value.len() > MAX_CONTACT {
+                    return None;
+                }
+                let approval = lan.approval(contact_line(value)).ok()?;
+                (approval.direct.peer == peer).then_some(approval)
+            }
+        }
+    }
+
+    fn bind_ip(self) -> Option<Ipv4Addr> {
+        match self {
+            Self::Wan => None,
+            Self::Lan(lan) => Some(lan.ip),
+            #[cfg(test)]
+            Self::Loopback => Some(Ipv4Addr::LOCALHOST),
+        }
+    }
+}
+
+struct NodeLink {
+    peer: PeerId,
+    path: PathBuf,
+    scope: Scope,
+    roaming: bool,
+    backup: Option<Backup>,
+}
+
+impl NodeLink {
+    fn parse(
+        me: PeerId,
+        wan: [Option<std::ffi::OsString>; 4],
+        lan: [Option<std::ffi::OsString>; 3],
+    ) -> Option<Self> {
+        let (peer, path, scope, roaming, backup) = if lan.iter().any(Option::is_some) {
+            if wan.iter().any(Option::is_some) {
+                return None;
+            }
+            let [bind, peer, path] = lan;
+            let subnet = Lan::parse(bind?.to_str()?).ok()?;
+            (peer?, path?, Scope::Lan(subnet), false, None)
+        } else {
+            let [peer, path, roam, relay] = wan;
+            let roaming = match roam.as_deref() {
+                None => false,
+                Some(v) if v == "0" => false,
+                Some(v) if v == "1" => true,
+                _ => return None,
+            };
+            let backup = relay_mode(relay.as_deref(), roaming)?;
+            (peer?, path?, Scope::Wan, roaming, backup)
+        };
+        let peer = super::literal_peer(peer.to_str()?).ok()?;
+        let path = PathBuf::from(path);
+        if peer == me || grant::peer_key(peer).is_err() || !local_path(&path) {
+            return None;
+        }
+        Some(Self {
+            peer,
+            path,
+            scope,
+            roaming,
+            backup,
+        })
+    }
+
+    async fn run(self, key: &Keypair, port: u16) {
+        let (tx, mut rx) = watch::channel(None);
+        let mode = Mode::Node {
+            roaming: self.roaming,
+            backup: self.backup,
+        };
+        let supervisor = async {
+            // The operator already knows both LAN endpoints. Do not bind a
+            // private UDP port until the first matching approval is present.
+            if matches!(self.scope, Scope::Lan(_)) {
+                status("waiting");
+                if rx.wait_for(Option::is_some).await.is_err() {
+                    return;
+                }
+            }
+            let _ = supervise(key, port, self.scope.bind_ip(), rx, mode).await;
+        };
+        tokio::select! {
+            _ = observe(self.path, self.peer, self.scope, self.backup, tx) => {},
+            _ = supervisor => {},
+        }
+    }
+}
+
 pub(crate) fn for_node(
     action: &crate::p2p::NodeAction,
     key: &Keypair,
     port: u16,
 ) -> impl std::future::Future<Output = ()> + 'static {
-    let args = (
-        std::env::var_os("DECENTRALHOST_WAN_PEER"),
-        std::env::var_os("DECENTRALHOST_WAN_CONTACT"),
-    );
-    let roam = std::env::var_os("DECENTRALHOST_WAN_ROAM");
-    let relay = std::env::var_os("DECENTRALHOST_WAN_RELAY");
+    let wan = [
+        "DECENTRALHOST_WAN_PEER",
+        "DECENTRALHOST_WAN_CONTACT",
+        "DECENTRALHOST_WAN_ROAM",
+        "DECENTRALHOST_WAN_RELAY",
+    ]
+    .map(std::env::var_os);
+    let lan = [
+        "DECENTRALHOST_LAN_BIND",
+        "DECENTRALHOST_LAN_PEER",
+        "DECENTRALHOST_LAN_CONTACT",
+    ]
+    .map(std::env::var_os);
     let enabled = matches!(action, crate::p2p::NodeAction::ListenOnly)
-        && (args.0.is_some() || args.1.is_some() || roam.is_some() || relay.is_some());
+        && wan.iter().chain(&lan).any(Option::is_some);
     let key = enabled.then(|| key.clone());
     async move {
         if let Some(key) = key {
-            let roaming = match roam.as_deref() {
-                None => Some(false),
-                Some(v) if v == "0" => Some(false),
-                Some(v) if v == "1" => Some(true),
-                _ => None,
-            };
-            let path = args.1.map(PathBuf::from).filter(|p| local_path(p));
-            let peer = args
-                .0
-                .as_deref()
-                .and_then(|s| s.to_str())
-                .and_then(|s| super::literal_peer(s).ok())
-                .filter(|id| *id != key.public().to_peer_id() && grant::peer_key(*id).is_ok());
-            let mode = roaming
-                .and_then(|roam| relay_mode(relay.as_deref(), roam).map(|backup| (roam, backup)));
-            if let (Some(peer), Some(path), Some((roaming, backup)), true) =
-                (peer, path, mode, port >= 1024)
-            {
-                let (tx, rx) = watch::channel(None);
-                tokio::select! {
-                    _ = observe(path, peer, false, backup, tx) => {},
-                    _ = supervise(&key, port, None, rx, Mode::Node { roaming, backup }) => {},
+            if port >= 1024 {
+                if let Some(link) = NodeLink::parse(key.public().to_peer_id(), wan, lan) {
+                    link.run(&key, port).await;
                 }
             }
             status("rejected");
@@ -989,7 +1086,7 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     };
     let lan = match (transport.to_str(), flags) {
         (Some("lan"), [flag, host]) if flag == "--bind" => {
-            Some(probe::Lan::parse(host.to_str().ok_or(usage)?)?)
+            Some(Lan::parse(host.to_str().ok_or(usage)?)?)
         }
         (Some("auto" | "loopback"), _) => None,
         _ => return Err(usage.into()),
@@ -1233,7 +1330,13 @@ mod tests {
         let file = |port| format!("{prefix}/ip4/127.0.0.1/udp/{port}/quic-v1/p2p/{s}\n");
         let (tx, mut rx) = watch::channel(None);
         std::fs::write(&path, file(6202)).unwrap();
-        let observer = tokio::spawn(observe(path.clone(), p, true, Some(Backup::MeetDual), tx));
+        let observer = tokio::spawn(observe(
+            path.clone(),
+            p,
+            Scope::Loopback,
+            Some(Backup::MeetDual),
+            tx,
+        ));
         let first = timeout(Duration::from_secs(5), rx.wait_for(Option::is_some))
             .await
             .unwrap()
@@ -1270,7 +1373,7 @@ mod tests {
         };
         std::fs::write(&path, file(9000)).unwrap();
         let (tx, mut rx) = watch::channel(None);
-        let watcher = tokio::spawn(observe(path.clone(), p, false, Some(Backup::Dial), tx));
+        let watcher = tokio::spawn(observe(path.clone(), p, Scope::Wan, Some(Backup::Dial), tx));
         let next = async |rx: &mut watch::Receiver<Option<Approval>>| {
             timeout(Duration::from_secs(5), rx.changed())
                 .await
@@ -1384,7 +1487,7 @@ mod tests {
             .set_modified(modified)
             .unwrap();
         let (tx, mut rx) = watch::channel(None);
-        let observer = observe(path.clone(), id, true, None, tx);
+        let observer = observe(path.clone(), id, Scope::Loopback, None, tx);
         let check = async {
             let original = rx.wait_for(Option::is_some).await.unwrap().clone();
             let quiet = Duration::from_millis(2500);
@@ -1429,7 +1532,7 @@ mod tests {
         let record = |id, port| format!("/ip4/192.0.2.1/udp/{port}/quic-v1/p2p/{id}");
         let (tx, mut rx) = watch::channel(None);
         std::fs::write(&path, record(id, 8080)).unwrap();
-        let watcher = tokio::spawn(observe(path.clone(), id, false, None, tx));
+        let watcher = tokio::spawn(observe(path.clone(), id, Scope::Wan, None, tx));
         let changed = async |rx: &mut watch::Receiver<Option<Approval>>| {
             timeout(Duration::from_secs(5), rx.changed())
                 .await
@@ -1447,9 +1550,9 @@ mod tests {
         watcher.abort();
         let _ = watcher.await;
         std::fs::write(&path, vec![b'x'; MAX_CONTACT + 1]).unwrap();
-        assert!(read_contact(&path, id, false, None).is_none());
+        assert!(read_contact(&path, id, Scope::Wan, None).is_none());
         std::fs::remove_file(&path).unwrap();
-        assert!(read_contact(&path, id, false, None).is_none());
+        assert!(read_contact(&path, id, Scope::Wan, None).is_none());
     }
 
     #[tokio::test]

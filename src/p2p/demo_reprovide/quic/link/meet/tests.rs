@@ -757,7 +757,13 @@ async fn revoking_during_retry_wait_requires_new_approval_and_fresh_direct_repli
     let pins = format!("{}\n{}\n", pb.full(), via.full());
     std::fs::write(&path, &pins).unwrap();
     let (tx, rx) = watch::channel(None);
-    let watcher = observe(path.clone(), pb.peer, true, Some(Backup::Meet), tx);
+    let watcher = observe(
+        path.clone(),
+        pb.peer,
+        super::super::Scope::Loopback,
+        Some(Backup::Meet),
+        tx,
+    );
     let (signal, mut events) = mpsc::unbounded_channel();
     let node = TEST_STATUS.scope(
         signal,
