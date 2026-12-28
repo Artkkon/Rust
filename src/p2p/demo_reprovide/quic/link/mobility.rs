@@ -89,6 +89,10 @@ impl Route {
         self.last.as_ref().map_or(approved, |v| &v.remote).clone()
     }
 
+    pub fn has_confirmed_direct(&self) -> bool {
+        self.last.is_some()
+    }
+
     pub fn local_changed(&self, local: Local) -> bool {
         self.last.as_ref().is_some_and(|v| v.local != local)
     }

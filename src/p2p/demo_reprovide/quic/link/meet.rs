@@ -247,15 +247,21 @@ impl Window {
         now: Instant,
     ) {
         let endpoints = (local.public, candidate.addr.clone());
-        let moved = match &progress.last_pair {
+        // A direct heartbeat clears last_pair. If the next handshake times
+        // out, let the peers coordinate once even when neither address moved.
+        // Selecting the agreed hint records both endpoints in Progress::target.
+        // Fresh helper replies alone cannot authorize a second identical try.
+        let propose = match &progress.last_pair {
             Some(previous) => previous != &endpoints,
-            None => progress.route.local_changed(local) || candidate.addr != target.addr,
+            None => progress.route.has_confirmed_direct() || candidate.addr != target.addr,
         };
-        if moved {
-            if self.offer.as_ref().is_none_or(|h| h.pin != candidate)
-                && candidate.addr != target.addr
-            {
-                println!("[WAN] NEW PEER CONTACT VERIFIED");
+        if propose {
+            if self.offer.as_ref().is_none_or(|h| h.pin != candidate) {
+                if candidate.addr != target.addr {
+                    println!("[WAN] NEW PEER CONTACT VERIFIED");
+                } else if !progress.route.local_changed(local) {
+                    println!("[WAN] MEET PROPOSE SAME ADDRESS");
+                }
             }
             // This proposal belongs to this meeting only. Nothing escapes
             // to the supervisor before both participants signal readiness.

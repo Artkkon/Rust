@@ -382,6 +382,157 @@ async fn node_retries_direct_after_both_helpers_time_out_without_reapproval() {
     }
 }
 
+#[test]
+fn unchanged_pair_needs_a_prior_direct_reply_and_can_only_retry_once() {
+    use super::super::Pong;
+    let here = local("127.0.0.1:5100".parse().unwrap());
+    let key = Keypair::generate_ed25519();
+    let partner = pin(&key, "127.0.0.1:6200".parse().unwrap());
+    let next = pin(&key, "127.0.0.1:6201".parse().unwrap());
+    let mode = Mode::Node {
+        roaming: true,
+        backup: Some(Backup::MeetDual),
+    };
+    let now = Instant::now();
+    let epoch = [2; 16];
+    let echo = [3; 16];
+    let proof = |state: &mut Progress, at: Instant, candidate: &Pin, primary| {
+        assert!(state.route.confirm_meeting(epoch, candidate, &partner));
+        let mut window = Window::new(state.route.local_epoch().unwrap(), at, primary);
+        window.confirmed(state, here, &partner, candidate.clone(), at);
+        window.offer
+    };
+
+    // A cold approval, a helper proof or a late direct echo cannot prime a retry.
+    let mut cold = Progress::new(mode);
+    assert!(cold
+        .route
+        .confirm(
+            &mut Some((1, echo)),
+            1,
+            Pong::Roaming([echo, epoch]),
+            now,
+            here,
+            &partner
+        )
+        .is_none());
+    assert!(proof(&mut cold, now, &partner, true).is_none());
+    assert!(proof(&mut cold, now + POLL, &partner, false).is_none());
+
+    let mut live = Progress::new(mode);
+    assert!(live
+        .route
+        .confirm(
+            &mut Some((2, echo)),
+            2,
+            Pong::Roaming([echo, epoch]),
+            now + VALID,
+            here,
+            &partner
+        )
+        .is_some());
+    // An abandoned proposal never reaches the dialer. A new helper must
+    // obtain a new proof and can propose the same pair again.
+    assert!(proof(&mut live, now, &partner, true).is_some());
+    assert!(live.hint.is_none() && live.last_pair.is_none());
+    live.hint = proof(&mut live, now, &partner, false);
+    assert_eq!(live.target(&partner, here.public), partner);
+    assert!(live.refreshed && live.hint.is_none());
+
+    // A failed dial cannot be rearmed by another fresh response, even on
+    // the other helper. An actual address change is still eligible.
+    assert!(proof(&mut live, now + POLL, &partner, true).is_none());
+    assert!(proof(&mut live, now + WAIT, &partner, false).is_none());
+    assert!(proof(&mut live, now + WAIT, &next, false).is_some());
+    assert_eq!(live.route.target(&partner), partner);
+    let mut reapproved = Progress::new(mode);
+    assert!(proof(&mut reapproved, now, &partner, true).is_none());
+}
+
+// The direct dialer returns first while the other socket is silent. When
+// the second participant returns the dialer is already at the helper. Both
+// handshakes must time out on the original ports before the rendezvous.
+#[tokio::test]
+async fn unchanged_pair_reconnects_before_a_healthy_helper_expires() {
+    let mut a = Keypair::generate_ed25519();
+    let mut b = Keypair::generate_ed25519();
+    if a.public().to_peer_id() < b.public().to_peer_id() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let helper = Keypair::generate_ed25519();
+    let center = Candidate::reserve(0, true).await.unwrap();
+    let left = Candidate::reserve(0, true).await.unwrap();
+    let right = Candidate::reserve(0, true).await.unwrap();
+    let (here, there) = (local(left.bind), local(right.bind));
+    let (pa, pb) = (pin(&a, here.bind), pin(&b, there.bind));
+    let via = pin(&helper, center.bind);
+    let mode = Mode::Node {
+        roaming: true,
+        backup: Some(Backup::Meet),
+    };
+    let (mut sa, mut sb) = (Progress::new(mode), Progress::new(mode));
+    drop((left, right));
+
+    // Each bounded direct session requires two fresh heartbeats in each
+    // direction. The control keys, epochs and endpoints stay unchanged.
+    let direct = async |sa: &mut Progress, sb: &mut Progress| {
+        let pair = async {
+            tokio::try_join!(
+                connected(&a, here, &pb, [None, None], sa, Mode::Probe),
+                connected(&b, there, &pa, [None, None], sb, Mode::Probe),
+            )
+        };
+        let result = timeout(Duration::from_secs(14), pair).await;
+        assert!(
+            matches!(result, Ok(Ok((End::Complete, End::Complete)))),
+            "both direct heartbeats must complete"
+        );
+    };
+    direct(&mut sa, &mut sb).await;
+    let (left, right) = tokio::join!(released(here.bind.port()), released(there.bind.port()));
+    drop((left, center));
+    let broker = service::serve(
+        [pa.clone(), pb.clone()],
+        helper,
+        service::Binding::Loopback,
+        via.addr.clone(),
+        via.addr.clone(),
+    );
+    let clients = async {
+        let delayed = async {
+            sleep(Duration::from_secs(10)).await;
+            drop(right);
+            connected(&b, there, &pa, [Some(&via), None], &mut sb, mode).await
+        };
+        let result = tokio::try_join!(
+            connected(&a, here, &pb, [Some(&via), None], &mut sa, mode),
+            delayed
+        );
+        assert!(
+            matches!(result, Ok((End::Reprobe, End::Reprobe))),
+            "both participants must agree on a retry"
+        );
+    };
+    tokio::select! {
+        result = broker => panic!("helper ended early: {result:?}"),
+        _ = clients => {},
+        _ = sleep(Duration::from_secs(32)) => panic!("unchanged contacts must not keep both participants at the helper"),
+    }
+    // No helper from this point on. Both agreed hints must still be fresh
+    // when the original sockets are reclaimed, even though the pins match.
+    sleep(Duration::from_secs(2)).await;
+    let (left, right) = tokio::join!(
+        Candidate::rebind(here.bind.port(), true, sa.bind_deadline()),
+        Candidate::rebind(there.bind.port(), true, sb.bind_deadline())
+    );
+    drop((left.unwrap(), right.unwrap()));
+    assert_eq!(sa.target(&pb, here.public), pb);
+    assert_eq!(sb.target(&pa, there.public), pa);
+    assert!(sa.refreshed && sb.refreshed);
+    direct(&mut sa, &mut sb).await;
+    assert!(sa.last_pair.is_none() && sb.last_pair.is_none());
+}
+
 #[tokio::test]
 async fn one_sided_primary_loss_converges_on_the_standby_after_two_moves() {
     move_both(true).await;

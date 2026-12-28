@@ -9,6 +9,7 @@ impl WanState {
         let name = match line {
             "waiting" => "waiting",
             "connecting" => "connecting",
+            "direct_retry" => "direct_retry",
             "changed" | "reconnecting" => "reconnecting",
             "verified" => "verified",
             "relaying" => "relaying",
@@ -78,6 +79,21 @@ mod tests {
             state.snapshot(start + Duration::from_secs(11)),
             Some("reconnecting")
         );
+    }
+
+    #[test]
+    fn direct_retry_requires_a_new_reply_before_confirmation() {
+        let start = Instant::now();
+        let mut state = WanState::default();
+        for previous in ["verified", "paired"] {
+            state.observe(previous, start);
+            state.observe("direct_retry", start);
+            assert_eq!(state.snapshot(start), Some("direct_retry"));
+        }
+        state.observe("direct_retry extra", start);
+        assert_eq!(state.snapshot(start), Some("unknown"));
+        state.observe("verified", start);
+        assert_eq!(state.snapshot(start), Some("verified"));
     }
 
     #[test]

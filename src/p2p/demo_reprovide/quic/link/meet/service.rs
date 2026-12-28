@@ -422,6 +422,38 @@ mod tests {
     }
 
     #[test]
+    fn retry_needs_fresh_readiness_from_both_current_connections() {
+        let id = || Keypair::generate_ed25519().public().to_peer_id();
+        let (a, b) = (id(), id());
+        let mut desk = Desk {
+            broker: id(),
+            peers: [a, b],
+            live: [None, None],
+            local: true,
+        };
+        let ca = ConnectionId::new_unchecked(1);
+        let cb = ConnectionId::new_unchecked(2);
+        let addr = |port| path::quic_addr(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port));
+        desk.attach(a, ca, &addr(4201)).unwrap();
+        desk.attach(b, cb, &addr(4202)).unwrap();
+        let now = Instant::now();
+        let ready = |partner, epoch| Poll {
+            ready: true,
+            ..poll(partner, epoch, None)
+        };
+        assert!(!desk.poll(a, ca, ready(b, 1), now).unwrap().retry);
+        assert!(!desk.poll(b, cb, poll(a, 2, None), now).unwrap().retry);
+        // The first participant's earlier readiness has just expired.
+        let later = now + Duration::from_secs(3);
+        assert!(!desk.poll(b, cb, ready(a, 2), later).unwrap().retry);
+        assert!(desk.poll(a, ca, ready(b, 1), later).unwrap().retry);
+        desk.detach(b, cb);
+        let next = ConnectionId::new_unchecked(3);
+        desk.attach(b, next, &addr(4202)).unwrap();
+        assert!(!desk.poll(b, next, ready(a, 2), later).unwrap().retry);
+    }
+
+    #[test]
     fn only_a_current_matching_connection_can_answer_for_its_observed_socket() {
         let a = Keypair::generate_ed25519();
         let b = Keypair::generate_ed25519();

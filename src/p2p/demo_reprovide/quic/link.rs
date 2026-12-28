@@ -657,10 +657,11 @@ async fn connected(
                     let opts = DialOpts::peer_id(pin.peer).addresses(vec![pin.addr.clone()]);
                     let opts = if punch { opts.override_role().allocate_new_port().build() } else { opts.build() };
                     dial = Some(opts.connection_id());
+                    swarm.dial(opts)?;
                     if progress.refreshed {
+                        status("direct_retry");
                         println!("[WAN] FRESH CONTACT ATTEMPT");
                     }
-                    swarm.dial(opts)?;
                 }
                 SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                     if link.is_some() {
