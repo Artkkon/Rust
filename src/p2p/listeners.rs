@@ -32,16 +32,22 @@ pub(crate) fn check_ports(tcp: u16, ws: u16) -> Result<(), StartupError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::Rng;
     use std::net::TcpListener;
 
     #[test]
     fn address_specific_conflicts_are_detected_and_probe_sockets_released() {
+        // A Windows runner can allocate a whole sequence above 64535.
+        // Select both ports inside the node range before occupying one.
+        let mut rng = rand::thread_rng();
         for _ in 0..64 {
-            let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let n = busy.local_addr().unwrap().port();
-            if !(2000..=64535).contains(&n) || bind(n - 1000).is_err() {
+            let n = rng.gen_range(12000u16..=45000);
+            if check_ports(n - 1000, n).is_err() {
                 continue;
             }
+            let Ok(busy) = TcpListener::bind((Ipv4Addr::LOCALHOST, n)) else {
+                continue;
+            };
             assert_eq!(check_ports(n, n + 1000).unwrap_err().code, TCP_UNAVAILABLE);
             assert_eq!(check_ports(n - 1000, n).unwrap_err().code, WS_UNAVAILABLE);
             drop(busy);

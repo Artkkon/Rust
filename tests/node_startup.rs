@@ -1,6 +1,8 @@
 //! Invalid or occupied ports must not initialize a different identity.
+use rand::Rng;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener},
     process::{Command, Output},
 };
 
@@ -32,14 +34,24 @@ fn invalid_port_stops_before_creating_a_profile() {
 
 #[test]
 fn listener_conflicts_have_distinct_exit_codes_before_creating_a_profile() {
+    // Do not rely on the OS assigning ephemeral ports below 64536 or
+    // distributing them across usable blocks. Only listen on loopback.
+    let mut rng = rand::thread_rng();
     for _ in 0..64 {
-        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let n = busy.local_addr().unwrap().port();
-        if !(2024..=64535).contains(&n)
-            || TcpListener::bind((Ipv4Addr::UNSPECIFIED, n - 1000)).is_err()
+        let n = rng.gen_range(12000u16..=45000);
+        let Ok(_busy) = TcpListener::bind((Ipv4Addr::LOCALHOST, n)) else {
+            continue;
+        };
+        let free = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        #[cfg(windows)]
+        free.set_exclusive_address(true).unwrap();
+        if free
+            .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, n - 1000).into())
+            .is_err()
         {
             continue;
         }
+        drop(free);
         assert_eq!(attempt(&n.to_string()).status.code(), Some(42));
         assert_eq!(attempt(&(n - 1000).to_string()).status.code(), Some(43));
         return;
