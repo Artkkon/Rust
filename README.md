@@ -471,9 +471,9 @@ rust demo-quic-relay auto <publisher-pin> <client-pin>
 
 Build with `cargo build --locked --bin rust --features demo-quic-fixture` on Windows or Linux and run `rust demo-quic-ack-check loopback` from the build directory. This one-process test runs two endpoints and two independent Circuit Relay v2 services on loopback. It accepts no address, input file or real node profile. It does not call STUN.
 
-1. Both relay identities and their separate local UDP endpoints are selected before the first exchange. The normal signed read encounters a silent direct endpoint and uses relay A. The client verifies the ciphertext and publishes it together with the original challenge and the grant fingerprint in one private file.
+1. Both relay identities and their separate local UDP endpoints are selected before the first exchange. The normal signed read encounters a silent direct endpoint and uses relay A. Before release the sender saves its own challenge, grant fingerprint and snapshot digest. The client verifies the ciphertext, saves the accepted signed grant and publishes the ciphertext together with the original challenge and grant fingerprint in one private file.
 2. Only after publication, the exercise withholds the ACK and drops relay A. The original sender must finish without confirmation. Each endpoint must have exactly one matching claim marker.
-3. The exercise reopens the endpoint identities and establishes a new authenticated circuit through B. A dedicated receipt protocol limits each message to 512 bytes. The client reopens and checks the committed bytes. The sender accepts only its pending challenge, signed grant fingerprint and snapshot digest. The client requires a matching response on the same connection. No second read or new grant is issued.
+3. The exercise reopens both original identities, rechecks the signed grants and their time limits and verifies the exact replay markers before establishing a new authenticated circuit through B. A dedicated receipt protocol limits each message to 512 bytes. The client reopens and checks the committed bytes. The sender accepts only its pending challenge, signed grant fingerprint and snapshot digest. The client requires a matching response on the same connection. No second read or new grant is issued.
 
 Success requires exit 0 and the following milestones in order.
 
@@ -484,7 +484,13 @@ RELAY_B RECEIPT_CONFIRMED sent=1 processed=1 duplicates=0
 CLEAN
 ```
 
-The counters cover snapshot offers, completed client publications and additional verified snapshots in this run. Both circuits reserve sequentially. The sender retains the pending challenge and both endpoints keep their verified authorization in memory. This test establishes neither recovery across a full process restart nor delivery over independent WAN routes. Normal signed sessions still stop on interruption after a data request. The Desktop installer excludes this fixture.
+The counters cover snapshot offers, completed client publications and additional verified snapshots in this run. The two reservations are sequential. The sender persists acceptance once before echoing the receipt. An interruption after acceptance but before the matching echo can still leave the client uncertain.
+
+#### Recovery after process exit
+
+Run `cargo test --locked --bin rust --features demo-quic-fixture -- receipt_after_process_exit` on Windows or Linux. Both A endpoints and their relay run inside a child process. The child exits without running destructors after the client commits and before it sends an ACK. A timeout, an unrelated exit or a missing record fails the test. The parent keeps the approved identities, issuer, workload, temporary directories and separate B relay. It has no copy of A's in-memory transaction state. The original source directory is moved out of reach before B starts. Recovery must verify the saved result, leave the committed file unchanged, reject a second confirmation and reject reuse of the grant on both endpoints.
+
+This is a local process-exit check with synthetic data. Power failure, disk rollback, loss of the original trust settings, concurrent relay reservations and independent WAN routes are outside its scope. Normal signed sessions still stop on interruption after a data request. The Desktop installer excludes this fixture.
 
 ### Signed QUIC fallback
 

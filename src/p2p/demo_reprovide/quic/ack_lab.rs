@@ -22,6 +22,12 @@ use std::{
 
 const PROTOCOL: StreamProtocol = StreamProtocol::new("/decentral-host/fixture/receipt/1.0.0");
 const RECORD: &[u8] = b"DH-ack-lab-v1\0";
+const PENDING: &str = "pending.ack";
+const ACCEPTED: &str = "accepted.dhqr";
+const CONFIRMED: &str = "confirmed.ack";
+
+#[cfg(test)]
+mod restart;
 
 #[derive(Debug)]
 pub(super) struct Withheld;
@@ -63,6 +69,33 @@ impl Receipt {
             digest: grant.reference.digest,
             challenge,
         }
+    }
+
+    // A single disposable instance accepts one grant. The publisher records
+    // its own challenge before releasing any bytes, independently of the reader.
+    fn expectation(&self) -> Vec<u8> {
+        [
+            b"DH-pending-v1\0".as_slice(),
+            &self.grant,
+            &self.digest,
+            &self.challenge,
+        ]
+        .concat()
+    }
+
+    fn recover(dir: &Path, grant: &grant::Grant) -> Result<Self, Error> {
+        one_marker(dir, grant)?;
+        if dir.join(CONFIRMED).try_exists()? {
+            return Err("receipt already accepted".into());
+        }
+        let mut bytes = Self::new(grant, [0; 32]).expectation();
+        let mut file = open_regular(&dir.join(PENDING), true)?;
+        file.read_exact(&mut bytes)?;
+        let saved = Self::new(grant, bytes[bytes.len() - 32..].try_into()?);
+        if file.read(&mut [0])? != 0 || bytes != saved.expectation() {
+            return Err("invalid sender expectation".into());
+        }
+        Ok(saved)
     }
 
     fn file(dir: &Path, id: [u8; 32]) -> PathBuf {
@@ -119,7 +152,10 @@ impl Audit {
         if self.sent != 0 || transport != "RELAY" || !matches!(access, Access::Publisher { .. }) {
             return Err("expected exactly one relayed release".into());
         }
-        self.pending = Some(Receipt::new(active(access)?.0, challenge));
+        let (grant, dir) = active(access)?;
+        let expected = Receipt::new(grant, challenge);
+        publish_new_private(&dir.join(PENDING), &expected.expectation())?;
+        self.pending = Some(expected);
         self.sent += 1;
         Ok(())
     }
@@ -136,21 +172,26 @@ impl Audit {
         }
         let (grant, dir) = active(access)?;
         self.received += 1;
+        // The grant alone cannot prove delivery. Publish the snapshot last.
+        publish_new_private(&dir.join(ACCEPTED), &grant.wire)?;
         Receipt::new(grant, challenge).persist(dir, bytes)?;
         self.processed += 1;
         Ok(())
     }
 
-    fn confirm(&mut self, received: Receipt) -> Result<(), Error> {
+    fn confirm(&mut self, dir: &Path, received: Receipt) -> Result<(), Error> {
         if self.pending != Some(received) {
             return Err("unsolicited or mismatched receipt".into());
         }
+        // An exclusive publication also arbitrates two fresh recoveries.
+        // On an interrupted echo the result stays final at this endpoint.
+        publish_new_private(&dir.join(CONFIRMED), &received.expectation())?;
         self.pending = None;
         Ok(())
     }
 }
 
-fn one_marker(dir: &Path) -> Result<PathBuf, Error> {
+fn one_marker(dir: &Path, grant: &grant::Grant) -> Result<(), Error> {
     let mut files = std::fs::read_dir(dir)?
         .map(|e| e.map(|f| f.path()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -160,10 +201,10 @@ fn one_marker(dir: &Path) -> Result<PathBuf, Error> {
     };
     let mut value = Vec::new();
     open_regular(file, true)?.take(32).read_to_end(&mut value)?;
-    if value != b"DHQR-used-v1" {
+    if file != &dir.join(grant.marker_name()) || value != b"DHQR-used-v1" {
         return Err("wrong replay marker".into());
     }
-    Ok(file.clone())
+    Ok(())
 }
 
 // The sender only knows its pending challenge. The receiver obtains that
@@ -215,6 +256,7 @@ async fn receipt_only(
     let sent = if route.serving {
         None
     } else {
+        one_marker(dir, grant)?;
         let record = Receipt::load(
             dir,
             Sha256::digest(&grant.wire).into(),
@@ -244,7 +286,8 @@ async fn receipt_only(
                         request,
                         channel,
                     } if route.serving && reply.is_none() => {
-                        audit.confirm(request)?;
+                        one_marker(dir, grant)?;
+                        audit.confirm(dir, request)?;
                         swarm
                             .behaviour_mut()
                             .rpc
@@ -360,16 +403,177 @@ impl Circuit {
     }
 }
 
-fn reopen(prepared: &Prepared, instance: &str) -> Result<(Keypair, PathBuf), Error> {
-    let dir = fixture::state_directory(&prepared.tmp.path().join("lab"));
+#[cfg_attr(test, derive(Serialize, Deserialize))]
+struct Profiles {
+    host: PathBuf,
+    client: PathBuf,
+    host_instance: String,
+    client_instance: String,
+}
+
+impl Profiles {
+    fn new(
+        host: &Prepared,
+        client: &Prepared,
+        host_instance: String,
+        client_instance: String,
+    ) -> Self {
+        Self {
+            host: host.tmp.path().join("lab"),
+            client: client.tmp.path().join("lab"),
+            host_instance,
+            client_instance,
+        }
+    }
+    fn publisher(&self, peer: PeerId) -> Result<(Keypair, PathBuf), Error> {
+        reopen_at(&self.host, peer, &self.host_instance)
+    }
+    fn reader(&self, peer: PeerId) -> Result<(Keypair, PathBuf), Error> {
+        reopen_at(&self.client, peer, &self.client_instance)
+    }
+}
+
+fn reopen_at(root: &Path, peer: PeerId, instance: &str) -> Result<(Keypair, PathBuf), Error> {
+    let dir = fixture::state_directory(root);
     let key = NodeIdentity {
         signing_key: identity_backup::existing(&dir, instance)?,
     }
     .to_libp2p_keypair()?;
-    if key.public().to_peer_id() != prepared.peer {
+    if key.public().to_peer_id() != peer {
         return Err("fixture identity changed".into());
     }
     Ok((key, dir.join(format!("node-{instance}"))))
+}
+
+async fn withhold(
+    a: &Circuit,
+    profiles: &Profiles,
+    policy: Policy,
+    first: [UdpSocket; 3],
+    #[cfg(test)] exit_on_commit: bool,
+) -> Result<(usize, usize, usize), Error> {
+    let root = &profiles.host;
+    let grant = policy.read(&root.join("read.dhqr"), grant::now()?)?;
+    let reference = &grant.reference;
+    let snapshot = Snapshot::load(
+        root,
+        &reference.slot,
+        reference.digest,
+        Some(reference.discovery),
+        a.client.peer,
+    )?;
+    snapshot.admit()?;
+    let (sender, hd) = profiles.publisher(a.host.peer)?;
+    let (reader, cd) = profiles.reader(a.client.peer)?;
+    let mut publish = Access::Publisher { grant, dir: hd };
+    let mut receive = Access::Client {
+        policy: Box::new(policy),
+        dir: cd,
+        accepted: None,
+    };
+    let (mut host_log, mut client_log) = (Audit::default(), Audit::default());
+    drop(first);
+    let mut relay_a = Box::pin(a.serve());
+    let mut sending = Box::pin(transfer(
+        sender,
+        &a.server,
+        &mut publish,
+        Some(&snapshot),
+        Some(&mut host_log),
+    ));
+    // The failure injection is driven by successful publication, never by
+    // a timer. Keep A and its sender pending until the client has committed.
+    let received = tokio::select! {
+        _ = &mut relay_a => return Err("relay A ended before commit".into()),
+        _ = &mut sending => return Err("sender ended before commit".into()),
+        result = transfer(reader, &a.reader, &mut receive, None, Some(&mut client_log)) => result,
+    };
+    if !received.is_err_and(|e| e.is::<Withheld>()) || client_log.processed != 1 {
+        return Err("expected a withheld acknowledgement".into());
+    }
+    println!("RELAY_A COMMITTED_ACK_WITHHELD");
+    #[cfg(test)]
+    if exit_on_commit {
+        std::process::exit(restart::COMMITTED);
+    }
+    drop(relay_a);
+    if sending.await.is_ok()
+        || host_log.sent != 1
+        || host_log.pending.is_none()
+        || client_log.received != 1
+    {
+        return Err("missing committed but unconfirmed read".into());
+    }
+
+    println!("RELAY_A STOPPED_UNCONFIRMED");
+    Ok((host_log.sent, client_log.processed, client_log.received - 1))
+}
+
+// Only pre-approved pins and the two private directory locations survive.
+// Neither participant uses A's in-memory grant, payload or pending challenge.
+fn recover_publisher(
+    profiles: &Profiles,
+    peer: PeerId,
+    policy: &Policy,
+    now: u64,
+) -> Result<(Keypair, Access<'static>, Receipt), Error> {
+    let (key, dir) = profiles.publisher(peer)?;
+    let grant = policy.read(&profiles.host.join("read.dhqr"), now)?;
+    let pending = Receipt::recover(&dir, &grant)?;
+    Ok((key, Access::Publisher { grant, dir }, pending))
+}
+
+fn recover_reader(
+    profiles: &Profiles,
+    peer: PeerId,
+    policy: Policy,
+    now: u64,
+) -> Result<(Keypair, Access<'static>), Error> {
+    let (key, dir) = profiles.reader(peer)?;
+    let grant = policy.read(&dir.join(ACCEPTED), now)?;
+    one_marker(&dir, &grant)?;
+    Ok((
+        key,
+        Access::Client {
+            policy: Box::new(policy),
+            dir,
+            accepted: Some(grant),
+        },
+    ))
+}
+
+async fn resume(
+    b: &Circuit,
+    profiles: &Profiles,
+    policy: Policy,
+    second: [UdpSocket; 3],
+) -> Result<(), Error> {
+    let now = grant::now()?;
+    let (sender, publish, pending) = recover_publisher(profiles, b.host.peer, &policy, now)?;
+    let (reader, receive) = recover_reader(profiles, b.client.peer, policy, now)?;
+    let mut host_log = Audit {
+        pending: Some(pending),
+        ..Audit::default()
+    };
+    let mut client_log = Audit::default();
+    drop(second);
+    tokio::try_join!(
+        b.serve(),
+        receipt_only(&sender, &b.server, &publish, &mut host_log),
+        receipt_only(&reader, &b.reader, &receive, &mut client_log),
+    )?;
+    for access in [&publish, &receive] {
+        let (grant, dir) = active(access)?;
+        one_marker(dir, grant)?;
+    }
+    if host_log.pending.is_some()
+        || host_log.sent != 0
+        || client_log.received != 0
+        || client_log.processed != 0
+    {
+        return Err("unexpected receipt-only activity".into());
+    }
+    Ok(())
 }
 
 async fn exercise() -> Result<(), Error> {
@@ -405,80 +609,18 @@ async fn exercise() -> Result<(), Error> {
         }
     }
 
-    let root = host.tmp.path().join("lab");
-    let grant = policy.read(&root.join("read.dhqr"), grant::now()?)?;
-    let reference = &grant.reference;
-    let snapshot = Snapshot::load(
-        &root,
-        &reference.slot,
-        reference.digest,
-        Some(reference.discovery),
-        client.peer,
-    )?;
-    snapshot.admit()?;
-    let (sender, hd) = reopen(&host, &host_instance)?;
-    let (reader, cd) = reopen(&client, &client_instance)?;
-    let mut publish = Access::Publisher {
-        grant,
-        dir: hd.clone(),
-    };
-    let mut receive = Access::Client {
-        policy: Box::new(policy),
-        dir: cd.clone(),
-        accepted: None,
-    };
-    let (mut host_log, mut client_log) = (Audit::default(), Audit::default());
-    drop(first);
-    let mut relay_a = Box::pin(a.serve());
-    let mut sending = Box::pin(transfer(
-        sender,
-        &a.server,
-        &mut publish,
-        Some(&snapshot),
-        Some(&mut host_log),
-    ));
-    // The failure injection is driven by successful publication, never by
-    // a timer. Keep A and its sender pending until the client has committed.
-    let received = tokio::select! {
-        _ = &mut relay_a => return Err("relay A ended before commit".into()),
-        _ = &mut sending => return Err("sender ended before commit".into()),
-        result = transfer(reader, &a.reader, &mut receive, None, Some(&mut client_log)) => result,
-    };
-    if !received.is_err_and(|e| e.is::<Withheld>()) || client_log.processed != 1 {
-        return Err("expected a withheld acknowledgement".into());
-    }
-    println!("RELAY_A COMMITTED_ACK_WITHHELD");
-    drop(relay_a);
-    if sending.await.is_ok()
-        || host_log.sent != 1
-        || host_log.pending.is_none()
-        || client_log.received != 1
-    {
-        return Err("missing committed but unconfirmed read".into());
-    }
-    drop(snapshot);
-    let markers = (one_marker(&hd)?, one_marker(&cd)?);
-    if markers.0.file_name() != markers.1.file_name() {
-        return Err("different claimed authorizations".into());
-    }
-    println!("RELAY_A STOPPED_UNCONFIRMED");
-    let (sender, _) = reopen(&host, &host_instance)?;
-    let (reader, _) = reopen(&client, &client_instance)?;
-    drop(second);
-    tokio::try_join!(
-        b.serve(),
-        receipt_only(&sender, &b.server, &publish, &mut host_log),
-        receipt_only(&reader, &b.reader, &receive, &mut client_log),
-    )?;
-    if host_log.pending.is_some() || markers != (one_marker(&hd)?, one_marker(&cd)?) {
-        return Err("receipt or replay marker mismatch".into());
-    }
-    println!(
-        "RELAY_B RECEIPT_CONFIRMED sent={} processed={} duplicates={}",
-        host_log.sent,
-        client_log.processed,
-        client_log.received - 1
-    );
+    let profiles = Profiles::new(&host, &client, host_instance, client_instance);
+    let (sent, processed, duplicates) = withhold(
+        &a,
+        &profiles,
+        policy.clone(),
+        first,
+        #[cfg(test)]
+        false,
+    )
+    .await?;
+    resume(&b, &profiles, policy, second).await?;
+    println!("RELAY_B RECEIPT_CONFIRMED sent={sent} processed={processed} duplicates={duplicates}");
     host.tmp.close()?;
     client.tmp.close()?;
     println!("CLEAN");
@@ -512,8 +654,10 @@ mod tests {
     #[test]
     fn only_the_pending_grant_digest_and_challenge_can_confirm_once() {
         let expected = sample();
+        let tmp = crate::owner_file_access::private_test_dir();
+        let dir = tmp.path();
         let mut audit = Audit::default();
-        assert!(audit.confirm(expected).is_err());
+        assert!(audit.confirm(dir, expected).is_err());
         audit.pending = Some(expected);
         for bad in [
             Receipt {
@@ -529,10 +673,15 @@ mod tests {
                 ..expected
             },
         ] {
-            assert!(audit.confirm(bad).is_err());
+            assert!(audit.confirm(dir, bad).is_err());
         }
-        audit.confirm(expected).unwrap();
-        assert!(audit.confirm(expected).is_err());
+        let mut other = Audit {
+            pending: audit.pending,
+            ..Audit::default()
+        };
+        audit.confirm(dir, expected).unwrap();
+        assert!(audit.confirm(dir, expected).is_err());
+        assert!(other.confirm(dir, expected).is_err());
     }
 
     #[test]

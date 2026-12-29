@@ -194,12 +194,15 @@ impl Grant {
         Ok(key.sign(&self.proof_message(nonce)?)?)
     }
 
+    pub(super) fn marker_name(&self) -> String {
+        format!("{}.dhqr-used", hex::encode(Sha256::digest(self.id)))
+    }
+
     // Exclusive publication before requesting or releasing the ciphertext.
     // Interrupted transfers require a new grant. No retry or deletion on errors.
     pub(super) fn consume(&self, dir: &Path, at: u64) -> Result<(), Error> {
         self.live(at)?;
-        let name = format!("{}.dhqr-used", hex::encode(Sha256::digest(self.id)));
-        owner_file_access::publish_new_private(&dir.join(name), b"DHQR-used-v1")
+        owner_file_access::publish_new_private(&dir.join(self.marker_name()), b"DHQR-used-v1")
             .map_err(|_| "demo authorization already used or replay state unavailable")?;
         Ok(())
     }
