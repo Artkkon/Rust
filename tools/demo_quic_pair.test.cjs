@@ -167,3 +167,41 @@ test('relay cannot authorize a different publisher', () => pair({ circuit: true,
 test('native direct exchange', () => pair({ native: true }))
 test('native endpoints fall back through a pinned relay', () => pair({ native: true, circuit: true }))
 test('native rejects unsolicited relay before dialing', () => pair({ native: true, unsolicited: true }))
+
+test('receipt exercise refuses WAN mode and external addresses', async () => {
+  for (const args of [['auto'], ['loopback', 'extra']]) {
+    const child = spawn(exe, ['demo-quic-ack-check', ...args], { windowsHide: true, stdio: 'ignore' })
+    assert.equal(await new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', resolve)
+    }), 1)
+  }
+})
+
+test('after relay A loses the ACK relay B confirms only the original receipt', async () => {
+  const child = spawn(exe, ['demo-quic-ack-check', 'loopback'],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], timeout: 75000 })
+  const code = new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('close', resolve)
+  })
+  // Never include ephemeral pins, raw node output or paths in an assertion.
+  const allowed = new Set([
+    'RELAY HOST RESERVED', 'RELAY CIRCUIT ACCEPTED',
+    '[DEMO QUIC] SIGNED REFERENCE VERIFIED', '[DEMO QUIC] RELAY ACK RECEIVED',
+    'RELAY_A COMMITTED_ACK_WITHHELD', 'RELAY_A STOPPED_UNCONFIRMED',
+    'RELAY_B RECEIPT_CONFIRMED sent=1 processed=1 duplicates=0', 'CLEAN'
+  ])
+  const steps = []
+  for await (const line of createInterface({ input: child.stdout })) {
+    if (allowed.has(line)) steps.push(line)
+  }
+  assert.equal(await code, 0, steps.join(' / '))
+  assert.deepEqual(steps, [
+    'RELAY HOST RESERVED', 'RELAY CIRCUIT ACCEPTED',
+    '[DEMO QUIC] SIGNED REFERENCE VERIFIED',
+    'RELAY_A COMMITTED_ACK_WITHHELD', 'RELAY_A STOPPED_UNCONFIRMED',
+    'RELAY HOST RESERVED', 'RELAY CIRCUIT ACCEPTED',
+    'RELAY_B RECEIPT_CONFIRMED sent=1 processed=1 duplicates=0', 'CLEAN'
+  ])
+})

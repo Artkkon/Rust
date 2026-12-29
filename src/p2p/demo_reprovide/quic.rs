@@ -1,5 +1,7 @@
 //! One pinned demo exchange. Signed v2 can opt in to one bounded fallback.
 //! No DHT, hosting RPC, payment or execution.
+#[cfg(feature = "demo-quic-fixture")]
+pub(crate) mod ack_lab;
 pub(crate) mod hub;
 pub(crate) mod link;
 mod path;
@@ -335,6 +337,24 @@ async fn exchange(
     mut access: Access<'_>,
     snapshot: Option<&Snapshot>,
 ) -> Result<&'static str, Error> {
+    transfer(
+        key,
+        route,
+        &mut access,
+        snapshot,
+        #[cfg(feature = "demo-quic-fixture")]
+        None,
+    )
+    .await
+}
+
+async fn transfer(
+    key: Keypair,
+    route: &Route,
+    access: &mut Access<'_>,
+    snapshot: Option<&Snapshot>,
+    #[cfg(feature = "demo-quic-fixture")] mut lab: Option<&mut ack_lab::Audit>,
+) -> Result<&'static str, Error> {
     if key.public().to_peer_id() != route.local_peer || route.serving != snapshot.is_some() {
         return Err("wrong local demo identity or role".into());
     }
@@ -414,6 +434,12 @@ async fn exchange(
                             request,
                             json.as_deref().ok_or("unexpected request")?,
                         )?;
+                        #[cfg(feature = "demo-quic-fixture")]
+                        if let (Some(audit), Reply::Snapshot { challenge, .. }) =
+                            (lab.as_deref_mut(), &response)
+                        {
+                            audit.sending(access, transport, *challenge)?;
+                        }
                         swarm
                             .behaviour_mut()
                             .rpc
@@ -436,6 +462,11 @@ async fn exchange(
                             if *id == request_id =>
                         {
                             let ack = verified_ack(access.reference()?, &json, challenge)?;
+                            #[cfg(feature = "demo-quic-fixture")]
+                            if let Some(audit) = lab.as_deref_mut() {
+                                audit.commit(access, transport, challenge, json.as_bytes())?;
+                                return Err(ack_lab::Withheld.into());
+                            }
                             #[cfg(test)]
                             if route.disconnect_before_ack {
                                 return Err("test disconnect after verifying snapshot".into());

@@ -467,6 +467,25 @@ rust demo-quic-relay auto <publisher-pin> <client-pin>
 - For direct only, omit both `--allow-relay` flags, the relay process and the `relay` field. Use `loopback` instead of `auto` on all participants to keep traffic local. The native session does not repeat a spent grant. For an explicit restart/replay check use the Node.js driver.
 - This is an opt-in CLI session. It does not expose a background service, register trusted publishers, select arbitrary peers or modify the Desktop host configuration.
 
+### Lost acknowledgement on two local relays
+
+Build with `cargo build --locked --bin rust --features demo-quic-fixture` on Windows or Linux and run `rust demo-quic-ack-check loopback` from the build directory. This one-process test runs two endpoints and two independent Circuit Relay v2 services on loopback. It accepts no address, input file or real node profile. It does not call STUN.
+
+1. Both relay identities and their separate local UDP endpoints are selected before the first exchange. The normal signed read encounters a silent direct endpoint and uses relay A. The client verifies the ciphertext and publishes it together with the original challenge and the grant fingerprint in one private file.
+2. Only after publication, the exercise withholds the ACK and drops relay A. The original sender must finish without confirmation. Each endpoint must have exactly one matching claim marker.
+3. The exercise reopens the endpoint identities and establishes a new authenticated circuit through B. A dedicated receipt protocol limits each message to 512 bytes. The client reopens and checks the committed bytes. The sender accepts only its pending challenge, signed grant fingerprint and snapshot digest. The client requires a matching response on the same connection. No second read or new grant is issued.
+
+Success requires exit 0 and the following milestones in order.
+
+```text
+RELAY_A COMMITTED_ACK_WITHHELD
+RELAY_A STOPPED_UNCONFIRMED
+RELAY_B RECEIPT_CONFIRMED sent=1 processed=1 duplicates=0
+CLEAN
+```
+
+The counters cover snapshot offers, completed client publications and additional verified snapshots in this run. Both circuits reserve sequentially. The sender retains the pending challenge and both endpoints keep their verified authorization in memory. This test establishes neither recovery across a full process restart nor delivery over independent WAN routes. Normal signed sessions still stop on interruption after a data request. The Desktop installer excludes this fixture.
+
 ### Signed QUIC fallback
 
 On Windows or Linux, version 2 can opt into one pinned Circuit Relay v2 path. The default stays direct. The manual pin protocol does not support this option. Use a separate approved relay process. All three applications need the same revision. The relay uses `demo-quic`. For the two synthetic endpoints use `demo-quic-fixture`.
