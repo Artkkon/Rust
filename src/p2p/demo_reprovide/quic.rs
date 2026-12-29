@@ -7,7 +7,7 @@ mod path;
 pub(crate) mod session;
 use super::grant::{self, Grant, Policy};
 use super::{
-    identity_backup, literal_peer, node_state_directory, Error, NodeIdentity, Reference,
+    identity_backup, literal_peer, node_state_directory, stun, Error, NodeIdentity, Reference,
     SealedWorkload, Snapshot, MAX_FILE,
 };
 use futures::StreamExt;
@@ -77,7 +77,7 @@ impl Route {
         if port < 1024
             || port.to_string() != args[0]
             || host == client
-            || !(bind.is_private() || bind == Ipv4Addr::LOCALHOST)
+            || !(stun::wan_bind(bind) || bind == Ipv4Addr::LOCALHOST)
             || remote.to_string() != args[1]
             || remote.pop() != Some(Protocol::P2p(remote_peer))
         {
@@ -90,11 +90,9 @@ impl Route {
         match remote.iter().collect::<Vec<_>>().as_slice() {
             [Protocol::Ip4(ip), Protocol::Udp(p), Protocol::QuicV1]
                 if *p >= 1024
-                    && ip.octets()[0] != 0
-                    && ip.octets()[0] < 224
-                    && !ip.is_link_local()
                     && ((bind == Ipv4Addr::LOCALHOST && *ip == bind)
-                        || (bind.is_private() && !ip.is_loopback()))
+                        || (bind.is_private() && ip.is_private())
+                        || (stun::wan_bind(bind) && stun::wan_target(*ip)))
                     && remote != listen => {}
             _ => return Err(USAGE),
         }
@@ -658,6 +656,29 @@ mod tests {
             let mut bad = wan.clone();
             bad[1] = bad[1].replace("203.0.113.1", ip);
             assert!(Route::parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_bind_does_not_expand_lan_or_peer_and_relay_pins() {
+        let host = Keypair::generate_ed25519().public().to_peer_id();
+        let other = Keypair::generate_ed25519().public().to_peer_id();
+        let mut cli = args(host, other, false, 14000, 14001);
+        let remote = |ip: &str| format!("/ip4/{ip}/udp/14000/quic-v1/p2p/{host}");
+        for shared in ["100.64.0.0", "100.85.2.1", "100.127.255.255"] {
+            cli[4] = shared.into();
+            cli[1] = remote("203.0.113.1");
+            assert!(Route::parse(&cli).is_ok());
+            assert!(path::Pin::parse(&cli[1], false).is_ok());
+            for ip in [shared, "127.0.0.1", "10.0.0.1"] {
+                cli[1] = remote(ip);
+                assert!(Route::parse(&cli).is_err());
+                assert!(path::Pin::parse(&cli[1], false).is_err());
+            }
+            cli[4] = "10.0.0.2".into();
+            assert!(Route::parse(&cli).is_ok());
+            cli[1] = remote(shared);
+            assert!(Route::parse(&cli).is_err());
         }
     }
 

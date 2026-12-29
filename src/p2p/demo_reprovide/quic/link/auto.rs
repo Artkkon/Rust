@@ -463,6 +463,13 @@ mod tests {
     async fn auto_falls_back_on_busy_lan_returns_to_lan_and_honours_both_revocations() {
         let a = Keypair::generate_ed25519();
         let b = Keypair::generate_ed25519();
+        // A initiates QUIC so that the silent old port can witness its dial.
+        let (a, b) = if a.public().to_peer_id() > b.public().to_peer_id() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let old = Candidate::reserve(0, true).await.unwrap();
         let al = Candidate::reserve(0, true).await.unwrap();
         let bl = Candidate::reserve(0, true).await.unwrap();
         let aw = Candidate::reserve(0, true).await.unwrap();
@@ -490,6 +497,18 @@ mod tests {
             )
         };
         let (la, va) = make("lan-a", &b, &bl);
+        let stale = Pin {
+            peer: la.peer,
+            addr: quic_addr(old.public),
+        }
+        .full()
+        .to_string();
+        std::fs::write(&la.path, &stale).unwrap();
+        let replace = |name: &str, value: &str| {
+            let tmp = dir.path().join("next");
+            std::fs::write(&tmp, value).unwrap();
+            std::fs::rename(tmp, dir.path().join(name)).unwrap();
+        };
         let (lb, vb) = make("lan-b", &a, &al);
         let (wa, _) = make("wan-a", &b, &bw);
         let (wb, _) = make("wan-b", &a, &aw);
@@ -517,7 +536,18 @@ mod tests {
             // stay live, even as the preferred path retries.
             assert_eq!(ar.recv().await, Some("verified_wan"));
             assert_eq!(br.recv().await, Some("verified_wan"));
-            drop((al, bl));
+            drop(al);
+            // The old LAN endpoint is silent. A new approval for the
+            // same peer at a different port must leave WAN live until
+            // both nodes actually exchange a heartbeat over LAN.
+            let mut datagram = [0; 2048];
+            old.socket.recv_from(&mut datagram).await.unwrap();
+            replace("lan-a", &va);
+            for _ in 0..2 {
+                assert_eq!(ar.recv().await, Some("verified_wan"));
+                assert_eq!(br.recv().await, Some("verified_wan"));
+            }
+            drop(bl);
             tokio::join!(
                 expect(&mut ar, "verified_lan"),
                 expect(&mut br, "verified_lan")
@@ -534,6 +564,12 @@ mod tests {
                 expect(&mut ar, "verified_lan"),
                 expect(&mut br, "verified_lan")
             );
+            // A new WAN address must not interrupt a working LAN.
+            replace("wan-a", &stale);
+            for _ in 0..2 {
+                assert_eq!(ar.recv().await, Some("verified_lan"));
+                assert_eq!(br.recv().await, Some("verified_lan"));
+            }
             // Cancelling the unused standby must not restart the LAN.
             for f in ["wan-a", "wan-b"] {
                 std::fs::remove_file(dir.path().join(f)).unwrap();
@@ -561,7 +597,7 @@ mod tests {
         tokio::select! {
             _ = TEST_STATUS.scope(at, left.run(&a)) => panic!("left stopped"),
             _ = TEST_STATUS.scope(bt, right.run(&b)) => panic!("right stopped"),
-            result = timeout(Duration::from_secs(85), check) => result.expect("local selection deadline"),
+            result = timeout(Duration::from_secs(110), check) => result.expect("local selection deadline"),
         }
     }
 }

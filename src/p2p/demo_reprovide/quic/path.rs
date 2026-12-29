@@ -39,7 +39,7 @@ impl Pin {
             if local {
                 ip == Ipv4Addr::LOCALHOST
             } else {
-                !ip.is_loopback() && !ip.is_private()
+                super::stun::wan_target(ip)
             }
         })
     }

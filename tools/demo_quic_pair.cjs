@@ -20,10 +20,21 @@ const publisher = role === 'publisher'
 const isKey = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) && !/^0+$/.test(value)
 const isPeer = value => typeof value === 'string' && /^12D3KooW[1-9A-HJ-NP-Za-km-z]{44}$/.test(value)
 const privateIP = ip => isIPv4(ip) && /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip)
-if (!exe || !path.isAbsolute(exe) || !isKey(workload) ||
+const sharedIP = ip => isIPv4(ip) && /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)
+function allowedBind(ip, scope) {
+  if (scope === 'loopback') return ip === '127.0.0.1'
+  return privateIP(ip) || (scope === 'wan' && sharedIP(ip))
+}
+function allowedPeer(ip, scope) {
+  if (scope !== 'wan') return allowedBind(ip, scope)
+  return isIPv4(ip) && !privateIP(ip) && !sharedIP(ip) &&
+    !/^(0\.|127\.|169\.254\.)/.test(ip) && Number(ip.split('.')[0]) < 224
+}
+
+if (require.main === module && (!exe || !path.isAbsolute(exe) || !isKey(workload) ||
     !['lan', 'wan', 'loopback'].includes(mode) ||
-    !(mode === 'loopback' ? bind === '127.0.0.1' : privateIP(bind) || (mode === 'wan' && bind === 'auto')) ||
-    !(publisher ? args.length === 6 && isPeer(client) : role === 'client' && args.length === 5)) {
+    !(allowedBind(bind, mode) || (mode === 'wan' && bind === 'auto')) ||
+    !(publisher ? args.length === 6 && isPeer(client) : role === 'client' && args.length === 5))) {
   console.error('Usage: node demo_quic_pair.cjs <absolute-exe> <bind-ip|auto-for-wan> lan|wan|loopback <workload-hex> client|publisher [client-peer] [--check-replay|--allow-relay]')
   process.exit(2)
 }
@@ -59,7 +70,8 @@ async function main() {
       const line = await stream[Symbol.asyncIterator]().next()
       const fields = line.value?.split(' ')
       if (!fields || fields.length !== 5 || fields[0] !== 'CANDIDATE' ||
-          !privateIP(fields[1]) || (requested !== 'auto' && fields[1] !== requested)) {
+          !allowedBind(fields[1], mode) || !allowedPeer(fields[3], mode) ||
+          (requested !== 'auto' && fields[1] !== requested)) {
         throw Error('no WAN candidate')
       }
       bind = fields[1]
@@ -105,7 +117,7 @@ async function main() {
     const other = JSON.parse(line.value)
     const addr = /^\/ip4\/([0-9.]+)\/udp\/([0-9]{1,5})\/quic-v1$/.exec(other.address)
     if (!addr || !isIPv4(addr[1]) || endpoint(addr[1], Number(addr[2])) !== other.address ||
-        (mode === 'loopback' && addr[1] !== bind) || (mode === 'lan' && !privateIP(addr[1])) ||
+        !allowedPeer(addr[1], mode) ||
         !isPeer(other.peer) || other.peer === peer ||
         (publisher ? other.role !== 'client' || other.peer !== client :
                      other.role !== 'publisher' || !isKey(other.issuer))) throw Error('unexpected pairing')
@@ -133,10 +145,14 @@ async function main() {
     if (other.startAtMs !== undefined) {
       const ms = other.startAtMs - Date.now()
       if (!Number.isSafeInteger(other.startAtMs) || ms < 0 || ms > 30000) {
+        console.log('RENDEZVOUS_WINDOW_REJECTED')
         throw Error('invalid rendezvous window')
       }
       await delay(ms)
-      if (Date.now() - other.startAtMs > 1500) throw Error('missed rendezvous')
+      if (Date.now() - other.startAtMs > 1500) {
+        console.log('RENDEZVOUS_WINDOW_MISSED')
+        throw Error('missed rendezvous')
+      }
     }
     if (reservation) {
       reservation.stdin.end('R')
@@ -178,6 +194,7 @@ async function main() {
       if (err.includes('invalid demo publisher signature or scope')) console.log('ISSUER_OR_SCOPE_REJECTED')
       return {rc, authenticated, verified, success, used}
     }
+    console.log('PAIR_APPROVED')
     const first = await run()
     console.log('DH_EXIT', first.rc)
     if (first.rc !== 0 || !first.authenticated || !first.success || (!publisher && !first.verified)) return 1
@@ -208,7 +225,11 @@ async function main() {
   }
 }
 
-main().then(code => process.exit(code)).catch(() => {
-  console.error('Demo pairing failed')
-  process.exit(1)
-})
+if (require.main === module) {
+  main().then(code => process.exit(code)).catch(() => {
+    console.error('Demo pairing failed')
+    process.exit(1)
+  })
+} else {
+  module.exports = { allowedBind, allowedPeer }
+}

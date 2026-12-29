@@ -6,8 +6,28 @@ const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { randomBytes } = require('node:crypto')
+const { allowedBind, allowedPeer } = require('./demo_quic_pair.cjs')
 const exe = path.resolve(process.env.DH_TEST_BIN || path.join(__dirname, '..', 'target',
   'debug', process.platform === 'win32' ? 'rust.exe' : 'rust'))
+
+test('shared IPv4 is only a local WAN binding', () => {
+  for (const n of [63, 64, 69, 70, 99, 100, 119, 120, 127, 128]) {
+    const ip = '100.' + n + '.255.255'
+    const shared = n >= 64 && n < 128
+    assert.equal(allowedBind(ip, 'wan'), shared)
+    assert.equal(allowedPeer(ip, 'wan'), !shared)
+    assert.equal(allowedBind(ip, 'lan'), false)
+    assert.equal(allowedPeer(ip, 'lan'), false)
+  }
+  for (const ip of ['0.0.0.0', '127.0.0.1', '169.254.1.1', '224.1.2.3', '100.064.1.2']) {
+    assert.equal(allowedBind(ip, 'wan'), false)
+    assert.equal(allowedPeer(ip, 'wan'), false)
+  }
+  assert.equal(allowedBind('172.31.0.1', 'wan'), true)
+  assert.equal(allowedBind('172.32.0.1', 'wan'), false)
+  assert.equal(allowedPeer('10.0.0.1', 'wan'), false)
+  assert.equal(allowedPeer('10.0.0.1', 'lan'), true)
+})
 
 async function pair({ invalidTime = false, circuit = false, wrongIssuer = false, directFirst = false, native = false, unsolicited = false } = {}) {
   let relay, relayResult, sink
@@ -70,7 +90,8 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         return events
       })()
     }
-    const startAtMs = Date.now() + (invalidTime ? -100 : 400)
+    // Leave headroom for scheduling the two children on busy CI hosts.
+    const startAtMs = Date.now() + (invalidTime ? -100 : 1000)
     await Promise.all([[client, host], [host, client]].map(async ([local, other]) => {
       const approved = { ...other.record, startAtMs }
       if (wrongIssuer && local === client) {
@@ -88,6 +109,7 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
       assert.equal(await local.result, invalidTime || wrongIssuer || unsolicited ? 1 : 0, events.join(' / '))
       assert.ok(events.includes('CLEAN'))
       if (invalidTime || unsolicited) {
+        if (invalidTime) assert.ok(events.includes('RENDEZVOUS_WINDOW_REJECTED'))
         assert.ok(!events.some(line => line.includes('READY') || line.startsWith('DH_EXIT')))
       } else if (wrongIssuer) {
         // A setup failure is never proof of issuer rejection. Report only
@@ -95,7 +117,9 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         const passed = ['READY', 'DIRECT TIMEOUT', 'RELAY LINK VERIFIED',
           'RELAY RESERVED', 'RELAY AUTHENTICATED'].filter(stage =>
           events.includes('[DEMO QUIC] ' + stage))
-        const trace = [local === client ? 'client' : 'publisher', ...passed,
+        const stages = ['RENDEZVOUS_WINDOW_REJECTED', 'RENDEZVOUS_WINDOW_MISSED',
+          'PAIR_APPROVED'].filter(name => events.includes(name))
+        const trace = [local === client ? 'client' : 'publisher', ...stages, ...passed,
           events.includes('DH_EXIT 1') ? 'DH failed' : 'driver ended'].join(' / ')
         assert.ok(events.includes('[DEMO QUIC] RELAY AUTHENTICATED'), trace)
         if (local === client) assert.ok(events.includes('ISSUER_OR_SCOPE_REJECTED'), trace)
