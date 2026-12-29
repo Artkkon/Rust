@@ -117,7 +117,7 @@ impl HostOfferStore {
             _process_lock: process_lock,
         };
         if changed {
-            store.persist()?;
+            store.persist_state(&store.state, first_run)?;
         }
         Ok(store)
     }
@@ -202,21 +202,59 @@ impl HostOfferStore {
     }
 
     fn commit(&mut self, next: PersistedState) -> Result<(), String> {
-        self.persist_state(&next)?;
+        self.persist_state(&next, false)?;
         self.state = next;
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), String> {
-        self.persist_state(&self.state)
-    }
-
-    fn persist_state(&self, state: &PersistedState) -> Result<(), String> {
+    fn persist_state(&self, state: &PersistedState, first_run: bool) -> Result<(), String> {
         let encoded = serde_json::to_vec(state)
             .map_err(|error| format!("cannot serialize host offer store: {error}"))?;
         if encoded.len() as u64 > MAX_STORE_BYTES {
             return Err("host offer store would exceed the maximum supported size".to_string());
         }
+        #[cfg(windows)]
+        return self.persist_private(&encoded, first_run).map_err(str::to_string);
+        #[cfg(not(windows))]
+        {
+            let _ = first_run;
+            self.persist_local(&encoded)
+        }
+    }
+
+    #[cfg(windows)]
+    fn persist_private(&self, encoded: &[u8], first_run: bool) -> Result<(), &'static str> {
+        use crate::owner_file_windows as windows;
+        use rand::RngCore;
+
+        // A temporary file made with the process default ACL may be
+        // unreadable on a later launch. Give each new version the same
+        // explicit user protection as the node directory at creation.
+        let target = self.state_dir.join("host-offers.json");
+        let guard = crate::owner_file_access::check_private_parent(&target)?;
+        let mut random = [0; 16];
+        rand::rngs::OsRng.try_fill_bytes(&mut random)
+            .map_err(|_| "cannot generate temporary host offer name")?;
+        let temp = format!("host-offers.{}.tmp", hex::encode(random));
+        let mut file = windows::create_private_at(guard.parent(), std::ffi::OsStr::new(&temp))?;
+        let result = (|| {
+            crate::private_file_windows::verify_private_handle(&file)?;
+            file.write_all(encoded).and_then(|_| file.sync_all())
+                .map_err(|_| "cannot flush temporary host offer store")?;
+            if first_run {
+                windows::rename_new(&file, guard.parent(), guard.leaf())
+            } else {
+                windows::replace_host_offers(&file, &guard)
+            }
+        })();
+        if result.is_err() {
+            windows::discard_temporary(&file);
+        }
+        result
+    }
+
+    #[cfg(not(windows))]
+    fn persist_local(&self, encoded: &[u8]) -> Result<(), String> {
         let target = self.state_dir.join("host-offers.json");
         let temporary = self.state_dir.join(format!("host-offers.{}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
@@ -224,7 +262,7 @@ impl HostOfferStore {
         set_private_file_options(&mut options);
         let mut file = options.open(&temporary)
             .map_err(|error| format!("cannot create temporary host offer store: {error}"))?;
-        let write_result = file.write_all(&encoded).and_then(|_| file.sync_all());
+        let write_result = file.write_all(encoded).and_then(|_| file.sync_all());
         if let Err(error) = write_result {
             let _ = fs::remove_file(&temporary);
             return Err(format!("cannot flush temporary host offer store: {error}"));
@@ -360,6 +398,47 @@ mod tests {
             let store = HostOfferStore::open(dir.clone()).unwrap();
             assert_eq!(store.local_offer().offer_version, first_version);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_replacement_is_private_and_failed_writes_preserve_the_previous_version() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path();
+        let path = dir.join("host-offers.json");
+        for version in 1..=4 {
+            let mut store = HostOfferStore::open(dir.to_owned()).unwrap();
+            assert_eq!(store.local_offer().offer_version, version);
+            let before = fs::read(&path).unwrap();
+            let held = OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+            crate::private_file_windows::verify_private_handle(&held).unwrap();
+            assert!(store.renew_local_offer(unix_now()).is_err());
+            assert_eq!(store.local_offer().offer_version, version);
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(store.renew_local_offer(unix_now()).unwrap().offer_version, version + 1);
+            drop(store);
+            crate::owner_file_access::open_regular(&path, true).unwrap();
+            assert!(!fs::read_dir(dir).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|s| s == "tmp")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_catalogue_is_never_reinitialized() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = crate::owner_file_access::private_test_dir();
+        let dir = fixture.path();
+        let path = dir.join("host-offers.json");
+        drop(HostOfferStore::open(dir.to_owned()).unwrap());
+        let before = fs::read(&path).unwrap();
+        let held = OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let error = HostOfferStore::open(dir.to_owned()).err().unwrap();
+        assert!(error.contains("cannot open host offer store"));
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(HostOfferStore::open(dir.to_owned()).unwrap().local_offer().offer_version, 1);
     }
 
     #[test]

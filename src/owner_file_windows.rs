@@ -301,6 +301,19 @@ unsafe extern "system" {
 /// Publish exactly the already-open file at a single leaf relative to the
 /// checked parent handle. The caller retains the whole ancestor chain.
 pub(super) fn rename_new(file: &File, parent: &File, leaf: &OsStr) -> Result<(), &'static str> {
+    rename_relative(file, parent, leaf, false)
+}
+
+// Replacement is reserved for the mutable catalogue. Key and envelope
+// publication always goes through rename_new and cannot overwrite a file.
+pub(super) fn replace_host_offers(file: &File, guard: &LockedPath) -> Result<(), &'static str> {
+    if guard.leaf() != OsStr::new("host-offers.json") {
+        return Err("unexpected host offer destination");
+    }
+    rename_relative(file, guard.parent(), guard.leaf(), true)
+}
+
+fn rename_relative(file: &File, parent: &File, leaf: &OsStr, replace: bool) -> Result<(), &'static str> {
     check_component(leaf)?;
     let name: Vec<u16> = leaf.encode_wide().collect();
     if name.len() > 255 {
@@ -313,9 +326,9 @@ pub(super) fn rename_new(file: &File, parent: &File, leaf: &OsStr) -> Result<(),
     let info = buffer.as_mut_ptr().cast::<RenameInfo>();
     // SAFETY: the aligned zero-filled buffer contains the fixed header and
     // sufficient trailing storage for the UTF-16 name, including its NUL.
-    // ReplaceIfExists is FALSE and RootDirectory is the checked parent.
+    // ReplaceIfExists occupies the low byte. RootDirectory is the checked parent.
     unsafe {
-        (*info).flags = 0;
+        (*info).flags = u32::from(replace);
         (*info).root_directory = parent.as_raw_handle().cast();
         (*info).name_length = (name.len() * 2) as u32;
         core::ptr::copy_nonoverlapping(name.as_ptr(),
@@ -327,7 +340,8 @@ pub(super) fn rename_new(file: &File, parent: &File, leaf: &OsStr) -> Result<(),
     let mut status = IoStatusBlock { status_or_pointer: 0, information: 0 };
     if unsafe { NtSetInformationFile(file.as_raw_handle().cast(), &mut status,
         buffer.as_mut_ptr().cast(), bytes as u32, 10) } != 0 {
-        return Err("cannot publish private Windows file without replacement");
+        return Err(if replace { "cannot replace host offer store" }
+            else { "cannot publish private Windows file without replacement" });
     }
     Ok(())
 }
