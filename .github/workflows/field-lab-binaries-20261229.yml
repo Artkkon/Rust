@@ -1,7 +1,7 @@
 name: DH field lab binaries (pinned revision)
 on:
   push:
-    branches: [test/gpt-field-binaries-20261229]
+    branches: [test/gpt-field-binaries-077e013]
 permissions:
   contents: read
 jobs:
@@ -17,14 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 5830fc3912694808a2dbb990ee1171b45546dcc8
+          ref: 077e0136642a3c1e742770c6b53ccb1950287338
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Verify pinned DH source
         shell: pwsh
         run: |
           $actual = git rev-parse HEAD
-          if ($actual -ne "5830fc3912694808a2dbb990ee1171b45546dcc8") { throw "source SHA mismatch" }
+          if ($actual -ne "077e0136642a3c1e742770c6b53ccb1950287338") { throw "source SHA mismatch" }
       - name: Build lab-only QUIC fixture
         run: cargo build --locked --bin rust --features demo-quic-fixture
       - name: Prepare portable test binary and hash manifest
@@ -34,11 +34,11 @@ jobs:
           $name = if ($IsWindows) { "rust.exe" } else { "rust" }
           Copy-Item (Join-Path target/debug $name) field-lab/
           Copy-Item tools/demo_quic_pair.cjs field-lab/
-          "5830fc3912694808a2dbb990ee1171b45546dcc8" | Set-Content field-lab/SOURCE_SHA.txt -Encoding utf8NoBOM
+          "077e0136642a3c1e742770c6b53ccb1950287338" | Set-Content field-lab/SOURCE_SHA.txt -Encoding utf8NoBOM
           (Get-FileHash (Join-Path field-lab $name) -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content field-lab/BINARY_SHA256.txt -Encoding utf8NoBOM
       - uses: actions/upload-artifact@v7
         with:
-          name: DH-field-lab-5830fc3-${{ matrix.os }}
+          name: DH-field-lab-077e013-${{ matrix.os }}
           path: field-lab/
           if-no-files-found: error
           retention-days: 7
