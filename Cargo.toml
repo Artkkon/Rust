@@ -57,6 +57,7 @@ libp2p = { version = "=0.57.1", features = [
     "ed25519"
 ] }
 rpassword = "7"
+socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

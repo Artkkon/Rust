@@ -62,6 +62,7 @@ mod node_shutdown;
 mod manifest;
 mod manifest_cli;
 mod local_consent;
+mod node_startup;
 mod p2p;
 mod placement;
 mod replica_scheduler;
@@ -232,8 +233,16 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
             }
         };
     }
-    run_node()?;
-    Ok(ExitCode::SUCCESS)
+    match run_node() {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) => match error.downcast_ref::<p2p::StartupError>() {
+            Some(failure) => {
+                eprintln!("{failure}");
+                Ok(ExitCode::from(failure.code))
+            }
+            None => Err(error),
+        },
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -462,7 +471,9 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             _ => {}
         }
-        let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(9000);
+        let port = args.get(2).map(|p| p.parse::<u16>()).transpose()
+            .map_err(|_| node_startup::PORT_ERROR)?.unwrap_or(9000);
+        let ws_port = node_startup::ws_port(port)?;
         let bootstrap = args.get(3).cloned();
         let action = match args.get(4).map(|s| s.as_str()) {
             Some("host-relay") => p2p::NodeAction::HostViaRelay,
@@ -470,7 +481,7 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             #[cfg(any(windows, target_os = "linux"))]
             Some("demo-deploy") if args.len() == 7 && args[5] == "--save-recovery-pin" => {
                 let path = std::path::PathBuf::from(&args[6]);
-                if !path.is_absolute() || args[2].parse::<u16>().ok().filter(|n| (1..=64535).contains(n)).is_none() {
+                if !path.is_absolute() {
                     return Err(p2p::demo_reprovide::USAGE.into());
                 }
                 p2p::NodeAction::DemoDeploySavingPin(path)
@@ -485,6 +496,7 @@ async fn run_node() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 return Err(std::io::Error::other(format!("unknown P2P action: {action}")).into());
             }
         };
+        p2p::listeners::check_ports(port, ws_port)?;
         // Install handlers before loading state or starting listeners.
         let shutdown = node_shutdown::Signals::install()?;
         let legacy_key_file = format!("node_{}.key", port);

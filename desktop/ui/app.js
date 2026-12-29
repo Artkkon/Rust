@@ -19,8 +19,6 @@ function configureAccess(enabled, message) {
     setText("policy-status", "Публикация отключена.");
     setText("node-logs", "Чтение рабочего журнала отключено.");
   } else {
-    setText("node-port", $("port").value);
-    setText("node-note", "Для запуска требуется исполняемый файл узла DecentralHost.");
     setText("policy-status", "Подтверждения узла пока нет.");
   }
 }
@@ -99,6 +97,35 @@ function renderWan(data) {
   setText("wan-status", active ? links.get(data.wan_status) ?? "Нет данных" : "—");
 }
 
+function selectedPort() {
+  const value = $("port").value;
+  const port = Number(value);
+  return /^\d+$/.test(value) && port > 0 && port <= 64535 ? port : null;
+}
+
+function renderNodePorts(data) {
+  const running = data.node_running === true;
+  $("port").disabled = running;
+  const last = Number.isInteger(data.node_port) && data.node_port >= 1 && data.node_port <= 64535
+    ? data.node_port : null;
+  const port = running ? last : selectedPort();
+  setText("node-port", port ?? "—");
+  const hint = "Смена порта выберет другой профиль с отдельными ключами и данными.";
+  if (!running && data.node_issue && last) {
+    const reasons = new Map([
+      ["offers", "Не удалось открыть хранилище предложений хоста. Проверьте права доступа и журнал. Сохраните файлы профиля."],
+      ["tcp", "Порт P2P " + last + " недоступен. Проверьте, свободен ли он."],
+      ["ws", "Порт WebSocket " + (last + 1000) + " недоступен. Проверьте, свободен ли он."]
+    ]);
+    const reason = reasons.get(data.node_issue) ?? "Подробности в журнале узла.";
+    setText("node-note", "Узел на порту " + last + " завершил работу. " + reason + " " + hint);
+    return;
+  }
+  const note = port ? "Порт WebSocket " + (port + 1000) + "." :
+    (running ? "Порт узла неизвестен." : "Укажите порт P2P от 1 до 64535.");
+  setText("node-note", running ? note : note + " " + hint);
+}
+
 function render(data) {
   if (data.preview !== false || preview.isOpen()) return preview.open(data);
   if (!controlsEnabled) configureAccess(true, "");
@@ -111,6 +138,7 @@ function render(data) {
   if (!controlsEnabled) return;
   setText("process-status", data.node_running ? "Работает" : "Остановлен");
   setText("process-pid", data.node_pid ?? "—");
+  renderNodePorts(data);
   renderWan(data);
   const state = $("node-state");
   state.textContent = data.node_running ? "● Работает" : "● Остановлен";
@@ -267,9 +295,10 @@ async function toggleNode() {
       await invoke("stop_node");
       showToast("Команда остановки узла выполнена.");
     } else {
-      const port = Number($("port").value);
+      const port = selectedPort();
+      if (!port) return showToast("Укажите порт P2P от 1 до 64535.");
       const pid = await invoke("start_node", { port });
-      showToast("Узел запущен. PID: " + pid);
+      showToast("Запущен процесс узла с PID " + pid + ".");
     }
     await refresh();
   } catch (error) { showToast("Не удалось выполнить действие: " + error); }
@@ -296,6 +325,9 @@ async function loadLogs() {
   catch (error) { setText("node-logs", "Ошибка чтения журнала: " + error); }
 }
 
+$("port").addEventListener("input", () => {
+  if (controlsEnabled && !$("port").disabled) renderNodePorts({});
+});
 $("node-toggle").addEventListener("click", toggleNode);
 $("save-policy").addEventListener("click", updateHostOffer);
 $("refresh").addEventListener("click", () => refresh(true));

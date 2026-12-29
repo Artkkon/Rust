@@ -385,8 +385,8 @@ const messages = {
     "P2P port"
   ],
   "binary": [
-    "Бинарный файл узла: переменная окружения DECENTRALHOST_NODE_BIN или decentralhost рядом с Desktop-приложением.",
-    "The node executable can be specified with DECENTRALHOST_NODE_BIN."
+    "При запуске Desktop ищет ядро в ресурсах приложения. Для другого файла задайте абсолютный путь в DECENTRALHOST_NODE_BIN.",
+    "Desktop looks for the node in its bundled resources. To use another executable, set DECENTRALHOST_NODE_BIN to its absolute path."
   ],
   "service": [
     "Узел пока работает как дочерний процесс Desktop-приложения. Постоянная служба Windows / daemon Linux будет отдельным этапом.",

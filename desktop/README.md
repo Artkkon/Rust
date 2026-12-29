@@ -103,11 +103,23 @@ cd desktop/src-tauri
 cargo tauri dev
 ```
 
-The desktop backend reads real host CPU, memory, and disk telemetry. It starts the separate node executable using `DECENTRALHOST_NODE_BIN`, or looks for `decentralhost.exe` / `decentralhost` beside the desktop application and then in Tauri's bundled resources directory.
+The desktop backend reads host CPU, memory and disk telemetry. An explicit `DECENTRALHOST_NODE_BIN` must be an absolute path to a file. An invalid override stops startup. Otherwise Desktop first checks the nested `resources/decentralhost.exe` shipped in the Windows installer and then supports the older adjacent and flat resource layouts. It never searches the current directory or PATH.
+
+The normal P2P listener accepts ports 1–64535. Its WebSocket listener uses the same port plus 1000. The core checks both IPv4 bindings before opening a profile. Actual listener setup can still fail if another program binds in between. An invalid explicit CLI port stops startup before identity handling. Running instances report their own port. Changing the port selects a different identity and state directory.
+
+| Node exit | Desktop diagnosis | Next check |
+| --- | --- | --- |
+| 41 | Host offer store unavailable | Inspect the local node log, ownership, file access and concurrent writers. Preserve the existing profile and keys. |
+| 42 | P2P TCP port unavailable | Check that port on all local interfaces. |
+| 43 | WebSocket port unavailable | Check the P2P port plus 1000 on all local interfaces. |
+
+On Windows, new host offer files and subsequent versions receive an explicit private ACL at creation. Unreadable state still stops startup. Reinstalling the shell does not repair or reset an existing profile.
 
 ## Windows installer build
 
-The Windows CI job builds the core node in release mode, stages it as a bundled resource, builds the Tauri NSIS installer, and uploads the installer as the `DecentralHost-Desktop-Windows-x64` workflow artifact. The artifact is retained for 14 days.
+The Windows CI job builds the node using `cargo build --release --locked --bin rust --features demo-quic`, runs `scripts/prepare-windows-package.ps1`, tests the backend, builds the Tauri NSIS installer and uploads `DecentralHost-Desktop-Windows-x64` for 14 days.
+
+The installer includes the optional pinned QUIC heartbeat. Without explicit [link settings](../README.md#automatic-lan-and-wan-selection) this component stays off. TCP and WebSocket remain the hosting transports. The installer excludes `demo-quic-fixture`. The separate release workflow retains its default features.
 
 The installer contains both the desktop shell and the node executable. The build is currently unsigned; Windows SmartScreen may show an unknown-publisher warning until a code-signing certificate is configured.
 

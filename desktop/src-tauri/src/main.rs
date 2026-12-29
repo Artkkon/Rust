@@ -11,6 +11,9 @@ use std::thread;
 use sysinfo::Disks;
 
 mod hardware;
+mod node_launch;
+#[path = "../../../src/node_startup.rs"]
+mod node_startup;
 mod wan;
 #[cfg(feature = "preview")]
 #[path = "../../../src/privacy_profile.rs"]
@@ -23,7 +26,7 @@ mod limits;
 use tauri::{Manager, State};
 
 struct NodeProcess {
-    node: Mutex<Option<ManagedNode>>,
+    node: Mutex<NodeSlot>,
     events: Arc<Mutex<VecDeque<ControlEvent>>>,
 }
 
@@ -40,7 +43,26 @@ struct ControlEvent {
     peer_status: Option<String>,
 }
 
+#[derive(Default)]
+struct NodeSlot {
+    running: Option<ManagedNode>,
+    last_exit: Option<(u16, &'static str)>,
+}
+
+impl NodeSlot {
+    fn inspect(&mut self) -> Result<(), String> {
+        if let Some(node) = self.running.as_mut() {
+            if let Some(status) = node.child.try_wait().map_err(|e| e.to_string())? {
+                self.last_exit = Some((node.port, node_launch::exit_reason(status.code())));
+                self.running = None;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct ManagedNode {
+    port: u16,
     child: Child,
     control_stdin: ChildStdin,
     wan: Arc<Mutex<wan::WanState>>,
@@ -77,6 +99,8 @@ struct HostSnapshot {
     volumes: Vec<Volume>,
     node_running: bool,
     node_pid: Option<u32>,
+    node_port: Option<u16>,
+    node_issue: Option<&'static str>,
     wan_status: Option<&'static str>,
     cpu_model: Option<String>,
     cpu_usage: Option<f32>,
@@ -112,33 +136,14 @@ fn get_node_logs() -> Result<String, String> {
 }
 
 fn node_binary_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("DECENTRALHOST_NODE_BIN") {
-        return Ok(PathBuf::from(path));
-    }
-    let current = std::env::current_exe()
-        .map_err(|error| format!("Cannot locate desktop executable: {error}"))?;
-    let directory = current.parent().ok_or("Desktop executable has no parent directory")?;
-    #[cfg(target_os = "windows")]
-    let candidates = ["decentralhost.exe", "rust.exe"];
-    #[cfg(not(target_os = "windows"))]
-    let candidates = ["decentralhost", "rust"];
-    for name in candidates {
-        let candidate = directory.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    let resource_directory = app
-        .path()
-        .resource_dir()
-        .map_err(|error| format!("Cannot locate bundled resources: {error}"))?;
-    for name in candidates {
-        let candidate = resource_directory.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    Ok(directory.join(candidates[0]))
+    let current = std::env::current_exe().ok();
+    let resources = app.path().resource_dir().ok();
+    node_launch::resolve(
+        std::env::var_os("DECENTRALHOST_NODE_BIN").map(PathBuf::from),
+        resources.as_deref(),
+        current.as_deref().and_then(std::path::Path::parent),
+        std::path::Path::is_file,
+    )
 }
 
 #[tauri::command]
@@ -159,25 +164,13 @@ fn get_host_snapshot(
     volumes.sort_by_key(|volume| std::cmp::Reverse(volume.free_mib));
     let available_disk_mb = volumes.first().map_or(0, |volume| volume.free_mib);
 
-    let mut child = process.node.lock().map_err(|_| "Node process lock poisoned")?;
-    let mut node_pid = None;
-    let mut wan_status = None;
-    let exited = match child.as_mut() {
-        Some(running) => match running.child.try_wait() {
-            Ok(None) => {
-                node_pid = Some(running.child.id());
-                wan_status = running.wan.lock().ok()
-                    .and_then(|state| state.snapshot(std::time::Instant::now()));
-                false
-            }
-            Ok(Some(_)) => true,
-            Err(error) => return Err(format!("Cannot inspect node process: {error}")),
-        },
-        None => false,
-    };
-    if exited {
-        *child = None;
-    }
+    let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
+    slot.inspect()?;
+    let running = slot.running.as_ref();
+    let node_pid = running.map(|node| node.child.id());
+    let wan_status = running.and_then(|node| {
+        node.wan.lock().ok().and_then(|state| state.snapshot(std::time::Instant::now()))
+    });
 
     Ok(HostSnapshot {
         preview: cfg!(feature = "preview"),
@@ -189,6 +182,8 @@ fn get_host_snapshot(
         volumes,
         node_running: node_pid.is_some(),
         node_pid,
+        node_port: running.map(|node| node.port).or_else(|| slot.last_exit.map(|(port, _)| port)),
+        node_issue: slot.last_exit.map(|(_, reason)| reason),
         wan_status,
         cpu_model: readings.model,
         cpu_usage: readings.usage,
@@ -198,24 +193,17 @@ fn get_host_snapshot(
 
 #[tauri::command]
 fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>) -> Result<u32, String> {
-    if port == 0 {
-        return Err("Port must be between 1 and 65535".to_string());
-    }
     let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
-    if let Some(node) = slot.as_mut() {
-        if node.child.try_wait().map_err(|error| error.to_string())?.is_none() {
-            return Ok(node.child.id());
+    slot.inspect()?;
+    if let Some(node) = slot.running.as_ref() {
+        if node.port != port {
+            return Err("Узел уже запущен на другом порту.".into());
         }
-        *slot = None;
+        return Ok(node.child.id());
     }
 
     let executable = node_binary_path(&app)?;
-    if !executable.is_file() {
-        return Err(format!(
-            "Node binary not found at {}. Set DECENTRALHOST_NODE_BIN to its full path.",
-            executable.display()
-        ));
-    }
+    node_startup::ws_port(port).map_err(|_| "Порт P2P должен быть от 1 до 64535.")?;
     let log_path = node_log_path()?;
     let log_dir = log_path.parent().ok_or("Node log path has no parent directory")?;
     fs::create_dir_all(log_dir).map_err(|error| format!("Cannot create node log directory: {error}"))?;
@@ -283,7 +271,8 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
             }
         }
     });
-    *slot = Some(ManagedNode { child, control_stdin, wan });
+    slot.last_exit = None;
+    slot.running = Some(ManagedNode { port, child, control_stdin, wan });
     Ok(pid)
 }
 
@@ -325,11 +314,8 @@ fn send_node_control(
     });
     let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
     let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
-    let node = slot.as_mut().ok_or("Node is not running")?;
-    if node.child.try_wait().map_err(|error| error.to_string())?.is_some() {
-        *slot = None;
-        return Err("Node process has exited".to_string());
-    }
+    slot.inspect()?;
+    let node = slot.running.as_mut().ok_or("Node is not running")?;
     node.control_stdin.write_all(&encoded).map_err(|error| format!("Cannot write to node control pipe: {error}"))?;
     node.control_stdin.write_all(b"\n").map_err(|error| format!("Cannot delimit node control message: {error}"))?;
     node.control_stdin.flush().map_err(|error| format!("Cannot flush node control pipe: {error}"))?;
@@ -350,9 +336,12 @@ fn get_control_events(process: State<'_, NodeProcess>) -> Result<Vec<ControlEven
 #[tauri::command]
 fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
     let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
-    if let Some(mut node) = slot.take() {
+    slot.inspect()?;
+    if let Some(node) = slot.running.as_mut() {
         node.child.kill().map_err(|error| format!("Cannot stop node: {error}"))?;
         node.child.wait().map_err(|error| format!("Cannot reap node process: {error}"))?;
+        slot.running = None;
+        slot.last_exit = None;
     }
     Ok(())
 }
@@ -360,7 +349,7 @@ fn stop_node(process: State<'_, NodeProcess>) -> Result<(), String> {
 fn main() {
     let builder = tauri::Builder::default()
         .manage(Mutex::new(hardware::Monitor::default()))
-        .manage(NodeProcess { node: Mutex::new(None), events: Arc::new(Mutex::new(VecDeque::new())) });
+        .manage(NodeProcess { node: Mutex::new(NodeSlot::default()), events: Arc::new(Mutex::new(VecDeque::new())) });
 
     // Keep the command boundary in Rust even if the webview is modified.
     #[cfg(feature = "preview")]
@@ -385,7 +374,7 @@ fn main() {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<NodeProcess>();
             if let Ok(mut slot) = state.node.lock() {
-                if let Some(mut node) = slot.take() {
+                if let Some(mut node) = slot.running.take() {
                     let _ = node.child.kill();
                     let _ = node.child.wait();
                 }

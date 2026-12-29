@@ -552,6 +552,22 @@ async fn build_hosting_swarm(
     Ok(swarm)
 }
 
+pub(crate) mod listeners;
+
+#[derive(Debug)]
+pub(crate) struct StartupError {
+    pub code: u8,
+    detail: String,
+}
+
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for StartupError {}
+
 pub async fn run_p2p_node(
     signing_key: SigningKey,
     keypair: Keypair,
@@ -561,7 +577,7 @@ pub async fn run_p2p_node(
     mut shutdown: crate::node_shutdown::Signals,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local_peer_id = PeerId::from(keypair.public());
-    let ws_port = listen_port + 1000;
+    let ws_port = crate::node_startup::ws_port(listen_port)?;
     let (parsed_bootstrap, mut relay_reservation) = if action == NodeAction::HostViaRelay {
         let config = bootstrap_addr.as_deref().ok_or_else(|| {
             std::io::Error::other("host-relay requires pinned bootstrap address(es)")
@@ -572,7 +588,8 @@ pub async fn run_p2p_node(
         (bootstrap_addr.as_ref().map(|addr| addr.parse::<Multiaddr>()).transpose()?, None)
     };
 
-    let mut host_offer_store = HostOfferStore::open_for_node(&listen_port.to_string()).map_err(std::io::Error::other)?;
+    let mut host_offer_store = HostOfferStore::open_for_node(&listen_port.to_string())
+        .map_err(|detail| StartupError { code: crate::node_startup::OFFERS_UNAVAILABLE, detail })?;
     let demo_workload_key = if action.uses_demo_workload_key() {
         Some(DemoWorkloadKey::load_or_create().map_err(std::io::Error::other)?)
     } else {
@@ -604,10 +621,16 @@ pub async fn run_p2p_node(
     let mut swarm = build_hosting_swarm(keypair).await?;
 
     let tcp_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port).parse()?;
-    swarm.listen_on(tcp_addr)?;
+    swarm.listen_on(tcp_addr).map_err(|error| StartupError {
+        code: crate::node_startup::TCP_UNAVAILABLE,
+        detail: format!("Cannot listen on P2P TCP port {listen_port}: {error}"),
+    })?;
 
     let ws_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}/ws", ws_port).parse()?;
-    swarm.listen_on(ws_addr)?;
+    swarm.listen_on(ws_addr).map_err(|error| StartupError {
+        code: crate::node_startup::WS_UNAVAILABLE,
+        detail: format!("Cannot listen on WebSocket TCP port {ws_port}: {error}"),
+    })?;
 
     let mut bootstrap_retry = match &parsed_bootstrap {
         Some(addr) => BootstrapRetry::new(addr, local_peer_id, Instant::now())

@@ -75,6 +75,46 @@ test("ordinary app enables controls only after the snapshot", async () => {
   assert.deepEqual(calls, ["get_host_snapshot", "start_node", "get_host_snapshot"]);
 });
 
+test("host requires valid P2P and WS ports before starting a profile", async () => {
+  const { get, calls } = openConsole(false);
+  await new Promise(setImmediate);
+  assert.match(get("node-note").textContent, /10001.*профиль/);
+  for (const bad of ["", "0", "9001.1", "1e3", "64536", "65535"]) {
+    get("port").value = bad;
+    get("port").input();
+    await get("node-toggle").click();
+    assert.match(get("toast").textContent, /64535/);
+    assert.equal(get("node-port").textContent, "—");
+  }
+  assert.deepEqual(calls, ["get_host_snapshot"]);
+  get("port").value = "64535";
+  get("port").input();
+  assert.match(get("node-note").textContent, /65535/);
+  await get("node-toggle").click();
+  assert.ok(calls.includes("start_node"));
+});
+
+test("show active port and retain only known child exit reasons", async () => {
+  const data = { node_running: true, node_port: 9002 };
+  const { get, timers } = openConsole(false, false, undefined, "ru", data);
+  await new Promise(setImmediate);
+  assert.equal(get("port").disabled, true);
+  assert.equal(String(get("node-port").textContent), "9002");
+  assert.match(get("node-note").textContent, /10002/);
+  data.node_running = false;
+  for (const [reason, expected] of [["offers", /хранилище/], ["ws", /WebSocket 10002/],
+    ["tcp", /P2P 9002/], ["offers private-data", /журнале/]]) {
+    data.node_issue = reason;
+    await timers[0]();
+    assert.equal(get("port").disabled, false);
+    assert.match(get("node-note").textContent, expected);
+    assert.doesNotMatch(get("node-note").textContent, /private-data/);
+  }
+  data.node_issue = null;
+  await timers[0]();
+  assert.doesNotMatch(get("node-note").textContent, /завершил/);
+});
+
 test("preview switches roles and locales without host commands", async () => {
   const values = new Map();
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
