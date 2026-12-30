@@ -205,3 +205,113 @@ test('after relay A loses the ACK relay B confirms only the original receipt', a
     'RELAY_B RECEIPT_CONFIRMED sent=1 processed=1 duplicates=0', 'CLEAN'
   ])
 })
+
+// Four independent native processes. No shared temporary profile, relay
+// key or direct contact substitution. Never print pairing records on error.
+async function receiptPair(fault = '') {
+  const workload = randomBytes(32).toString('hex')
+  const live = []
+  async function start(args, prefix) {
+    const child = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], timeout: 70000 })
+    const code = new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', resolve)
+    })
+    live.push({ child, code })
+    const it = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+    // A fresh Linux profile prints a local creation diagnostic before PAIR_AB.
+    // Never log the private path or discard network events to find a later pin.
+    let first = (await it.next()).value
+    if (prefix === 'PAIR_AB ' && first?.startsWith('Создан ключ идентичности узла в ')) {
+      first = (await it.next()).value
+    }
+    assert.ok(first?.startsWith(prefix), 'missing receipt participant')
+    const events = []
+    const done = (async () => {
+      for await (const line of it) events.push(line)
+      return code
+    })()
+    return { child, record: first.slice(prefix.length), events, done }
+  }
+  async function endpoint(role, ...args) {
+    const p = await start(['demo-quic-session', 'loopback', workload, role, ...args, '--receipt-lab'], 'PAIR_AB ')
+    p.record = JSON.parse(p.record)
+    assert.equal(p.record.role, role)
+    assert.ok(p.record.address !== p.record.receiptAddress)
+    return p
+  }
+  function count(p, event) {
+    return p.events.filter(line => line === event).length
+  }
+  try {
+    const client = await endpoint('client')
+    const host = await endpoint('publisher', client.record.peer)
+    const hub = field => start(['demo-quic-relay', 'loopback',
+      ...[host, client].map(p => p.record[field] + '/p2p/' + p.record.peer)], 'RELAY ')
+    const a = await hub('address')
+    const b = await hub('receiptAddress')
+    assert.equal(new Set(live.map(p => p.child.pid)).size, 4)
+    if (fault === 'unavailable') {
+      b.child.kill()
+      await b.done
+    }
+    for (const [self, other] of [[host, client], [client, host]]) {
+      const pair = { ...other.record, relay: a.record, receiptRelay: b.record }
+      if (fault === 'same key') pair.receiptRelay = b.record.split('/p2p/')[0] + '/p2p/' + a.record.split('/p2p/')[1]
+      if (fault === 'same address') pair.receiptRelay = a.record.split('/p2p/')[0] + '/p2p/' + b.record.split('/p2p/')[1]
+      if (fault === 'endpoint key') pair.receiptRelay = b.record.split('/p2p/')[0] + '/p2p/' + client.record.peer
+      if (fault === 'unknown') pair.force = true
+      if (fault === 'missing') delete pair.receiptRelay
+      self.child.stdin.end(JSON.stringify(pair) + '\n')
+    }
+    const outcomes = await Promise.all([host.done, client.done])
+    assert.deepEqual(outcomes, fault ? [1, 1] : [0, 0])
+    for (const endpoint of [host, client]) {
+      assert.equal(count(endpoint, 'CLEAN'), 1)
+      assert.ok(!endpoint.events.some(line => /DIRECT|RELAY ACK RECEIVED/.test(line)))
+      if (fault) assert.ok(!endpoint.events.some(line => line.startsWith('RELAY_B RECEIPT_CONFIRMED')))
+    }
+    if (fault && fault !== 'unavailable') {
+      for (const endpoint of [host, client]) {
+        assert.equal(count(endpoint, 'PAIR_AB_APPROVED'), 0)
+        assert.ok(!endpoint.events.some(line => line.includes('RELAY')))
+      }
+      return
+    }
+    assert.equal(count(client, '[DEMO QUIC] SIGNED REFERENCE VERIFIED'), 1)
+    for (const relay of fault ? [a] : [a, b]) {
+      assert.equal(await relay.done, 0)
+      assert.equal(count(relay, 'RELAY LINK AUTHENTICATED'), 2)
+      for (const step of ['RELAY HOST RESERVED', 'RELAY CIRCUIT ACCEPTED', 'RELAY SESSION ENDED']) {
+        assert.equal(count(relay, step), 1)
+      }
+    }
+    const digests = []
+    for (const endpoint of [host, client]) {
+      const publishing = endpoint === host
+      const first = publishing ? 'STOPPED_UNCONFIRMED' : 'COMMITTED_ACK_WITHHELD'
+      const counts = publishing ? 'sent=1 processed=0' : 'sent=0 processed=1'
+      const records = endpoint.events.filter(line => /^RELAY_[AB] /.test(line))
+      const expected = ['RELAY_A ' + first]
+      if (!fault) expected.push('RELAY_B RECEIPT_CONFIRMED ' + counts + ' duplicates=0')
+      assert.equal(records.length, expected.length)
+      for (const [i, line] of records.entries()) {
+        const [stage, digest] = line.split(' SHA256 ')
+        assert.equal(stage, expected[i])
+        assert.ok(/^[0-9a-f]{64}$/.test(digest))
+        digests.push(digest)
+      }
+    }
+    assert.equal(digests.length, fault ? 2 : 4)
+    assert.equal(new Set(digests).size, 1)
+  } finally {
+    for (const { child } of live) if (child.exitCode === null && child.signalCode === null) child.kill()
+    await Promise.allSettled(live.map(p => p.code))
+  }
+}
+
+test('four-process receipt uses both approved circuits for one digest', () => receiptPair())
+test('four-process receipt fails before release on invalid dual approvals', async () => {
+  for (const fault of ['same key', 'same address', 'endpoint key', 'missing', 'unknown']) await receiptPair(fault)
+})
+test('four-process receipt without B stays unconfirmed despite a committed read', () => receiptPair('unavailable'))

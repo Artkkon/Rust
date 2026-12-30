@@ -391,6 +391,16 @@ async fn transfer(
             .with_max_concurrent_streams(2),
     );
     let mut swarm = path::build(&key, route, rpc, path::Channel::Snapshot)?;
+    #[cfg(feature = "demo-quic-fixture")]
+    let (connection, transport) = if lab.as_deref().is_some_and(|audit| audit.relay_only) {
+        if !signed {
+            return Err("relay exercise requires a signed grant".into());
+        }
+        (ack_lab::relay_only(&mut swarm, route).await?, "RELAY")
+    } else {
+        path::connect(&mut swarm, route).await?
+    };
+    #[cfg(not(feature = "demo-quic-fixture"))]
     let (connection, transport) = path::connect(&mut swarm, route).await?;
     println!("[DEMO QUIC] {transport} AUTHENTICATED");
     let mut stage = if !route.serving {
@@ -505,6 +515,10 @@ async fn transfer(
             SwarmEvent::ConnectionClosed { connection_id, .. }
                 if connection == connection_id && matches!(stage, Stage::AwaitingAck(_)) =>
             {
+                #[cfg(feature = "demo-quic-fixture")]
+                if let Some(audit) = lab.as_deref_mut() {
+                    audit.closed_before_ack = true;
+                }
                 return Err("direct QUIC disconnected before acknowledgment".into());
             }
             SwarmEvent::Behaviour(EndpointEvent::Relay(_)) => {}

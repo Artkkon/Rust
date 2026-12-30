@@ -100,6 +100,15 @@ async fn receipt_after_process_exit_cannot_release_or_confirm_twice() -> Result<
     if std::env::var_os(CHILD).is_some() {
         return commit_child().await;
     }
+    after_process_exit(false).await
+}
+
+#[tokio::test]
+async fn receipt_after_process_exit_lost_echo_is_final_only_at_publisher() -> Result<(), Error> {
+    after_process_exit(true).await
+}
+
+async fn after_process_exit(lose_echo: bool) -> Result<(), Error> {
     let silent = reserve()?;
     let second = [reserve()?, reserve()?, reserve()?];
     let ci = second[1].local_addr()?.port().to_string();
@@ -144,8 +153,8 @@ async fn receipt_after_process_exit_cannot_release_or_confirm_twice() -> Result<
         assert!(recover_reader(p, client.peer, policy.clone(), at).is_err());
     }
 
-    let (_, publisher, pending) = recover_publisher(p, host.peer, &policy, now)?;
-    let (_, reader) = recover_reader(p, client.peer, policy.clone(), now)?;
+    let (sender, publisher, pending) = recover_publisher(p, host.peer, &policy, now)?;
+    let (recipient, reader) = recover_reader(p, client.peer, policy.clone(), now)?;
     let (issued, hd) = active(&publisher)?;
     let (accepted, cd) = active(&reader)?;
     assert!(issued.wire == accepted.wire);
@@ -158,11 +167,40 @@ async fn receipt_after_process_exit_cannot_release_or_confirm_twice() -> Result<
 
     // Remove the source from the exercise. B must not reload the snapshot.
     std::fs::rename(p.host.join("vault_slots"), p.host.join("offline"))?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        resume(&b, p, policy.clone(), second),
-    )
-    .await??;
+    let deadline = Duration::from_secs(30);
+    if lose_echo {
+        let mut host_audit = Audit {
+            pending: Some(pending),
+            withhold_echo: true,
+            ..Audit::default()
+        };
+        let mut client_audit = Audit::default();
+        drop(second);
+        // Keep polling the client independently. Cancelling its future on
+        // the first error would say nothing about the remote outcome.
+        let (hub, send, read) = tokio::time::timeout(deadline, async {
+            tokio::join!(
+                b.serve(),
+                receipt_only(&sender, &b.server, &publisher, &mut host_audit),
+                receipt_only(&recipient, &b.reader, &reader, &mut client_audit)
+            )
+        })
+        .await?;
+        hub?;
+        assert!(send.is_err_and(|e| e.is::<Withheld>()));
+        assert!(read.is_err(), "reader accepted a missing receipt response");
+        assert!(host_audit.pending.is_none());
+        assert_eq!(
+            (
+                host_audit.sent,
+                client_audit.received,
+                client_audit.processed
+            ),
+            (0, 0, 0)
+        );
+    } else {
+        tokio::time::timeout(deadline, resume(&b, p, policy.clone(), second)).await??;
+    }
     assert!(std::fs::read(hd.join(CONFIRMED))? == pending.expectation());
     assert!(std::fs::read(record)? == bytes);
     assert!(recover_publisher(p, host.peer, &policy, grant::now()?).is_err());

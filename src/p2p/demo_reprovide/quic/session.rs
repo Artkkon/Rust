@@ -19,7 +19,9 @@ use std::{
 };
 use tokio::{net::UdpSocket, time::timeout};
 
-const USAGE: &str = "demo-quic-session auto|loopback <workload-hex> client|publisher [<approved-client-peer>] [--allow-relay]";
+mod receipt;
+
+const USAGE: &str = "demo-quic-session auto|loopback <workload-hex> client|publisher [<approved-client-peer>] [--allow-relay|--receipt-lab]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -33,6 +35,9 @@ struct Approval {
 }
 
 fn read_record(reader: impl BufRead) -> Result<Approval, Error> {
+    bounded_record(reader)
+}
+fn bounded_record<T: serde::de::DeserializeOwned>(reader: impl BufRead) -> Result<T, Error> {
     let mut line = Vec::new();
     reader.take(514).read_until(b'\n', &mut line)?;
     if line.pop() != Some(b'\n') {
@@ -189,9 +194,10 @@ pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
         .iter()
         .map(|v| v.to_str().ok_or(USAGE))
         .collect::<Result<Vec<_>, _>>()?;
-    let (args, allow_relay) = match args.strip_suffix(&["--allow-relay"]) {
-        Some(rest) => (rest, true),
-        None => (args.as_slice(), false),
+    let (args, allow_relay, receipt_lab) = match args.as_slice() {
+        [rest @ .., "--allow-relay"] => (rest, true, false),
+        [rest @ .., "--receipt-lab"] => (rest, true, true),
+        rest => (rest, false, false),
     };
     let [mode, workload, rest @ ..] = args else {
         return Err(USAGE.into());
@@ -212,7 +218,26 @@ pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
         }
         _ => return Err(USAGE.into()),
     };
-    let (socket, local, external) = match *mode {
+    let (socket, local, external) = candidate(mode).await?;
+    let input = fixture::prepare(role, &local.port().to_string())?;
+    let session = Session {
+        socket,
+        local,
+        external,
+        input,
+        client,
+        allow_relay,
+        workload: workload.to_string(),
+    };
+    if receipt_lab {
+        receipt::execute(session, mode).await
+    } else {
+        session.execute().await
+    }
+}
+
+async fn candidate(mode: &str) -> Result<(UdpSocket, SocketAddrV4, SocketAddrV4), Error> {
+    Ok(match mode {
         "auto" => stun::candidate(Ipv4Addr::UNSPECIFIED).await?,
         "loopback" => {
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -222,19 +247,7 @@ pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
             (socket, addr, addr)
         }
         _ => return Err(USAGE.into()),
-    };
-    let input = fixture::prepare(role, &local.port().to_string())?;
-    Session {
-        socket,
-        local,
-        external,
-        input,
-        client,
-        allow_relay,
-        workload: workload.to_string(),
-    }
-    .execute()
-    .await
+    })
 }
 
 #[cfg(test)]

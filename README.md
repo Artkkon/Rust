@@ -490,7 +490,50 @@ The counters cover snapshot offers, completed client publications and additional
 
 Run `cargo test --locked --bin rust --features demo-quic-fixture -- receipt_after_process_exit` on Windows or Linux. Both A endpoints and their relay run inside a child process. The child exits without running destructors after the client commits and before it sends an ACK. A timeout, an unrelated exit or a missing record fails the test. The parent keeps the approved identities, issuer, workload, temporary directories and separate B relay. It has no copy of A's in-memory transaction state. The original source directory is moved out of reach before B starts. Recovery must verify the saved result, leave the committed file unchanged, reject a second confirmation and reject reuse of the grant on both endpoints.
 
+The second process-exit test closes B after the publisher has recorded the receipt and before it sends the echo. The reader must report an error. Reopening the sender must still prevent a second acceptance.
+
 This is a local process-exit check with synthetic data. Power failure, disk rollback, loss of the original trust settings, concurrent relay reservations and independent WAN routes are outside its scope. Normal signed sessions still stop on interruption after a data request. The Desktop installer excludes this fixture.
+
+### Four-process receipt lab
+
+This opt-in experiment assigns one native process to each endpoint and one to each of two approved relays. It deliberately sends the signed synthetic read through A even when direct contact could work. The separate circuit through B supports only the receipt protocol. Normal sessions keep their own routing policy. The Desktop package excludes the experiment.
+
+For a reproducible local run, build `cargo build --locked --bin rust --features demo-quic-fixture` and run `node --test --test-name-pattern four-process tools/demo_quic_pair.test.cjs`. The test includes a missing B after approval and invalid configurations before release. It never uses STUN. An existing `DH_TEST_BIN` must point to the matching fixture binary.
+
+#### Optional field test binaries
+
+When a machine cannot build Rust locally, use **Run workflow** in **Rust CI** on the working branch. Set `field_lab_sha` to the exact 40-character lowercase commit SHA of that branch. A normal push or an empty input produces no field bundle. A revision mismatch fails staging. Wait for successful Linux and Windows jobs before using the artifacts. The two `DH-field-lab-<sha>-<os>` archives expire in seven days. They are separate from Desktop and the release process.
+
+Check the run's source SHA and artifact digest against GitHub before extraction. Verify `SOURCE_SHA.txt`, `BINARY_SHA256.txt` and every entry in `SHA256SUMS`. These checks detect a wrong build or damaged copy and do not authenticate a production release. The archive contains only the fixture binary, two Node.js scripts and these metadata files. On Linux restore the executable bit for the extracted `rust` file. For the extracted tests, set `DH_TEST_BIN` to the full binary path and run `node --test --test-name-pattern four-process demo_quic_pair.test.cjs`. Native participants do not require Node.js.
+
+#### Independent hosts
+
+Use only disposable test processes built from the same verified revision. Select a publisher and a reader for which **both** relays are reachable. A previous direct success tells you nothing about an unused relay. Check the two paths separately with fresh sessions if necessary. Do not stop a running Desktop node or change its identity. The two relays must use different keys and different contacts. Record shared network exits separately from the number of machines.
+
+1. Choose one fresh, nonzero 32-byte workload ID in lowercase hex. Start the reader. Receive its `PAIR_AB` record through the trusted management channel. Independently approve its peer ID, then start the publisher. Keep temporary addresses and keys out of logs and public documents.
+
+   ```text
+   rust demo-quic-session auto <workload-hex> client --receipt-lab
+   rust demo-quic-session auto <workload-hex> publisher <approved-client-peer> --receipt-lab
+   ```
+
+2. Collect the publisher's `PAIR_AB` record and approve its peer and issuer. Each record contains one identity and two UDP contacts. For A append `/p2p/<peer>` to that party's `address`. For B use its `receiptAddress` with the same peer ID. Start the two dedicated relays with the publisher first. Only the relevant two pins go to each relay.
+
+   ```text
+   rust demo-quic-relay auto <publisher-pin-A> <client-pin-A>
+   rust demo-quic-relay auto <publisher-pin-B> <client-pin-B>
+   ```
+
+3. Approve both fresh `RELAY` addresses before authorizing either endpoint. To each endpoint's trusted stdin write exactly one compact JSON line with the **other** endpoint's complete record without its prefix. Add `relay` equal to A's full pinned address and `receiptRelay` equal to B's. The issuer comes only from the publisher. The limit is 512 bytes before the newline. Do not include `startAtMs`, `--allow-relay`, a replay option or a file path. The endpoint waits at most 90 seconds for approval. Start both relays last and deliver approvals promptly. The relay's WAN handshake window is 40 seconds and its process deadline is 65 seconds. The exchange has a separate 55-second bound. The endpoints check the STUN mappings before handoff and keep the second mapping alive during A. For local manual runs select `loopback` on all four processes.
+
+4. Require the signed reference verification on the client and one reservation and one accepted circuit at each relay. The reader publishes the verified ciphertext, withholds the ACK and closes A. The sender must observe the original connection close while awaiting that ACK. Both endpoints reopen their own identity, signed grant and claim before the separate receipt exchange. Compare the four reported SHA-256 values locally. Require all four exit codes to be zero and both endpoints to report `CLEAN`.
+
+   | Participant | A | B |
+   | --- | --- | --- |
+   | Publisher | `RELAY_A STOPPED_UNCONFIRMED` | `RELAY_B RECEIPT_CONFIRMED sent=1 processed=0 duplicates=0` |
+   | Client | `RELAY_A COMMITTED_ACK_WITHHELD` | `RELAY_B RECEIPT_CONFIRMED sent=0 processed=1 duplicates=0` |
+
+Counters are per participant. A successful relay exit alone cannot confirm the snapshot. If B is unavailable, the committed snapshot on A remains unconfirmed and the experiment fails. A new trial uses fresh synthetic profiles and a new authorization. The circuit close is induced at the reader. This does not simulate power loss on a relay machine or recovery of an interrupted production workload.
 
 ### Signed QUIC fallback
 

@@ -26,6 +26,7 @@ const PENDING: &str = "pending.ack";
 const ACCEPTED: &str = "accepted.dhqr";
 const CONFIRMED: &str = "confirmed.ack";
 
+pub(super) mod pair;
 #[cfg(test)]
 mod restart;
 
@@ -136,6 +137,10 @@ impl Receipt {
 
 #[derive(Default)]
 pub(super) struct Audit {
+    pub(super) relay_only: bool,
+    pub(super) closed_before_ack: bool,
+    #[cfg(test)]
+    withhold_echo: bool,
     pending: Option<Receipt>,
     sent: usize,
     received: usize,
@@ -207,6 +212,29 @@ fn one_marker(dir: &Path, grant: &grant::Grant) -> Result<(), Error> {
     Ok(())
 }
 
+pub(super) async fn relay_only<B: libp2p::swarm::NetworkBehaviour>(
+    swarm: &mut libp2p::Swarm<path::Endpoint<B>>,
+    route: &Route,
+) -> Result<libp2p::swarm::ConnectionId, Error> {
+    let via = route.via.as_ref().ok_or("missing approved relay")?;
+    let listener = swarm.listen_on(route.listen.clone())?;
+    loop {
+        match swarm.select_next_some().await {
+            SwarmEvent::NewListenAddr {
+                listener_id,
+                address,
+            } if listener_id == listener && address == route.listen => break,
+            SwarmEvent::NewListenAddr { .. }
+            | SwarmEvent::ListenerClosed { .. }
+            | SwarmEvent::ListenerError { .. }
+            | SwarmEvent::ConnectionEstablished { .. }
+            | SwarmEvent::Behaviour(_) => return Err("unexpected relay listener event".into()),
+            _ => {}
+        }
+    }
+    path::circuit(swarm, route, via).await
+}
+
 // The sender only knows its pending challenge. The receiver obtains that
 // challenge by reopening its own committed record after losing circuit A.
 async fn receipt_only(
@@ -215,7 +243,6 @@ async fn receipt_only(
     access: &Access<'_>,
     audit: &mut Audit,
 ) -> Result<(), Error> {
-    let via = route.via.as_ref().ok_or("missing receipt relay")?;
     if key.public().to_peer_id() != route.local_peer
         || route.serving != matches!(access, Access::Publisher { .. })
     {
@@ -236,22 +263,7 @@ async fn receipt_only(
             .with_max_concurrent_streams(1),
     );
     let mut swarm = path::build(key, route, rpc, path::Channel::Snapshot)?;
-    let listener = swarm.listen_on(route.listen.clone())?;
-    loop {
-        match swarm.select_next_some().await {
-            SwarmEvent::NewListenAddr {
-                listener_id,
-                address,
-            } if listener_id == listener && address == route.listen => break,
-            SwarmEvent::NewListenAddr { .. }
-            | SwarmEvent::ListenerClosed { .. }
-            | SwarmEvent::ListenerError { .. }
-            | SwarmEvent::ConnectionEstablished { .. }
-            | SwarmEvent::Behaviour(_) => return Err("unexpected receipt listener event".into()),
-            _ => {}
-        }
-    }
-    let link = path::circuit(&mut swarm, route, via).await?;
+    let link = relay_only(&mut swarm, route).await?;
     let (grant, dir) = active(access)?;
     let sent = if route.serving {
         None
@@ -288,6 +300,12 @@ async fn receipt_only(
                     } if route.serving && reply.is_none() => {
                         one_marker(dir, grant)?;
                         audit.confirm(dir, request)?;
+                        #[cfg(test)]
+                        if audit.withhold_echo {
+                            // Drop the B circuit after durable local acceptance,
+                            // before a reply enters the transport.
+                            return Err(Withheld.into());
+                        }
                         swarm
                             .behaviour_mut()
                             .rpc
@@ -518,9 +536,19 @@ fn recover_publisher(
     now: u64,
 ) -> Result<(Keypair, Access<'static>, Receipt), Error> {
     let (key, dir) = profiles.publisher(peer)?;
-    let grant = policy.read(&profiles.host.join("read.dhqr"), now)?;
+    let (access, pending) = publisher_record(&profiles.host, dir, policy, now)?;
+    Ok((key, access, pending))
+}
+
+fn publisher_record(
+    root: &Path,
+    dir: PathBuf,
+    policy: &Policy,
+    now: u64,
+) -> Result<(Access<'static>, Receipt), Error> {
+    let grant = policy.read(&root.join("read.dhqr"), now)?;
     let pending = Receipt::recover(&dir, &grant)?;
-    Ok((key, Access::Publisher { grant, dir }, pending))
+    Ok((Access::Publisher { grant, dir }, pending))
 }
 
 fn recover_reader(
@@ -530,16 +558,17 @@ fn recover_reader(
     now: u64,
 ) -> Result<(Keypair, Access<'static>), Error> {
     let (key, dir) = profiles.reader(peer)?;
+    Ok((key, reader_record(dir, policy, now)?))
+}
+
+fn reader_record(dir: PathBuf, policy: Policy, now: u64) -> Result<Access<'static>, Error> {
     let grant = policy.read(&dir.join(ACCEPTED), now)?;
     one_marker(&dir, &grant)?;
-    Ok((
-        key,
-        Access::Client {
-            policy: Box::new(policy),
-            dir,
-            accepted: Some(grant),
-        },
-    ))
+    Ok(Access::Client {
+        policy: Box::new(policy),
+        dir,
+        accepted: Some(grant),
+    })
 }
 
 async fn resume(
