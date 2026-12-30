@@ -358,6 +358,17 @@ For a **prepared port change** use `rust wan-link-check auto --move --prepared` 
 
 Both ends must print `PREPARED INITIAL VERIFIED` after two heartbeat replies. The mover keeps the spare socket reserved through this exchange. Both sides then release the original QUIC connection. The follower must recover its exact original mapping. A changed mapping on the reserved port, a new approval epoch or an unexpected remote address fails the exercise. Require the same two change markers as above, `RECONNECTED` and exit 0 at both ends. This tests a planned interruption within 75 seconds. It gives no evidence about unannounced address changes or uninterrupted delivery.
 
+#### Negotiate one port while the original connection is live
+
+This opt-in `demo-quic-fixture` exercise uses two disposable peers. Both operators explicitly allow one additional UDP port on the originally pinned peer's IPv4 address. Use it only with a trusted partner. It carries control challenges only. It has no relay, meeting service, persistent approval or workload access.
+
+1. Run `rust wan-link-check auto --move --live` and `rust wan-link-check auto --follow --live`. For a local exercise replace `auto` with `loopback` on both sides.
+2. Verify each initial `DH_WAN_CONTACT` privately. Give each process only the other process's initial pin followed by a newline. **Keep both input streams open.** EOF, an input error or any additional byte revokes the approval and stops the local diagnostic. A one-line pipe that closes immediately will cancel it.
+3. Check both logs for `LIVE INITIAL VERIFIED`, `LIVE PORT AGREED`, `LIVE PORT ATTEMPT` and `LIVE BOTH PATHS VERIFIED` in order. The mover reserves the spare socket only after the initial exchange. It offers only the port over the authenticated connection and rechecks the mapping before use. The follower keeps its socket and accepts one port of 1024 or higher, distinct from the original, with the same IPv4 and PeerId. Each side caps the transition at 18 seconds inside the 75-second diagnostic.
+4. The challenge sequence crosses to the new connection, returns to the original and crosses back again. Only then can the old connection retire. Two further exchanges over the new path must complete. Require `LOCAL MAPPING CHANGED` on the mover, `PEER ADDRESS VERIFIED` on the follower, `LIVE SWITCH VERIFIED` and exit 0 on both. A lost session or an unexpected path fails the exercise.
+
+After building the fixture binary, run `node --test --test-name-pattern="live port" tools/demo_quic_pair.test.cjs` to check the switch and both revocation paths on loopback. The exercise requires the original connection throughout negotiation. It makes no claim about sudden network loss, continued data delivery or automatic switching in Desktop.
+
 ### WAN heartbeat over a pinned relay
 
 The ordinary `rust p2p <port>` process can use one explicitly approved Circuit Relay v2 session when a direct QUIC handshake times out. Both nodes need the `demo-quic` build, the peer and contact settings above, and `DECENTRALHOST_WAN_ROAM=1`. The control channel cannot fetch a snapshot or host a workload.

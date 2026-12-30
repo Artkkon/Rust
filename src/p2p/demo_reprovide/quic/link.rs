@@ -3,6 +3,8 @@
 //! consume a read grant, serve a relay or cause a hosting operation.
 mod auto;
 mod lan;
+#[cfg(feature = "demo-quic-fixture")]
+mod live;
 use lan::Lan;
 pub(crate) mod meet;
 mod mobility;
@@ -1146,7 +1148,7 @@ async fn control_line(limit: usize) -> Result<String, Error> {
 #[cfg(feature = "demo-quic-fixture")]
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
-    let usage = "wan-link-check auto|loopback [--move [--prepared]|--follow [--prepared]|--meet-check|--meet-move [--standby|--prepared]|--meet-follow [--standby]] or wan-link-check lan --bind <private-ipv4/prefix>";
+    let usage = "wan-link-check auto|loopback [--move [--prepared|--live]|--follow [--prepared|--live]|--meet-check|--meet-move [--standby|--prepared]|--meet-follow [--standby]] or wan-link-check lan --bind <private-ipv4/prefix>";
     let [transport, flags @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -1156,6 +1158,16 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
         }
         (Some("auto" | "loopback"), _) => None,
         _ => return Err(usage.into()),
+    };
+    let (flags, live) = match flags {
+        [role, option]
+            if option == "--live"
+                && lan.is_none()
+                && matches!(role.to_str(), Some("--move" | "--follow")) =>
+        {
+            (&flags[..1], true)
+        }
+        _ => (flags, false),
     };
     let (flags, prepared) = match flags {
         [role, option]
@@ -1200,6 +1212,9 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     let mut stop = crate::node_shutdown::Signals::install()?;
     let test = async {
         let key = Keypair::generate_ed25519();
+        if live {
+            return live::run(&key, local, mode == Mode::Move).await;
+        }
         if prepared {
             return probe::prepared(&key, local, mode, meeting).await;
         }

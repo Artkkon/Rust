@@ -76,7 +76,7 @@ pub(super) async fn prepared(
     }
 }
 
-fn distinct_port(first: Local, second: Local) -> bool {
+pub(super) fn distinct_port(first: Local, second: Local) -> bool {
     first.bind.ip() == second.bind.ip()
         && first.bind.port() != second.bind.port()
         && first.public.ip() == second.public.ip()

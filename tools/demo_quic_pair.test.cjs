@@ -209,7 +209,7 @@ test('after relay A loses the ACK relay B confirms only the original receipt', a
 // Keep native processes independent and never print pairing records on error.
 function fixtureGroup() {
   const live = []
-  async function start(args, prefix, extra) {
+  async function start(args, prefix, extra, onLine) {
     const child = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], timeout: 70000 })
     const code = new Promise((resolve, reject) => {
       child.once('error', reject)
@@ -232,7 +232,10 @@ function fixtureGroup() {
     }
     const events = []
     const done = (async () => {
-      for await (const line of it) events.push(line)
+      for await (const line of it) {
+        events.push(line)
+        onLine?.(line, child)
+      }
       return code
     })()
     return { child, record: first.slice(prefix.length), next, events, done }
@@ -393,3 +396,47 @@ async function preparedPair(meeting) {
 
 test('prepared port reconnects both existing processes with one approval', () => preparedPair(false))
 test('prepared port re-registers once and both peers verify the new direct route', () => preparedPair(true))
+
+async function livePair(revoke) {
+  const { start, close } = fixtureGroup()
+  try {
+    const link = role => start(['wan-link-check', 'loopback', role, '--live'],
+      'DH_WAN_CONTACT:', undefined, (line, child) => {
+        if (revoke === role && line === '[WAN] LIVE PORT AGREED') {
+          if (role === '--move') child.stdin.end()
+          else child.stdin.write('revoke\n')
+        }
+      })
+    const a = await link('--move')
+    const b = await link('--follow')
+    // Exactly one initial address goes to each process. Keep both pipes open.
+    a.child.stdin.write(b.record + '\n')
+    b.child.stdin.write(a.record + '\n')
+    for (const p of [a, b]) {
+      const code = await p.done
+      const states = p.events.filter(line => /^\[WAN\] [A-Z ]+$/.test(line))
+      assert.ok(!p.events.some(line => line.includes('DH_WAN_NEXT_CONTACT:')))
+      assert.equal(code, revoke ? 1 : 0, states.join(', '))
+      if (revoke) {
+        if (p === (revoke === '--move' ? a : b)) {
+          assert.ok(states.includes('[WAN] LIVE PORT AGREED'))
+          assert.ok(states.includes('[WAN] LIVE REVOKED'))
+        }
+        assert.ok(!states.some(line => /ATTEMPT|BOTH PATHS|SWITCH|MAPPING CHANGED|ADDRESS VERIFIED/.test(line)))
+      } else {
+        assert.deepEqual(states, [
+          '[WAN] LIVE INITIAL VERIFIED', '[WAN] LIVE PORT AGREED', '[WAN] LIVE PORT ATTEMPT',
+          '[WAN] LIVE BOTH PATHS VERIFIED',
+          p === a ? '[WAN] LOCAL MAPPING CHANGED' : '[WAN] PEER ADDRESS VERIFIED',
+          '[WAN] LIVE SWITCH VERIFIED'
+        ])
+      }
+    }
+  } finally {
+    await close()
+  }
+}
+
+test('live port switch proves overlapping paths and retires only the old link', () => livePair())
+test('live port offer expires on mover EOF before the new dial', () => livePair('--move'))
+test('live port offer can be revoked by the follower before the new dial', () => livePair('--follow'))
