@@ -9,7 +9,11 @@ use super::{
 };
 use crate::owner_file_access::{open_regular, publish_new_private};
 use futures::StreamExt;
-use libp2p::{request_response as rr, swarm::SwarmEvent, PeerId, StreamProtocol};
+use libp2p::{
+    request_response as rr,
+    swarm::{ConnectionId, SwarmEvent},
+    PeerId, StreamProtocol, Swarm,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -137,7 +141,7 @@ impl Receipt {
 
 #[derive(Default)]
 pub(super) struct Audit {
-    pub(super) relay_only: bool,
+    pub(super) standby: Option<Box<ReceiptCircuit>>,
     pub(super) closed_before_ack: bool,
     #[cfg(test)]
     withhold_echo: bool,
@@ -243,102 +247,174 @@ async fn receipt_only(
     access: &Access<'_>,
     audit: &mut Audit,
 ) -> Result<(), Error> {
-    if key.public().to_peer_id() != route.local_peer
-        || route.serving != matches!(access, Access::Publisher { .. })
-    {
+    if route.serving != matches!(access, Access::Publisher { .. }) {
         return Err("wrong receipt endpoint".into());
     }
-    let support = if route.serving {
-        rr::ProtocolSupport::Inbound
-    } else {
-        rr::ProtocolSupport::Outbound
-    };
-    let rpc = rr::cbor::Behaviour::with_codec(
-        rr::cbor::codec::Codec::<Receipt, Receipt>::default()
-            .set_request_size_maximum(512)
-            .set_response_size_maximum(512),
-        [(PROTOCOL, support)],
-        rr::Config::default()
-            .with_request_timeout(Duration::from_secs(8))
-            .with_max_concurrent_streams(1),
-    );
-    let mut swarm = path::build(key, route, rpc, path::Channel::Snapshot)?;
-    let link = relay_only(&mut swarm, route).await?;
-    let (grant, dir) = active(access)?;
-    let sent = if route.serving {
-        None
-    } else {
-        one_marker(dir, grant)?;
-        let record = Receipt::load(
-            dir,
-            Sha256::digest(&grant.wire).into(),
-            grant.reference.digest,
-        )?;
-        Some((
-            swarm
-                .behaviour_mut()
-                .rpc
-                .send_request(&route.remote_peer, record),
-            record,
-        ))
-    };
-    let mut reply = None;
-    let mut flushed = false;
-    loop {
-        match swarm.select_next_some().await {
-            SwarmEvent::Behaviour(EndpointEvent::Rpc(rr::Event::Message {
-                peer,
-                connection_id,
-                message,
-            })) if peer == route.remote_peer && connection_id == link => {
-                active(access)?;
-                match message {
-                    rr::Message::Request {
-                        request_id,
-                        request,
-                        channel,
-                    } if route.serving && reply.is_none() => {
-                        one_marker(dir, grant)?;
-                        audit.confirm(dir, request)?;
-                        #[cfg(test)]
-                        if audit.withhold_echo {
-                            // Drop the B circuit after durable local acceptance,
-                            // before a reply enters the transport.
-                            return Err(Withheld.into());
+    ReceiptCircuit::open(key, route)
+        .await?
+        .exchange(key, access, audit)
+        .await
+}
+
+// Keep the authenticated circuit itself. A successful dial on a different
+// socket or with a different relay identity gives no authority to send on B.
+pub(super) struct ReceiptCircuit {
+    swarm: Swarm<path::Endpoint<rr::cbor::Behaviour<Receipt, Receipt>>>,
+    link: ConnectionId,
+    remote_peer: PeerId,
+    serving: bool,
+}
+
+impl ReceiptCircuit {
+    async fn open(key: &Keypair, route: &Route) -> Result<Self, Error> {
+        if key.public().to_peer_id() != route.local_peer {
+            return Err("wrong receipt identity".into());
+        }
+        let support = if route.serving {
+            rr::ProtocolSupport::Inbound
+        } else {
+            rr::ProtocolSupport::Outbound
+        };
+        let rpc = rr::cbor::Behaviour::with_codec(
+            rr::cbor::codec::Codec::<Receipt, Receipt>::default()
+                .set_request_size_maximum(512)
+                .set_response_size_maximum(512),
+            [(PROTOCOL, support)],
+            rr::Config::default()
+                .with_request_timeout(Duration::from_secs(8))
+                .with_max_concurrent_streams(1),
+        );
+        let mut swarm = path::build(key, route, rpc, path::Channel::Snapshot)?;
+        let link = relay_only(&mut swarm, route).await?;
+        Ok(Self {
+            swarm,
+            link,
+            remote_peer: route.remote_peer,
+            serving: route.serving,
+        })
+    }
+
+    // Poll B while A negotiates. A premature RPC is never a readiness signal.
+    // After release a legitimate receipt can race the close of A. Leave it on
+    // the same bounded stream for exchange() after reloading the local records.
+    pub(super) async fn guard<T>(
+        &mut self,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T, Error> {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                event = self.swarm.select_next_some() => match event {
+                    SwarmEvent::Behaviour(EndpointEvent::Relay(_)) => {}
+                    SwarmEvent::ConnectionClosed { .. }
+                    | SwarmEvent::ConnectionEstablished { .. }
+                    | SwarmEvent::OutgoingConnectionError { .. }
+                    | SwarmEvent::ListenerClosed { .. }
+                    | SwarmEvent::ListenerError { .. }
+                    | SwarmEvent::ExpiredListenAddr { .. }
+                    | SwarmEvent::Behaviour(_) => return Err("receipt circuit changed before release".into()),
+                    _ => {}
+                },
+                result = &mut work => return Ok(result),
+            }
+        }
+    }
+
+    async fn exchange(
+        self,
+        key: &Keypair,
+        access: &Access<'_>,
+        audit: &mut Audit,
+    ) -> Result<(), Error> {
+        let Self {
+            mut swarm,
+            link,
+            remote_peer,
+            serving,
+        } = self;
+        if key.public().to_peer_id() != *swarm.local_peer_id()
+            || serving != matches!(access, Access::Publisher { .. })
+        {
+            return Err("wrong receipt endpoint".into());
+        }
+        let (grant, dir) = active(access)?;
+        let sent = if serving {
+            None
+        } else {
+            one_marker(dir, grant)?;
+            let record = Receipt::load(
+                dir,
+                Sha256::digest(&grant.wire).into(),
+                grant.reference.digest,
+            )?;
+            Some((
+                swarm.behaviour_mut().rpc.send_request(&remote_peer, record),
+                record,
+            ))
+        };
+        let mut reply = None;
+        let mut flushed = false;
+        loop {
+            match swarm.select_next_some().await {
+                SwarmEvent::Behaviour(EndpointEvent::Rpc(rr::Event::Message {
+                    peer,
+                    connection_id,
+                    message,
+                })) if peer == remote_peer && connection_id == link => {
+                    active(access)?;
+                    match message {
+                        rr::Message::Request {
+                            request_id,
+                            request,
+                            channel,
+                        } if serving && reply.is_none() => {
+                            one_marker(dir, grant)?;
+                            audit.confirm(dir, request)?;
+                            #[cfg(test)]
+                            if audit.withhold_echo {
+                                // Drop the B circuit after durable local acceptance,
+                                // before a reply enters the transport.
+                                return Err(Withheld.into());
+                            }
+                            swarm
+                                .behaviour_mut()
+                                .rpc
+                                .send_response(channel, request)
+                                .map_err(|_| "closed receipt channel")?;
+                            reply = Some(request_id);
                         }
-                        swarm
-                            .behaviour_mut()
-                            .rpc
-                            .send_response(channel, request)
-                            .map_err(|_| "closed receipt channel")?;
-                        reply = Some(request_id);
+                        rr::Message::Response {
+                            request_id,
+                            response,
+                        } if sent == Some((request_id, response)) => return Ok(()),
+                        _ => return Err("invalid receipt sequence".into()),
                     }
-                    rr::Message::Response {
-                        request_id,
-                        response,
-                    } if sent == Some((request_id, response)) => return Ok(()),
-                    _ => return Err("invalid receipt sequence".into()),
                 }
+                SwarmEvent::Behaviour(EndpointEvent::Rpc(rr::Event::ResponseSent {
+                    peer,
+                    connection_id,
+                    request_id,
+                })) if peer == remote_peer
+                    && connection_id == link
+                    && reply == Some(request_id) =>
+                {
+                    flushed = true;
+                }
+                SwarmEvent::ConnectionClosed {
+                    peer_id,
+                    connection_id,
+                    ..
+                } if flushed && peer_id == remote_peer && connection_id == link => return Ok(()),
+                SwarmEvent::Behaviour(EndpointEvent::Relay(_)) => {}
+                SwarmEvent::ConnectionClosed { .. }
+                | SwarmEvent::ConnectionEstablished { .. }
+                | SwarmEvent::OutgoingConnectionError { .. }
+                | SwarmEvent::ListenerClosed { .. }
+                | SwarmEvent::ListenerError { .. }
+                | SwarmEvent::Behaviour(_) => return Err("receipt exchange failed".into()),
+                _ => {}
             }
-            SwarmEvent::Behaviour(EndpointEvent::Rpc(rr::Event::ResponseSent {
-                peer,
-                connection_id,
-                request_id,
-            })) if peer == route.remote_peer
-                && connection_id == link
-                && reply == Some(request_id) =>
-            {
-                flushed = true;
-            }
-            SwarmEvent::ConnectionClosed { .. } if flushed => return Ok(()),
-            SwarmEvent::Behaviour(EndpointEvent::Relay(_)) => {}
-            SwarmEvent::ConnectionClosed { .. }
-            | SwarmEvent::ConnectionEstablished { .. }
-            | SwarmEvent::OutgoingConnectionError { .. }
-            | SwarmEvent::ListenerClosed { .. }
-            | SwarmEvent::ListenerError { .. }
-            | SwarmEvent::Behaviour(_) => return Err("receipt exchange failed".into()),
-            _ => {}
         }
     }
 }

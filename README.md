@@ -498,7 +498,7 @@ This is a local process-exit check with synthetic data. Power failure, disk roll
 
 This opt-in experiment assigns one native process to each endpoint and one to each of two approved relays. It deliberately sends the signed synthetic read through A even when direct contact could work. The separate circuit through B supports only the receipt protocol. Normal sessions keep their own routing policy. The Desktop package excludes the experiment.
 
-For a reproducible local run, build `cargo build --locked --bin rust --features demo-quic-fixture` and run `node --test --test-name-pattern four-process tools/demo_quic_pair.test.cjs`. The test includes a missing B after approval and invalid configurations before release. It never uses STUN. An existing `DH_TEST_BIN` must point to the matching fixture binary.
+For a reproducible local run, build `cargo build --locked --bin rust --features demo-quic-fixture` and run `node --test --test-name-pattern four-process tools/demo_quic_pair.test.cjs`. The tests cover either relay disappearing before approval and invalid configurations before release. They never use STUN. An existing `DH_TEST_BIN` must point to the matching fixture binary. The Rust test `losing_the_live_backup_after_commit_never_confirms_or_releases_again` covers loss of B after the signed read.
 
 #### Optional field test binaries
 
@@ -524,16 +524,18 @@ Use only disposable test processes built from the same verified revision. Select
    rust demo-quic-relay auto <publisher-pin-B> <client-pin-B>
    ```
 
-3. Approve both fresh `RELAY` addresses before authorizing either endpoint. To each endpoint's trusted stdin write exactly one compact JSON line with the **other** endpoint's complete record without its prefix. Add `relay` equal to A's full pinned address and `receiptRelay` equal to B's. The issuer comes only from the publisher. The limit is 512 bytes before the newline. Do not include `startAtMs`, `--allow-relay`, a replay option or a file path. The endpoint waits at most 90 seconds for approval. Start both relays last and deliver approvals promptly. The relay's WAN handshake window is 40 seconds and its process deadline is 65 seconds. The exchange has a separate 55-second bound. The endpoints check the STUN mappings before handoff and keep the second mapping alive during A. For local manual runs select `loopback` on all four processes.
+3. Approve both fresh `RELAY` addresses before authorizing either endpoint. To each endpoint's trusted stdin write exactly one compact JSON line with the **other** endpoint's complete record without its prefix. Add `relay` equal to A's full pinned address and `receiptRelay` equal to B's. The issuer comes only from the publisher. The limit is 512 bytes before the newline. Do not include `startAtMs`, `--allow-relay`, a replay option or a file path. The endpoint waits at most 90 seconds for approval. Start both relays last and deliver approvals promptly. The relay's WAN handshake window is 40 seconds and its process deadline is 65 seconds. The exchange has a separate 55-second bound. For local manual runs select `loopback` on all four processes.
 
-4. Require the signed reference verification on the client and one reservation and one accepted circuit at each relay. The reader publishes the verified ciphertext, withholds the ACK and closes A. The sender must observe the original connection close while awaiting that ACK. Both endpoints reopen their own identity, signed grant and claim before the separate receipt exchange. Compare the four reported SHA-256 values locally. Require all four exit codes to be zero and both endpoints to report `CLEAN`.
+4. Require `PREFLIGHT B AUTHENTICATED` followed by `PREFLIGHT A AUTHENTICATED` at both endpoints before the signed read. B establishes the actual receipt-only circuit first. Each endpoint keeps A's STUN mapping alive and rechecks it before opening A. The endpoints monitor B during A setup and authorization. A detected disconnect or premature RPC aborts the exchange. A relay link or reservation alone is insufficient. Neither preflight proves future availability.
+
+5. Require the signed reference verification on the client and one reservation and one accepted circuit at each relay. The reader publishes the verified ciphertext, withholds the ACK and closes A. The sender must observe the original connection close while awaiting that ACK. Both endpoints reopen their own identity, signed grant and claim before exchanging the receipt over the same B circuit. Compare the four reported SHA-256 values locally. Require all four exit codes to be zero and both endpoints to report `CLEAN`.
 
    | Participant | A | B |
    | --- | --- | --- |
    | Publisher | `RELAY_A STOPPED_UNCONFIRMED` | `RELAY_B RECEIPT_CONFIRMED sent=1 processed=0 duplicates=0` |
    | Client | `RELAY_A COMMITTED_ACK_WITHHELD` | `RELAY_B RECEIPT_CONFIRMED sent=0 processed=1 duplicates=0` |
 
-Counters are per participant. A successful relay exit alone cannot confirm the snapshot. If B is unavailable, the committed snapshot on A remains unconfirmed and the experiment fails. A new trial uses fresh synthetic profiles and a new authorization. The circuit close is induced at the reader. This does not simulate power loss on a relay machine or recovery of an interrupted production workload.
+Counters are per participant. A successful relay exit alone cannot confirm the snapshot. An unavailable B blocks the initial signed read. Losing B after the commit and before receipt delivery leaves the snapshot unconfirmed and fails the exercise. A new trial uses fresh synthetic profiles and a new authorization. The circuit close is induced at the reader. This does not simulate power loss on a relay machine or recovery of an interrupted production workload.
 
 ### Signed QUIC fallback
 

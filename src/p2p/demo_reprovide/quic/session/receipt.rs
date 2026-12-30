@@ -133,7 +133,6 @@ pub(super) async fn execute(s: Session, mode: &str) -> Result<(), Error> {
     };
     let instance = s.local.port().to_string();
     let root = s.input.tmp.path().join("lab");
-    drop(s.socket);
     let exchange = async {
         let Plan {
             first,
@@ -141,14 +140,19 @@ pub(super) async fn execute(s: Session, mode: &str) -> Result<(), Error> {
             policy,
         } = plan?;
         println!("PAIR_AB_APPROVED");
-        let a = pair::release(&first, &root, &instance, &policy);
-        let committed = if local.ip().is_loopback() {
-            a.await?
-        } else {
-            // Keep B mapped while A runs. Check it again before handing it to QUIC.
-            stun::hold(&socket, external, a).await?
-        };
+        // Establish B first. Keep the actual circuit, and recheck A's mapping
+        // at handoff. No signed read starts on an untested backup.
         drop(socket);
+        println!("PREFLIGHT B START");
+        let b = pair::standby(&second, &root, &instance);
+        let standby = if local.ip().is_loopback() {
+            b.await?
+        } else {
+            stun::hold(&s.socket, s.external, b).await?
+        };
+        drop(s.socket);
+        println!("PREFLIGHT A START");
+        let committed = pair::release(&first, standby, &root, &instance, &policy).await?;
         committed.confirm(&second, &root, &instance, policy).await
     };
     let result = tokio::select! {

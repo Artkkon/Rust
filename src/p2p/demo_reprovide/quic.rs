@@ -392,14 +392,19 @@ async fn transfer(
     );
     let mut swarm = path::build(&key, route, rpc, path::Channel::Snapshot)?;
     #[cfg(feature = "demo-quic-fixture")]
-    let (connection, transport) = if lab.as_deref().is_some_and(|audit| audit.relay_only) {
-        if !signed {
-            return Err("relay exercise requires a signed grant".into());
-        }
-        (ack_lab::relay_only(&mut swarm, route).await?, "RELAY")
-    } else {
-        path::connect(&mut swarm, route).await?
-    };
+    let (connection, transport) =
+        if let Some(standby) = lab.as_deref_mut().and_then(|a| a.standby.as_mut()) {
+            if !signed {
+                return Err("relay exercise requires a signed grant".into());
+            }
+            let connection = standby
+                .guard(ack_lab::relay_only(&mut swarm, route))
+                .await??;
+            println!("PREFLIGHT A AUTHENTICATED");
+            (connection, "RELAY")
+        } else {
+            path::connect(&mut swarm, route).await?
+        };
     #[cfg(not(feature = "demo-quic-fixture"))]
     let (connection, transport) = path::connect(&mut swarm, route).await?;
     println!("[DEMO QUIC] {transport} AUTHENTICATED");
@@ -420,7 +425,19 @@ async fn transfer(
                 Err(_) => return Ok(transport),
             }
         } else {
-            swarm.select_next_some().await
+            let next = swarm.select_next_some();
+            #[cfg(feature = "demo-quic-fixture")]
+            if let Some(standby) = lab
+                .as_deref_mut()
+                .and_then(|a| a.standby.as_mut())
+                .filter(|_| !matches!(stage, Stage::AwaitingAck(_)))
+            {
+                standby.guard(next).await?
+            } else {
+                next.await
+            }
+            #[cfg(not(feature = "demo-quic-fixture"))]
+            next.await
         };
         match event {
             SwarmEvent::Behaviour(EndpointEvent::Rpc(rr::Event::Message {

@@ -251,9 +251,10 @@ async function receiptPair(fault = '') {
     const a = await hub('address')
     const b = await hub('receiptAddress')
     assert.equal(new Set(live.map(p => p.child.pid)).size, 4)
-    if (fault === 'unavailable') {
-      b.child.kill()
-      await b.done
+    const unavailable = fault === 'no A' ? a : fault === 'no B' ? b : null
+    if (unavailable) {
+      unavailable.child.kill()
+      await unavailable.done
     }
     for (const [self, other] of [[host, client], [client, host]]) {
       const pair = { ...other.record, relay: a.record, receiptRelay: b.record }
@@ -271,7 +272,24 @@ async function receiptPair(fault = '') {
       assert.ok(!endpoint.events.some(line => /DIRECT|RELAY ACK RECEIVED/.test(line)))
       if (fault) assert.ok(!endpoint.events.some(line => line.startsWith('RELAY_B RECEIPT_CONFIRMED')))
     }
-    if (fault && fault !== 'unavailable') {
+    if (unavailable) {
+      for (const endpoint of [host, client]) {
+        assert.equal(count(endpoint, 'PAIR_AB_APPROVED'), 1)
+        const stages = endpoint.events.filter(line => line.startsWith('PREFLIGHT '))
+        assert.deepEqual(stages, unavailable === b
+          ? ['PREFLIGHT B START']
+          : ['PREFLIGHT B START', 'PREFLIGHT B AUTHENTICATED', 'PREFLIGHT A START'])
+        assert.ok(!endpoint.events.some(line => /SIGNED REFERENCE|RELAY_[AB] |SHA256/.test(line)))
+      }
+      if (unavailable === b) {
+        assert.equal(a.events.length, 0, 'A contacted before B was ready')
+      } else {
+        assert.equal(await b.done, 0)
+        assert.equal(count(b, 'RELAY CIRCUIT ACCEPTED'), 1)
+      }
+      return
+    }
+    if (fault) {
       for (const endpoint of [host, client]) {
         assert.equal(count(endpoint, 'PAIR_AB_APPROVED'), 0)
         assert.ok(!endpoint.events.some(line => line.includes('RELAY')))
@@ -279,7 +297,7 @@ async function receiptPair(fault = '') {
       return
     }
     assert.equal(count(client, '[DEMO QUIC] SIGNED REFERENCE VERIFIED'), 1)
-    for (const relay of fault ? [a] : [a, b]) {
+    for (const relay of [a, b]) {
       assert.equal(await relay.done, 0)
       assert.equal(count(relay, 'RELAY LINK AUTHENTICATED'), 2)
       for (const step of ['RELAY HOST RESERVED', 'RELAY CIRCUIT ACCEPTED', 'RELAY SESSION ENDED']) {
@@ -289,11 +307,16 @@ async function receiptPair(fault = '') {
     const digests = []
     for (const endpoint of [host, client]) {
       const publishing = endpoint === host
+      assert.deepEqual(endpoint.events.filter(line => line.startsWith('PREFLIGHT ')), [
+        'PREFLIGHT B START', 'PREFLIGHT B AUTHENTICATED',
+        'PREFLIGHT A START', 'PREFLIGHT A AUTHENTICATED'
+      ])
+      const verified = publishing ? '[DEMO QUIC] RELAY AUTHENTICATED' : '[DEMO QUIC] SIGNED REFERENCE VERIFIED'
+      assert.ok(endpoint.events.indexOf('PREFLIGHT A AUTHENTICATED') < endpoint.events.indexOf(verified))
       const first = publishing ? 'STOPPED_UNCONFIRMED' : 'COMMITTED_ACK_WITHHELD'
       const counts = publishing ? 'sent=1 processed=0' : 'sent=0 processed=1'
       const records = endpoint.events.filter(line => /^RELAY_[AB] /.test(line))
-      const expected = ['RELAY_A ' + first]
-      if (!fault) expected.push('RELAY_B RECEIPT_CONFIRMED ' + counts + ' duplicates=0')
+      const expected = ['RELAY_A ' + first, 'RELAY_B RECEIPT_CONFIRMED ' + counts + ' duplicates=0']
       assert.equal(records.length, expected.length)
       for (const [i, line] of records.entries()) {
         const [stage, digest] = line.split(' SHA256 ')
@@ -302,7 +325,7 @@ async function receiptPair(fault = '') {
         digests.push(digest)
       }
     }
-    assert.equal(digests.length, fault ? 2 : 4)
+    assert.equal(digests.length, 4)
     assert.equal(new Set(digests).size, 1)
   } finally {
     for (const { child } of live) if (child.exitCode === null && child.signalCode === null) child.kill()
@@ -314,4 +337,5 @@ test('four-process receipt uses both approved circuits for one digest', () => re
 test('four-process receipt fails before release on invalid dual approvals', async () => {
   for (const fault of ['same key', 'same address', 'endpoint key', 'missing', 'unknown']) await receiptPair(fault)
 })
-test('four-process receipt without B stays unconfirmed despite a committed read', () => receiptPair('unavailable'))
+test('four-process receipt never starts A if B is unavailable', () => receiptPair('no B'))
+test('four-process receipt without A cannot confirm on an authenticated B', () => receiptPair('no A'))
