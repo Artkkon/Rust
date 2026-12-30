@@ -36,7 +36,7 @@ struct Verified {
 pub(super) struct Route {
     epoch: Option<Nonce>,
     last: Option<Verified>,
-    meeting_epoch: Option<Nonce>,
+    required_epoch: Option<Nonce>,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -50,7 +50,7 @@ impl Route {
         Self {
             epoch: roaming.then(rand::random),
             last: None,
-            meeting_epoch: None,
+            required_epoch: None,
         }
     }
 
@@ -59,7 +59,13 @@ impl Route {
     }
 
     pub fn peer_epoch(&self) -> Option<Nonce> {
-        self.last.as_ref().map(|v| v.epoch).or(self.meeting_epoch)
+        self.last.as_ref().map(|v| v.epoch).or(self.required_epoch)
+    }
+
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
+    pub fn require_continuity(&mut self) -> Option<()> {
+        self.required_epoch = Some(self.last.as_ref()?.epoch);
+        Some(())
     }
 
     pub fn confirm_meeting(&mut self, epoch: Nonce, candidate: &Pin, target: &Pin) -> bool {
@@ -70,7 +76,7 @@ impl Route {
         {
             return false;
         }
-        self.meeting_epoch = Some(epoch);
+        self.required_epoch = Some(epoch);
         true
     }
 
@@ -172,7 +178,7 @@ impl Route {
         }
         let mut moved = Movement::default();
         if let Some(epoch) = epoch {
-            if self.meeting_epoch.is_some_and(|prior| prior != epoch) {
+            if self.required_epoch.is_some_and(|prior| prior != epoch) {
                 return None;
             }
             if let Some(v) = &self.last {
@@ -290,6 +296,18 @@ mod tests {
         let fresh = Route::new(true);
         assert_eq!(fresh.target(&pin).addr, pin.addr);
         assert!(fresh.candidate(&pin, local(), pin.peer, &changed).is_none());
+    }
+
+    #[test]
+    fn prepared_change_requires_same_run_even_at_the_original_address() {
+        let pin = initial();
+        let mut route = Route::new(true);
+        assert!(route.require_continuity().is_none());
+        prove(&mut route, &pin, ECHO, RUN).unwrap();
+        route.require_continuity().unwrap();
+        assert!(prove(&mut route, &pin, ECHO, [7; 16]).is_none());
+        assert_eq!(route.peer_epoch(), Some(RUN));
+        prove(&mut route, &pin, ECHO, RUN).unwrap();
     }
 
     #[test]

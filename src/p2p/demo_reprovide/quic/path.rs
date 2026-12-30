@@ -71,6 +71,14 @@ impl Pin {
         }
     }
 
+    // Both pins have already passed canonical QUIC address and scope checks.
+    pub(super) fn next_port(&self, next: &Self) -> bool {
+        self.peer == next.peer
+            && self.addr != next.addr
+            && matches!((self.addr.iter().next(), next.addr.iter().next()),
+                (Some(Protocol::Ip4(a)), Some(Protocol::Ip4(b))) if a == b)
+    }
+
     pub(super) fn matches(&self, peer: PeerId, addr: &Multiaddr) -> bool {
         peer == self.peer && (addr == &self.addr || addr == &self.full())
     }

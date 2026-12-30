@@ -206,12 +206,10 @@ test('after relay A loses the ACK relay B confirms only the original receipt', a
   ])
 })
 
-// Four independent native processes. No shared temporary profile, relay
-// key or direct contact substitution. Never print pairing records on error.
-async function receiptPair(fault = '') {
-  const workload = randomBytes(32).toString('hex')
+// Keep native processes independent and never print pairing records on error.
+function fixtureGroup() {
   const live = []
-  async function start(args, prefix) {
+  async function start(args, prefix, extra) {
     const child = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], timeout: 70000 })
     const code = new Promise((resolve, reject) => {
       child.once('error', reject)
@@ -222,17 +220,33 @@ async function receiptPair(fault = '') {
     // A fresh Linux profile prints a local creation diagnostic before PAIR_AB.
     // Never log the private path or discard network events to find a later pin.
     let first = (await it.next()).value
-    if (prefix === 'PAIR_AB ' && first?.startsWith('Создан ключ идентичности узла в ')) {
+    if (first?.startsWith('Создан ключ идентичности узла в ')) {
       first = (await it.next()).value
     }
-    assert.ok(first?.startsWith(prefix), 'missing receipt participant')
+    assert.ok(first?.startsWith(prefix), 'missing fixture participant')
+    let next
+    if (extra) {
+      const line = (await it.next()).value
+      assert.ok(line?.startsWith(extra), 'missing second contact')
+      next = line.slice(extra.length)
+    }
     const events = []
     const done = (async () => {
       for await (const line of it) events.push(line)
       return code
     })()
-    return { child, record: first.slice(prefix.length), events, done }
+    return { child, record: first.slice(prefix.length), next, events, done }
   }
+  async function close() {
+    for (const { child } of live) if (child.exitCode === null && child.signalCode === null) child.kill()
+    await Promise.allSettled(live.map(p => p.code))
+  }
+  return { start, live, close }
+}
+
+async function receiptPair(fault = '') {
+  const workload = randomBytes(32).toString('hex')
+  const { start, live, close } = fixtureGroup()
   async function endpoint(role, ...args) {
     const p = await start(['demo-quic-session', 'loopback', workload, role, ...args, '--receipt-lab'], 'PAIR_AB ')
     p.record = JSON.parse(p.record)
@@ -328,8 +342,7 @@ async function receiptPair(fault = '') {
     assert.equal(digests.length, 4)
     assert.equal(new Set(digests).size, 1)
   } finally {
-    for (const { child } of live) if (child.exitCode === null && child.signalCode === null) child.kill()
-    await Promise.allSettled(live.map(p => p.code))
+    await close()
   }
 }
 
@@ -339,3 +352,44 @@ test('four-process receipt fails before release on invalid dual approvals', asyn
 })
 test('four-process receipt never starts A if B is unavailable', () => receiptPair('no B'))
 test('four-process receipt without A cannot confirm on an authenticated B', () => receiptPair('no A'))
+
+async function preparedPair(meeting) {
+  const { start, close } = fixtureGroup()
+  try {
+    const link = (role, mover) => start(
+      ['wan-link-check', 'loopback', (meeting ? '--meet-' : '--') + role,
+        ...(mover || !meeting ? ['--prepared'] : [])],
+      'DH_WAN_CONTACT:', mover ? 'DH_WAN_NEXT_CONTACT:' : undefined
+    )
+    const a = await link('move', true)
+    const b = await link('follow', false)
+    assert.ok(a.record !== a.next && a.record.split('/p2p/')[1] === a.next.split('/p2p/')[1])
+    const helper = meeting && await start(['wan-meet', 'loopback', a.record, b.record, '45',
+      '--next', a.next], 'MEET ')
+    a.child.stdin.end(b.record + (meeting ? ' ' + helper.record : '') + '\n')
+    b.child.stdin.end(a.record + ' ' + (meeting ? helper.record : a.next) + '\n')
+    for (const p of [a, b]) {
+      assert.equal(await p.done, 0)
+      const once = event => assert.equal(p.events.filter(x => x === '[WAN] ' + event).length, 1, event)
+      if (meeting) {
+        once('MEET RETRY AGREED')
+        once('DIRECT CONFIRMED AFTER MEETING')
+      } else {
+        once('PREPARED INITIAL VERIFIED')
+        once(p === a ? 'LOCAL MAPPING CHANGED' : 'PEER ADDRESS VERIFIED')
+        once('RECONNECTED')
+      }
+    }
+    if (helper) {
+      assert.equal(await helper.done, 0)
+      assert.deepEqual(helper.events.filter(x => /PROOFS|PREPARED/.test(x)), [
+        'MEET PAIR PROOFS VERIFIED', 'MEET PREPARED CONTACT ATTEMPT', 'MEET PREPARED PAIR VERIFIED'
+      ])
+    }
+  } finally {
+    await close()
+  }
+}
+
+test('prepared port reconnects both existing processes with one approval', () => preparedPair(false))
+test('prepared port re-registers once and both peers verify the new direct route', () => preparedPair(true))

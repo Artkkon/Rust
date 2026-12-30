@@ -1,4 +1,4 @@
-//! Disposable two-party exercise for the pinned helper. No on-disk node,
+//! Disposable direct and meeting exercises. No on-disk node,
 //! approval updates, address handoff after startup, or relay for data.
 use super::{
     connected, meet, path, Approval, Backup, Candidate, End, Error, Link, Local, Mode, Pin,
@@ -8,6 +8,136 @@ use futures::StreamExt;
 use libp2p::{identity::Keypair, swarm::SwarmEvent};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
+
+fn follow_contacts(value: &str, local: bool) -> Result<(Approval, Pin), Error> {
+    let (first, next) = value.split_once(' ').ok_or("missing next contact")?;
+    let approved = approval(first, local, None)?;
+    let next = Pin::parse(next, local)?;
+    if !approved.direct.next_port(&next) {
+        return Err("only a port change is permitted".into());
+    }
+    Ok((approved, next))
+}
+
+// Keep the spare socket reserved (and its WAN mapping checked) until the
+// handoff. Only a trusted startup line can authorize the second destination.
+#[cfg(feature = "demo-quic-fixture")]
+pub(super) async fn prepared(
+    key: &Keypair,
+    local: bool,
+    mode: Mode,
+    meeting: Option<Backup>,
+) -> Result<(), Error> {
+    use std::io::Write;
+    let me = key.public().to_peer_id();
+    let socket = Candidate::reserve(0, local).await?;
+    let initial = socket.location();
+    let spare = if mode == Mode::Move {
+        let next = Candidate::reserve(0, local).await?;
+        if !distinct_port(initial, next.location()) {
+            return Err("no distinct test port on the same host".into());
+        }
+        Some(next)
+    } else {
+        None
+    };
+    socket.announce(me)?;
+    if let Some(next) = &spare {
+        println!(
+            "DH_WAN_NEXT_CONTACT:{}",
+            path::quic_addr(next.public).with(libp2p::multiaddr::Protocol::P2p(me))
+        );
+        std::io::stdout().flush()?;
+    }
+    let input = socket.hold(super::control_line(2 * super::MAX_CONTACT));
+    let value = match &spare {
+        Some(next) => next.hold(input).await?,
+        None => input.await?,
+    };
+    drop(socket);
+    let (approved, target) = if let Some(next) = &spare {
+        let approved = approval(&value, local, meeting)?;
+        if approved.conflicts(me, next.location(), &approved.direct) {
+            return Err("next contact collision".into());
+        }
+        let target = approved.direct.clone();
+        (approved, target)
+    } else {
+        follow_contacts(&value, local)?
+    };
+    if approved.conflicts(me, initial, &approved.direct) || approved.conflicts(me, initial, &target)
+    {
+        return Err("contact collision".into());
+    }
+    if meeting.is_some() {
+        exercise_inner(key, initial, approved, mode, spare).await
+    } else {
+        direct(key, initial, &approved.direct, &target, spare).await
+    }
+}
+
+fn distinct_port(first: Local, second: Local) -> bool {
+    first.bind.ip() == second.bind.ip()
+        && first.bind.port() != second.bind.port()
+        && first.public.ip() == second.public.ip()
+        && first.public.port() != second.public.port()
+}
+
+fn valid_change(peer: &Pin, target: &Pin, initial: Local, here: Local) -> bool {
+    (peer == target && distinct_port(initial, here)) || (peer.next_port(target) && here == initial)
+}
+
+#[cfg(feature = "demo-quic-fixture")]
+async fn direct(
+    key: &Keypair,
+    initial: Local,
+    peer: &Pin,
+    target: &Pin,
+    spare: Option<Candidate>,
+) -> Result<(), Error> {
+    let mut state = Progress::new(Mode::Probe);
+    let first = async {
+        if !matches!(
+            connected(key, initial, peer, [None, None], &mut state, Mode::Probe).await?,
+            End::Complete
+        ) {
+            return Err("initial link not confirmed".into());
+        }
+        state
+            .route
+            .require_continuity()
+            .ok_or("missing approval epoch")?;
+        println!("[WAN] PREPARED INITIAL VERIFIED");
+        sleep(Duration::from_secs(2)).await;
+        Ok::<_, Error>(())
+    };
+    let next = if let Some(next) = spare {
+        next.hold(first).await?;
+        next
+    } else {
+        first.await?;
+        let until = tokio::time::Instant::now() + super::PORT_WAIT;
+        Candidate::rebind(
+            initial.bind.port(),
+            initial.bind.ip().is_loopback(),
+            Some(until),
+        )
+        .await?
+    };
+    let here = next.location();
+    if !valid_change(peer, target, initial, here) {
+        return Err("unexpected prepared address change".into());
+    }
+    drop(next);
+    state.refreshed = true;
+    match connected(key, here, target, [None, None], &mut state, Mode::Probe).await? {
+        End::Complete => {
+            println!("[WAN] RECONNECTED");
+            Ok(())
+        }
+        _ => Err("prepared link not confirmed".into()),
+    }
+}
 
 pub(super) fn approval(value: &str, local: bool, mode: Option<Backup>) -> Result<Approval, Error> {
     let count = match mode {
@@ -80,6 +210,16 @@ pub(super) async fn exercise(
     approved: Approval,
     mode: Mode,
 ) -> Result<(), Error> {
+    exercise_inner(key, initial, approved, mode, None).await
+}
+
+async fn exercise_inner(
+    key: &Keypair,
+    initial: Local,
+    approved: Approval,
+    mode: Mode,
+    spare: Option<Candidate>,
+) -> Result<(), Error> {
     let moving = match mode {
         Mode::Move => true,
         Mode::Follow => false,
@@ -96,27 +236,36 @@ pub(super) async fn exercise(
     let here = if moving || mode == Mode::Probe {
         // Keep polling for the whole observation window so the other
         // participant can receive its own answer before we disconnect.
-        let first = meet_only(key, initial, &approved, &mut state);
-        let observation = if approved.standby.is_some() { 26 } else { 12 };
-        if timeout(Duration::from_secs(observation), first)
-            .await
-            .is_ok()
-            || state.history.endpoints.as_ref() != Some(&baseline)
-            || state.route.peer_epoch().is_none()
-        {
-            return Err("initial meeting not confirmed".into());
-        }
-        if mode == Mode::Probe {
-            println!("[WAN] MEET PEER PROOF VERIFIED");
-            return Ok(());
-        }
-        println!("[WAN] TEST MEETING INTERRUPTED");
-        sleep(Duration::from_secs(12)).await;
-        let next = Candidate::reserve(0, local).await?;
-        let here = Local {
-            bind: next.bind,
-            public: next.public,
+        let observe = async {
+            let first = meet_only(key, initial, &approved, &mut state);
+            let observation = if approved.standby.is_some() { 26 } else { 12 };
+            if timeout(Duration::from_secs(observation), first)
+                .await
+                .is_ok()
+                || state.history.endpoints.as_ref() != Some(&baseline)
+                || state.route.peer_epoch().is_none()
+            {
+                return Err("initial meeting not confirmed".into());
+            }
+            if mode == Mode::Probe {
+                println!("[WAN] MEET PEER PROOF VERIFIED");
+                return Ok(());
+            }
+            println!("[WAN] TEST MEETING INTERRUPTED");
+            sleep(Duration::from_secs(12)).await;
+            Ok::<_, Error>(())
         };
+        let next = if let Some(next) = spare {
+            next.hold(observe).await?;
+            next
+        } else {
+            observe.await?;
+            if mode == Mode::Probe {
+                return Ok(());
+            }
+            Candidate::reserve(0, local).await?
+        };
+        let here = next.location();
         if here.bind.port() == initial.bind.port()
             || here.public == initial.public
             || approved.conflicts(key.public().to_peer_id(), here, peer)
@@ -146,7 +295,10 @@ pub(super) async fn exercise(
         return Err("missing or unexpected updated contact".into());
     }
     match connected(key, here, &target, [None, None], &mut state, Mode::Probe).await? {
-        End::Complete => Ok(()),
+        End::Complete => {
+            println!("[WAN] DIRECT CONFIRMED AFTER MEETING");
+            Ok(())
+        }
         _ => Err("direct confirmation failed".into()),
     }
 }
@@ -156,6 +308,73 @@ mod tests {
     use super::super::{Lan, MAX_CONTACT};
     use super::*;
     use libp2p::multiaddr::Protocol;
+
+    #[test]
+    fn prepared_approval_only_changes_one_port_and_never_the_identity_or_ip() {
+        let a = Keypair::generate_ed25519().public().to_peer_id();
+        let b = Keypair::generate_ed25519().public().to_peer_id();
+        let first = format!("/ip4/127.0.0.1/udp/4310/quic-v1/p2p/{a}");
+        let next = first.replace("4310/", "4311/");
+        let pair = format!("{first} {next}");
+        let (approved, target) = follow_contacts(&pair, true).unwrap();
+        for bad in [
+            first.clone(),
+            format!("{first} {first}"),
+            format!("{pair} {next}"),
+            format!("{first}  {next}"),
+            pair.replace("4311/", "04311/"),
+            pair.replace("4311/", "80/"),
+            format!("{first} {}", next.replace(&a.to_string(), &b.to_string())),
+        ] {
+            assert!(follow_contacts(&bad, true).is_err());
+        }
+        assert!(follow_contacts(&pair, false).is_err());
+        let peer = &approved.direct;
+        let other_ip = Pin {
+            peer: a,
+            addr: path::quic_addr("192.0.2.1:4311".parse().unwrap()),
+        };
+        assert!(!peer.next_port(&other_ip));
+        let here = Local {
+            bind: "127.0.0.1:4400".parse().unwrap(),
+            public: "127.0.0.1:4400".parse().unwrap(),
+        };
+        let changed = Local {
+            bind: "127.0.0.1:4401".parse().unwrap(),
+            public: "127.0.0.1:4401".parse().unwrap(),
+        };
+        assert!(valid_change(peer, &target, here, here));
+        assert!(valid_change(peer, peer, here, changed));
+        assert!(!valid_change(peer, &target, here, changed));
+        assert!(!valid_change(peer, peer, here, here));
+        assert!(!valid_change(
+            peer,
+            peer,
+            here,
+            Local {
+                public: here.public,
+                ..changed
+            }
+        ));
+        assert!(!valid_change(
+            peer,
+            peer,
+            here,
+            Local {
+                bind: here.bind,
+                ..changed
+            }
+        ));
+        assert!(!valid_change(
+            peer,
+            peer,
+            here,
+            Local {
+                public: "192.0.2.1:4401".parse().unwrap(),
+                ..changed
+            }
+        ));
+    }
 
     #[test]
     fn lan_requires_a_canonical_host_in_a_fully_private_subnet() {

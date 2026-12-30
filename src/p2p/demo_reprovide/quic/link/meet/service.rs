@@ -190,7 +190,7 @@ impl Desk {
     }
 }
 
-const USAGE: &str = "wan-meet auto|loopback|passive <first-pin> <second-pin> <45..300 seconds> [--listen <public-ipv4:port> | --bind <private-ipv4:port> --advertise <public-ipv4:port>] [--require-pair] (addresses for passive only, require-pair for passive or loopback)";
+const USAGE: &str = "wan-meet auto|loopback|passive <first-pin> <second-pin> <45..300 seconds> [--listen <public-ipv4:port> | --bind <private-ipv4:port> --advertise <public-ipv4:port>] [--require-pair] (addresses for passive only, require-pair for passive or loopback) or wan-meet auto|loopback <first-pin> <second-pin> <45..300 seconds> --next <first-peer-next-pin>";
 
 fn literal(value: &OsStr) -> Result<SocketAddrV4, Error> {
     let text = value.to_str().ok_or(USAGE)?;
@@ -272,13 +272,75 @@ impl Binding {
 struct Admission {
     seen: [bool; 2],
     paired: bool,
+    prepared: Option<Prepared>,
+}
+
+// Only the startup command can supply a second destination. An overlapping
+// pair must still be fresh at disconnect. Retain the stationary connection
+// and both epochs, never any proofs across the change.
+struct Prepared {
+    next: Pin,
+    switched: Option<(ConnectionId, [super::Nonce; 2])>,
+    verified: bool,
+}
+
+impl Prepared {
+    fn new(a: &Pin, b: &Pin, next: Pin) -> Result<Self, Error> {
+        if !a.next_port(&next) || next.addr == b.addr {
+            return Err("invalid prepared contact".into());
+        }
+        Ok(Self {
+            next,
+            switched: None,
+            verified: false,
+        })
+    }
+
+    fn switch(
+        &mut self,
+        desk: &Desk,
+        peer: PeerId,
+        id: ConnectionId,
+        now: Instant,
+    ) -> Option<&Pin> {
+        let [Some(a), Some(b)] = &desk.live else {
+            return None;
+        };
+        if self.switched.is_some() || peer != self.next.peer || a.id != id || !desk.paired(now) {
+            return None;
+        }
+        self.switched = Some((b.id, [a.epoch?, b.epoch?]));
+        Some(&self.next)
+    }
+
+    fn accepts(&self, pins: &[Pin; 2], peer: PeerId, addr: &Multiaddr) -> bool {
+        if self.switched.is_some() {
+            self.next.matches(peer, addr)
+        } else {
+            pins.iter().any(|pin| pin.matches(peer, addr))
+        }
+    }
+
+    fn permits(&self, i: usize, id: ConnectionId, epoch: super::Nonce) -> bool {
+        self.switched
+            .is_none_or(|(stationary, epochs)| epochs[i] == epoch && (i == 0 || id == stationary))
+    }
 }
 
 impl Admission {
     fn observe(&mut self, desk: &Desk, now: Instant) {
-        if !self.paired && desk.paired(now) {
+        if !desk.paired(now) {
+            return;
+        }
+        if !self.paired {
             self.paired = true;
             println!("MEET PAIR PROOFS VERIFIED");
+        }
+        if let Some(plan) = &mut self.prepared {
+            if plan.switched.is_some() && !plan.verified {
+                plan.verified = true;
+                println!("MEET PREPARED PAIR VERIFIED");
+            }
         }
     }
 
@@ -286,6 +348,9 @@ impl Admission {
         let count = self.seen.iter().filter(|&&seen| seen).count();
         println!("MEET DISTINCT PARTICIPANTS {count}/2");
         println!("MEET EXPIRED");
+        if self.prepared.as_ref().is_some_and(|p| !p.verified) {
+            return Err("prepared pair not confirmed".into());
+        }
         if require_pair && !self.paired {
             return Err("meeting expired without overlapping pair proofs".into());
         }
@@ -299,6 +364,12 @@ pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
         return Err(USAGE.into());
     };
     let key = Keypair::generate_ed25519();
+    let (tail, next) = match tail {
+        [flag, next] if flag == "--next" && matches!(mode.to_str(), Some("auto" | "loopback")) => {
+            (&tail[..0], Some(next))
+        }
+        _ => (tail, None),
+    };
     let (binding, require_pair) = Binding::options(mode, tail, key.public().to_peer_id())?;
     let local = binding == Binding::Loopback;
     let seconds = seconds
@@ -313,6 +384,10 @@ pub(crate) async fn run(args: Vec<OsString>) -> Result<(), Error> {
     }
     let mut stop = crate::node_shutdown::Signals::install()?;
     let mut admission = Admission::default();
+    if let Some(next) = next {
+        let next = Pin::parse(next.to_str().ok_or(USAGE)?, local)?;
+        admission.prepared = Some(Prepared::new(&a, &b, next)?);
+    }
     let task = async {
         let (bind, public) = binding.addresses().await?;
         serve_observed([a, b], key, binding, bind, public, &mut admission).await
@@ -346,6 +421,14 @@ pub(super) async fn serve(
     .await
 }
 
+fn punch(pin: &Pin) -> DialOpts {
+    DialOpts::peer_id(pin.peer)
+        .addresses(vec![pin.addr.clone()])
+        .override_role()
+        .allocate_new_port()
+        .build()
+}
+
 async fn serve_observed(
     pins: [Pin; 2],
     key: Keypair,
@@ -356,6 +439,7 @@ async fn serve_observed(
 ) -> Result<(), Error> {
     if pins
         .iter()
+        .chain(admission.prepared.iter().map(|plan| &plan.next))
         .any(|p| p.addr == public || p.addr == listen || p.peer == key.public().to_peer_id())
     {
         return Err("pair collision".into());
@@ -373,7 +457,11 @@ async fn serve_observed(
     let active = binding == Binding::Auto;
     let limits = ConnectionLimits::default()
         .with_max_pending_incoming(Some(4))
-        .with_max_pending_outgoing(Some(if active { 2 } else { 0 }))
+        .with_max_pending_outgoing(Some(if active {
+            2
+        } else {
+            u32::from(admission.prepared.is_some())
+        }))
         .with_max_established(Some(2))
         .with_max_established_per_peer(Some(1));
     let mut swarm = SwarmBuilder::with_existing_identity(key)
@@ -402,16 +490,15 @@ async fn serve_observed(
             } if listener_id == listener && address == listen => {
                 println!("MEET {}", public.clone().with(Protocol::P2p(desk.broker)));
                 std::io::stdout().flush()?;
-                if active {
+                if active
+                    && admission
+                        .prepared
+                        .as_ref()
+                        .is_none_or(|p| p.switched.is_none())
+                {
                     // Only operator-supplied initial destinations can initiate a punch.
                     for pin in &pins {
-                        swarm.dial(
-                            DialOpts::peer_id(pin.peer)
-                                .addresses(vec![pin.addr.clone()])
-                                .override_role()
-                                .allocate_new_port()
-                                .build(),
-                        )?;
+                        swarm.dial(punch(pin))?;
                     }
                 }
             }
@@ -421,7 +508,12 @@ async fn serve_observed(
                 endpoint,
                 ..
             } => {
-                if endpoint.is_relayed() {
+                if endpoint.is_relayed()
+                    || admission
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|p| !p.accepts(&pins, peer_id, endpoint.get_remote_address()))
+                {
                     swarm.close_connection(connection_id);
                     continue;
                 }
@@ -440,8 +532,16 @@ async fn serve_observed(
                 connection_id,
                 ..
             } => {
+                let retry = admission
+                    .prepared
+                    .as_mut()
+                    .and_then(|p| p.switch(&desk, peer_id, connection_id, Instant::now()));
                 desk.detach(peer_id, connection_id);
                 println!("MEET PARTICIPANT DISCONNECTED");
+                if let Some(next) = retry {
+                    swarm.dial(punch(next))?;
+                    println!("MEET PREPARED CONTACT ATTEMPT");
+                }
             }
             SwarmEvent::Behaviour(ServerEvent::Exchange(rr::Event::Message {
                 peer,
@@ -450,16 +550,25 @@ async fn serve_observed(
                     rr::Message::Request {
                         request, channel, ..
                     },
-            })) => match desk.poll(peer, connection_id, request, Instant::now()) {
-                Ok(reply) => {
-                    admission.observe(&desk, Instant::now());
-                    let _ = swarm.behaviour_mut().exchange.send_response(channel, reply);
+            })) => {
+                if let Some(plan) = &admission.prepared {
+                    if !plan.permits(desk.index(peer)?, connection_id, request.ask.epoch) {
+                        desk.detach(peer, connection_id);
+                        swarm.close_connection(connection_id);
+                        continue;
+                    }
                 }
-                Err(_) => {
-                    desk.detach(peer, connection_id);
-                    swarm.close_connection(connection_id);
+                match desk.poll(peer, connection_id, request, Instant::now()) {
+                    Ok(reply) => {
+                        admission.observe(&desk, Instant::now());
+                        let _ = swarm.behaviour_mut().exchange.send_response(channel, reply);
+                    }
+                    Err(_) => {
+                        desk.detach(peer, connection_id);
+                        swarm.close_connection(connection_id);
+                    }
                 }
-            },
+            }
             SwarmEvent::ListenerError { .. } | SwarmEvent::ListenerClosed { .. } => {
                 return Err("pair listener closed".into())
             }
@@ -578,6 +687,63 @@ mod tests {
         }
         assert!(parse("passive", &["--bind", public, "--advertise", public]).is_err());
         assert!(parse("passive", &["--bind", private, "--advertise", private]).is_err());
+    }
+
+    #[test]
+    fn prepared_attempt_requires_live_pair_and_is_consumed_once() {
+        let peer = || Keypair::generate_ed25519().public().to_peer_id();
+        let (a, b) = (peer(), peer());
+        let pin = |peer, port| Pin {
+            peer,
+            addr: path::quic_addr(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port)),
+        };
+        let pins = [pin(a, 4310), pin(b, 4311)];
+        let next = pin(a, 4312);
+        for bad in [pins[0].clone(), pin(a, 4311), pin(b, 4312)] {
+            assert!(Prepared::new(&pins[0], &pins[1], bad).is_err());
+        }
+        let mut plan = Prepared::new(&pins[0], &pins[1], next.clone()).unwrap();
+        let ca = ConnectionId::new_unchecked(1);
+        let cb = ConnectionId::new_unchecked(2);
+        let other = ConnectionId::new_unchecked(3);
+        let mut desk = Desk {
+            broker: peer(),
+            peers: [a, b],
+            live: [None, None],
+            local: true,
+        };
+        let now = Instant::now();
+        let expires = now + VALID;
+        assert!(plan.accepts(&pins, a, &pins[0].addr));
+        assert!(!plan.accepts(&pins, a, &next.addr));
+        desk.attach(a, ca, &pins[0].addr).unwrap();
+        desk.live[0].as_mut().unwrap().epoch = Some([1; 16]);
+        desk.live[0].as_mut().unwrap().proved_until = Some(expires);
+        assert!(plan.switch(&desk, a, ca, now).is_none());
+        desk.attach(b, cb, &pins[1].addr).unwrap();
+        desk.live[1].as_mut().unwrap().epoch = Some([2; 16]);
+        assert!(plan.switch(&desk, a, ca, now).is_none());
+        desk.live[1].as_mut().unwrap().proved_until = Some(expires);
+        assert!(plan.switch(&desk, a, ca, expires).is_none());
+        assert!(plan.switch(&desk, b, cb, now).is_none());
+        assert!(plan.switch(&desk, a, other, now).is_none());
+        assert!(plan.switch(&desk, a, ca, now) == Some(&next));
+        assert!(plan.switch(&desk, a, ca, now).is_none());
+        assert!(plan.accepts(&pins, a, &next.addr));
+        assert!(!plan.accepts(&pins, a, &pins[0].addr));
+        assert!(!plan.accepts(&pins, b, &pins[1].addr));
+        assert!(plan.permits(0, other, [1; 16]));
+        assert!(!plan.permits(0, other, [3; 16]));
+        assert!(plan.permits(1, cb, [2; 16]));
+        assert!(!plan.permits(1, other, [2; 16]));
+        desk.detach(a, ca);
+        let mut admission = Admission {
+            prepared: Some(plan),
+            paired: true,
+            seen: [true, true],
+        };
+        admission.observe(&desk, now);
+        assert!(admission.expired(false).is_err());
     }
 
     #[test]

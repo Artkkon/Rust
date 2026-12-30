@@ -481,6 +481,13 @@ struct Candidate {
 }
 
 impl Candidate {
+    fn location(&self) -> Local {
+        Local {
+            bind: self.bind,
+            public: self.public,
+        }
+    }
+
     async fn reserve(port: u16, local: bool) -> Result<Self, Error> {
         Self::rebind(port, local, None).await
     }
@@ -547,6 +554,17 @@ impl Candidate {
         Ok(())
     }
 
+    async fn hold<T>(
+        &self,
+        wait: impl std::future::Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        if self.bind == self.public {
+            wait.await
+        } else {
+            stun::hold(&self.socket, self.public, wait).await
+        }
+    }
+
     async fn ready(
         self,
         remote: &mut watch::Receiver<Option<Approval>>,
@@ -561,21 +579,11 @@ impl Candidate {
         };
         // Direct fixtures advertise the bound socket itself. WAN always
         // maps a private bind to a different public endpoint through STUN.
-        let pin = if self.bind == self.public {
-            wait.await?
-        } else {
-            stun::hold(&self.socket, self.public, wait).await?
-        };
+        let pin = self.hold(wait).await?;
         if pin.direct.addr == quic_addr(self.public) || pin.direct.addr == quic_addr(self.bind) {
             return Err("contact endpoint collision".into());
         }
-        Ok((
-            Local {
-                bind: self.bind,
-                public: self.public,
-            },
-            pin,
-        ))
+        Ok((self.location(), pin))
     }
 }
 
@@ -984,6 +992,10 @@ async fn connected(
                         return Err("duplicate link".into());
                     }
                     observed = progress.route.candidate(pin, local, peer_id, &endpoint);
+                    #[cfg(any(test, feature = "demo-quic-fixture"))]
+                    if mode == Mode::Probe && observed.as_ref() != Some(pin) {
+                        return Ok(End::Rejected);
+                    }
                     if observed.is_none() {
                         if progress.proof.is_some() {
                             return Ok(End::Rejected);
@@ -1071,7 +1083,6 @@ async fn connected(
                             Mode::Probe => {
                                 replies = replies.saturating_add(1);
                                 if replies >= 2 {
-                                    println!("[WAN] DIRECT CONFIRMED AFTER MEETING");
                                     finishing = true;
                                 }
                             }
@@ -1113,10 +1124,29 @@ async fn connected(
 }
 
 #[cfg(feature = "demo-quic-fixture")]
+async fn control_line(limit: usize) -> Result<String, Error> {
+    use std::io::BufRead;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let mut line = Vec::new();
+        let mut reader = std::io::stdin().lock().take((limit + 1) as u64);
+        if reader.read_until(b'\n', &mut line).is_ok() {
+            let _ = send.send(line);
+        }
+    })?;
+    let line = receive.await?;
+    if line.len() > limit {
+        return Err("oversized contact".into());
+    }
+    let raw = std::str::from_utf8(&line).map_err(|_| "invalid contact")?;
+    let value = raw.strip_suffix('\n').ok_or("missing contact")?;
+    Ok(value.strip_suffix('\r').unwrap_or(value).to_owned())
+}
+
+#[cfg(feature = "demo-quic-fixture")]
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
-    use std::io::BufRead;
-    let usage = "wan-link-check auto|loopback [--move|--follow|--meet-check|--meet-move [--standby]|--meet-follow [--standby]] or wan-link-check lan --bind <private-ipv4/prefix>";
+    let usage = "wan-link-check auto|loopback [--move [--prepared]|--follow [--prepared]|--meet-check|--meet-move [--standby|--prepared]|--meet-follow [--standby]] or wan-link-check lan --bind <private-ipv4/prefix>";
     let [transport, flags @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -1126,6 +1156,16 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
         }
         (Some("auto" | "loopback"), _) => None,
         _ => return Err(usage.into()),
+    };
+    let (flags, prepared) = match flags {
+        [role, option]
+            if option == "--prepared"
+                && lan.is_none()
+                && matches!(role.to_str(), Some("--move" | "--follow" | "--meet-move")) =>
+        {
+            (&flags[..1], true)
+        }
+        _ => (flags, false),
     };
     let (mode, meeting) = match flags {
         _ if lan.is_some() => (Mode::Check, None),
@@ -1160,6 +1200,9 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     let mut stop = crate::node_shutdown::Signals::install()?;
     let test = async {
         let key = Keypair::generate_ed25519();
+        if prepared {
+            return probe::prepared(&key, local, mode, meeting).await;
+        }
         let (tx, mut rx) = watch::channel(None);
         let limit = match meeting {
             Some(Backup::MeetDual) => MAX_CONTACT * 3,
@@ -1167,24 +1210,10 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
             None => MAX_CONTACT,
         };
         let input = async {
-            let (send, receive) = tokio::sync::oneshot::channel();
-            std::thread::Builder::new().spawn(move || {
-                let mut line = Vec::new();
-                let mut reader = std::io::stdin().lock().take((limit + 1) as u64);
-                if reader.read_until(b'\n', &mut line).is_ok() {
-                    let _ = send.send(line);
-                }
-            })?;
-            let line = receive.await?;
-            if line.len() > limit {
-                return Err("oversized contact".into());
-            }
-            let raw = std::str::from_utf8(&line).map_err(|_| "invalid contact")?;
-            let value = raw.strip_suffix('\n').ok_or("missing contact")?;
-            let value = value.strip_suffix('\r').unwrap_or(value);
+            let value = control_line(limit).await?;
             let approved = match lan {
-                Some(subnet) => subnet.approval(value)?,
-                None => probe::approval(value, local, meeting)?,
+                Some(subnet) => subnet.approval(&value)?,
+                None => probe::approval(&value, local, meeting)?,
             };
             tx.send(Some(approved)).map_err(|_| "contact rejected")?;
             std::future::pending::<Result<(), Error>>().await
