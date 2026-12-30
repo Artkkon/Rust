@@ -41,8 +41,16 @@ enum Step {
     Commit,
     After,
     Finish,
+    Stay,
+    ConfirmOld,
 }
 use Step::*;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Switched,
+    OriginalVerified,
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -223,7 +231,9 @@ impl Wire {
         }
     }
 
-    async fn connect(&mut self, pin: &Pin, moving: bool) -> Result<ConnectionId, Error> {
+    // None is reserved for the transport's typed handshake timeout on this
+    // exact dial. An identity, protocol or listener error ends the exercise.
+    async fn connect(&mut self, pin: &Pin, moving: bool) -> Result<Option<ConnectionId>, Error> {
         let dial = DialOpts::peer_id(self.peer)
             .condition(PeerCondition::Always)
             .addresses(vec![pin.addr.clone()]);
@@ -245,17 +255,29 @@ impl Wire {
                     && !endpoint.is_relayed()
                     && pin.matches(peer_id, endpoint.get_remote_address()) =>
                 {
-                    return Ok(connection_id)
+                    return Ok(Some(connection_id))
+                }
+                SwarmEvent::OutgoingConnectionError {
+                    connection_id,
+                    error,
+                    ..
+                } if connection_id == expected && path::helper_timed_out(pin, &error) => {
+                    return Ok(None)
                 }
                 SwarmEvent::Behaviour(path::EndpointEvent::Rpc(ControlEvent::Exchange(
                     rr::Event::ResponseSent { .. },
                 ))) => {}
-                SwarmEvent::ConnectionEstablished { .. }
-                | SwarmEvent::ConnectionClosed { .. }
-                | SwarmEvent::OutgoingConnectionError { .. }
-                | SwarmEvent::ListenerError { .. }
-                | SwarmEvent::ListenerClosed { .. }
-                | SwarmEvent::Behaviour(_) => return Err("live connection failed".into()),
+                SwarmEvent::ConnectionEstablished { .. } => {
+                    return Err("unexpected live endpoint".into())
+                }
+                SwarmEvent::ConnectionClosed { .. } => return Err("live connection closed".into()),
+                SwarmEvent::OutgoingConnectionError { .. } => {
+                    return Err("live handshake failed".into())
+                }
+                SwarmEvent::ListenerError { .. } | SwarmEvent::ListenerClosed { .. } => {
+                    return Err("live listener closed".into())
+                }
+                SwarmEvent::Behaviour(_) => return Err("unexpected live control event".into()),
                 _ => {}
             }
         }
@@ -328,6 +350,17 @@ impl Wire {
     }
 }
 
+async fn confirm_original(
+    old: &mut Wire,
+    first: ConnectionId,
+    session: &mut Session,
+) -> Result<Outcome, Error> {
+    for step in [Stay, ConfirmOld] {
+        old.ask(first, session, step, None).await?;
+    }
+    Ok(Outcome::OriginalVerified)
+}
+
 // In both roles the first link is still required after two challenges on
 // the second link. A final request crosses back to the original connection.
 async fn move_port(
@@ -336,7 +369,7 @@ async fn move_port(
     peer: &Pin,
     mut old: Wire,
     first: ConnectionId,
-) -> Result<(), Error> {
+) -> Result<Outcome, Error> {
     let mut session = Session::new();
     for step in [Hello, Initial] {
         old.ask(first, &mut session, step, None).await?;
@@ -367,7 +400,11 @@ async fn move_port(
         let mut new = old.guard(Wire::listen(key, next, peer, true)).await?;
         old.ask(first, &mut session, Open, None).await?;
         println!("[WAN] LIVE PORT ATTEMPT");
-        let second = old.guard(new.connect(peer, true)).await?;
+        let Some(second) = old.guard(new.connect(peer, true)).await? else {
+            println!("[WAN] LIVE NEW HANDSHAKE TIMED OUT");
+            drop(new);
+            return confirm_original(&mut old, first, &mut session).await;
+        };
         for step in [Probe, Verify] {
             old.guard(new.ask(second, &mut session, step, None)).await?;
         }
@@ -381,27 +418,34 @@ async fn move_port(
             new.ask(second, &mut session, step, None).await?;
         }
         println!("[WAN] LOCAL MAPPING CHANGED");
-        Ok::<_, Error>(())
+        Ok(Outcome::Switched)
     })
     .await?
 }
 
 fn path_for(step: Step, old: ConnectionId, new: Option<ConnectionId>) -> Option<ConnectionId> {
     match step {
-        Hello | Initial | Offer | Open | Overlap => Some(old),
+        Hello | Initial | Offer | Open | Overlap | Stay | ConfirmOld => Some(old),
         Probe | Verify | Commit | After | Finish => new.filter(|id| *id != old),
     }
 }
 
-async fn follow(here: Local, peer: &Pin, mut wire: Wire, first: ConnectionId) -> Result<(), Error> {
+async fn follow(
+    here: Local,
+    peer: &Pin,
+    mut wire: Wire,
+    first: ConnectionId,
+) -> Result<Outcome, Error> {
     let mut session = Session::new();
     let mut next = None;
     let mut second = None;
     let mut closed = false;
     let mut expires = Instant::now() + Duration::from_secs(15);
-    for step in [
+    let mut steps: &[Step] = &[
         Hello, Initial, Offer, Open, Probe, Verify, Overlap, Commit, After, Finish,
-    ] {
+    ];
+    while let Some((&step, rest)) = steps.split_first() {
+        steps = rest;
         let expected = path_for(step, first, second).ok_or("missing live connection")?;
         let (id, req, channel) = loop {
             match timeout_at(expires, wire.event()).await?? {
@@ -454,9 +498,13 @@ async fn follow(here: Local, peer: &Pin, mut wire: Wire, first: ConnectionId) ->
         if step == Open {
             let pin = consume_port(&mut next, expires, Instant::now())?;
             println!("[WAN] LIVE PORT ATTEMPT");
-            second = Some(timeout_at(expires, wire.connect(&pin, false)).await??);
+            second = timeout_at(expires, wire.connect(&pin, false)).await??;
+            if second.is_none() {
+                println!("[WAN] LIVE NEW HANDSHAKE TIMED OUT");
+                steps = &[Stay, ConfirmOld];
+            }
         }
-        if step == Finish {
+        if matches!(step, Finish | ConfirmOld) {
             loop {
                 match timeout_at(expires, wire.event()).await?? {
                     Event::Sent(link, sent) if link == expected && sent == id => break,
@@ -469,10 +517,14 @@ async fn follow(here: Local, peer: &Pin, mut wire: Wire, first: ConnectionId) ->
                 Ok(Ok(Event::Closed(link))) if link == expected => {}
                 _ => return Err("unexpected live completion".into()),
             }
+            if step == ConfirmOld {
+                return Ok(Outcome::OriginalVerified);
+            }
             println!("[WAN] PEER ADDRESS VERIFIED");
+            return Ok(Outcome::Switched);
         }
     }
-    Ok(())
+    Err("incomplete live exchange".into())
 }
 
 pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), Error> {
@@ -496,7 +548,10 @@ pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), 
     })?;
     let exchange = async {
         let mut wire = Wire::listen(key, here, peer, moving).await?;
-        let first = wire.connect(peer, moving).await?;
+        let first = wire
+            .connect(peer, moving)
+            .await?
+            .ok_or("initial live handshake timed out")?;
         if moving {
             move_port(key, here, peer, wire, first).await
         } else {
@@ -510,7 +565,10 @@ pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), 
             Err("live approval revoked".into())
         }
         result = exchange => {
-            result?;
+            if result? == Outcome::OriginalVerified {
+                println!("[WAN] LIVE ORIGINAL VERIFIED");
+                return Err("live switch incomplete".into());
+            }
             println!("[WAN] LIVE SWITCH VERIFIED");
             std::io::stdout().flush()?;
             Ok(())
@@ -521,6 +579,75 @@ pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unanswered_new_port_requires_two_fresh_replies_on_the_still_open_original() {
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let reserve = || Candidate::reserve(0, true);
+        let (left, right, spare, sink) = (
+            reserve().await.unwrap(),
+            reserve().await.unwrap(),
+            reserve().await.unwrap(),
+            reserve().await.unwrap(),
+        );
+        let (here, there, next) = (left.location(), right.location(), spare.location());
+        let pa = Pin {
+            peer: a.public().to_peer_id(),
+            addr: quic_addr(here.public),
+        };
+        let pb = Pin {
+            peer: b.public().to_peer_id(),
+            addr: quic_addr(there.public),
+        };
+        // A bound, silent loopback UDP socket simulates loss only on the
+        // additional route. No production flag can substitute this destination.
+        let silent = Pin {
+            peer: pb.peer,
+            addr: quic_addr(sink.public),
+        };
+        drop((left, right, spare));
+        let mover = async {
+            let mut old = Wire::listen(&a, here, &pb, true).await?;
+            let first = old
+                .connect(&pb, true)
+                .await?
+                .ok_or("first link timed out")?;
+            let mut session = Session::new();
+            for step in [Hello, Initial, Offer] {
+                old.ask(
+                    first,
+                    &mut session,
+                    step,
+                    (step == Offer).then_some(next.public.port()),
+                )
+                .await?;
+            }
+            let mut new = Wire::listen(&a, next, &silent, true).await?;
+            old.ask(first, &mut session, Open, None).await?;
+            assert!(old.guard(new.connect(&silent, true)).await?.is_none());
+            drop(new);
+            confirm_original(&mut old, first, &mut session).await
+        };
+        let follower = async {
+            let mut wire = Wire::listen(&b, there, &pa, false).await?;
+            let first = wire
+                .connect(&pa, false)
+                .await?
+                .ok_or("first peer timed out")?;
+            follow(there, &pa, wire, first).await
+        };
+        let result = timeout(Duration::from_secs(25), async {
+            tokio::try_join!(mover, follower)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            result,
+            (Outcome::OriginalVerified, Outcome::OriginalVerified)
+        );
+    }
 
     #[test]
     fn port_is_single_use_expires_at_deadline_and_preserves_the_pinned_host() {
@@ -599,7 +726,7 @@ mod tests {
     fn overlap_must_cross_back_to_the_original_connection_before_commit() {
         let old = ConnectionId::new_unchecked(1);
         let new = ConnectionId::new_unchecked(2);
-        for step in [Hello, Initial, Offer, Open, Overlap] {
+        for step in [Hello, Initial, Offer, Open, Overlap, Stay, ConfirmOld] {
             assert_eq!(path_for(step, old, Some(new)), Some(old));
         }
         for step in [Probe, Verify, Commit, After, Finish] {

@@ -369,6 +369,8 @@ This opt-in `demo-quic-fixture` exercise uses two disposable peers. Both operato
 
 After building the fixture binary, run `node --test --test-name-pattern="live port" tools/demo_quic_pair.test.cjs` to check the switch and both revocation paths on loopback. The exercise requires the original connection throughout negotiation. It makes no claim about sudden network loss, continued data delivery or automatic switching in Desktop.
 
+If both sides observe a QUIC handshake timeout on the exact new contact, each reports `LIVE NEW HANDSHAKE TIMED OUT`. They can then complete two fresh exchanges on the still-open original connection within the existing deadline. Require `LIVE ORIGINAL VERIFIED` at both ends for this outcome. The switch remains incomplete and both diagnostics exit 1. Identity errors, an initial timeout, revocation and mismatched messages cannot select this outcome. Run `cargo test --locked --offline --bin rust --features demo-quic-fixture unanswered_new_port` to reproduce loss on only the additional path using a silent loopback UDP socket.
+
 ### WAN heartbeat over a pinned relay
 
 The ordinary `rust p2p <port>` process can use one explicitly approved Circuit Relay v2 session when a direct QUIC handshake times out. Both nodes need the `demo-quic` build, the peer and contact settings above, and `DECENTRALHOST_WAN_ROAM=1`. The control channel cannot fetch a snapshot or host a workload.
