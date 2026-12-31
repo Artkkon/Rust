@@ -41,7 +41,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev patchelf libayatana-appindicator3-dev
       - name: Check formatting of the manifest, sandbox and WAN link
-        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/node_startup.rs src/p2p/listeners.rs tests/node_startup.rs desktop/src-tauri/src/node_launch.rs src/p2p/demo_reprovide/stun.rs src/p2p/demo_reprovide/quic.rs src/p2p/demo_reprovide/grant.rs src/p2p/demo_reprovide/quic/ack_lab.rs src/p2p/demo_reprovide/quic/ack_lab/pair.rs src/p2p/demo_reprovide/quic/session.rs src/p2p/demo_reprovide/quic/session/receipt.rs src/p2p/demo_reprovide/quic/ack_lab/restart.rs src/p2p/demo_reprovide/quic/link.rs src/p2p/demo_reprovide/quic/link/auto.rs src/p2p/demo_reprovide/quic/link/lan.rs src/p2p/demo_reprovide/quic/link/live.rs src/p2p/demo_reprovide/quic/link/mobility.rs src/p2p/demo_reprovide/quic/link/probe.rs src/p2p/demo_reprovide/quic/link/meet.rs src/p2p/demo_reprovide/quic/link/meet/service.rs src/p2p/demo_reprovide/quic/link/meet/tests.rs src/p2p/demo_reprovide/quic/path.rs src/p2p/demo_reprovide/quic/hub.rs desktop/src-tauri/src/wan.rs
+        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/node_startup.rs src/p2p/listeners.rs tests/node_startup.rs desktop/src-tauri/src/node_launch.rs src/p2p/demo_reprovide/stun.rs src/p2p/demo_reprovide/quic.rs src/p2p/demo_reprovide/grant.rs src/p2p/demo_reprovide/quic/ack_lab.rs src/p2p/demo_reprovide/quic/ack_lab/pair.rs src/p2p/demo_reprovide/quic/session.rs src/p2p/demo_reprovide/quic/session/receipt.rs src/p2p/demo_reprovide/quic/ack_lab/restart.rs src/p2p/demo_reprovide/quic/link.rs src/p2p/demo_reprovide/quic/link/auto.rs src/p2p/demo_reprovide/quic/link/lan.rs src/p2p/demo_reprovide/quic/link/live.rs src/p2p/demo_reprovide/quic/link/mobility.rs src/p2p/demo_reprovide/quic/link/probe.rs src/p2p/demo_reprovide/quic/link/meet.rs src/p2p/demo_reprovide/quic/link/meet/service.rs src/p2p/demo_reprovide/quic/link/meet/tests.rs src/p2p/demo_reprovide/quic/path.rs src/p2p/demo_reprovide/quic/hub.rs desktop/src-tauri/src/wan.rs src/p2p/neighbor.rs desktop/src-tauri/src/wan_process.rs
       - name: Check desktop frontend syntax
         run: |
           for file in desktop/ui/*.js; do
@@ -76,6 +76,10 @@ jobs:
         run: cargo check --locked --all-targets --features demo-quic
       - name: Test Desktop backend and node startup
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Suspend a neighbour with the ordinary Linux host
+        run: |
+          cargo build --locked --bin rust --features demo-quic
+          DH_TEST_BIN="$PWD/target/debug/rust" cargo test --manifest-path desktop/src-tauri/Cargo.toml desktop_suspends_only -- --ignored
 
   test-windows:
     name: Test and build Desktop installer (Windows)
@@ -87,7 +91,7 @@ jobs:
       - name: Generate Tauri icon resource
         run: python scripts/generate-windows-icon.py
       - name: Check formatting of the manifest, sandbox and WAN link
-        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/node_startup.rs src/p2p/listeners.rs tests/node_startup.rs desktop/src-tauri/src/node_launch.rs src/p2p/demo_reprovide/stun.rs src/p2p/demo_reprovide/quic.rs src/p2p/demo_reprovide/grant.rs src/p2p/demo_reprovide/quic/ack_lab.rs src/p2p/demo_reprovide/quic/ack_lab/pair.rs src/p2p/demo_reprovide/quic/session.rs src/p2p/demo_reprovide/quic/session/receipt.rs src/p2p/demo_reprovide/quic/ack_lab/restart.rs src/p2p/demo_reprovide/quic/link.rs src/p2p/demo_reprovide/quic/link/auto.rs src/p2p/demo_reprovide/quic/link/lan.rs src/p2p/demo_reprovide/quic/link/live.rs src/p2p/demo_reprovide/quic/link/mobility.rs src/p2p/demo_reprovide/quic/link/probe.rs src/p2p/demo_reprovide/quic/link/meet.rs src/p2p/demo_reprovide/quic/link/meet/service.rs src/p2p/demo_reprovide/quic/link/meet/tests.rs src/p2p/demo_reprovide/quic/path.rs src/p2p/demo_reprovide/quic/hub.rs desktop/src-tauri/src/wan.rs
+        run: rustfmt --edition 2021 --config skip_children=true --check src/manifest.rs src/manifest_cli.rs src/runtime.rs tests/manifest_cli.rs src/node_startup.rs src/p2p/listeners.rs tests/node_startup.rs desktop/src-tauri/src/node_launch.rs src/p2p/demo_reprovide/stun.rs src/p2p/demo_reprovide/quic.rs src/p2p/demo_reprovide/grant.rs src/p2p/demo_reprovide/quic/ack_lab.rs src/p2p/demo_reprovide/quic/ack_lab/pair.rs src/p2p/demo_reprovide/quic/session.rs src/p2p/demo_reprovide/quic/session/receipt.rs src/p2p/demo_reprovide/quic/ack_lab/restart.rs src/p2p/demo_reprovide/quic/link.rs src/p2p/demo_reprovide/quic/link/auto.rs src/p2p/demo_reprovide/quic/link/lan.rs src/p2p/demo_reprovide/quic/link/live.rs src/p2p/demo_reprovide/quic/link/mobility.rs src/p2p/demo_reprovide/quic/link/probe.rs src/p2p/demo_reprovide/quic/link/meet.rs src/p2p/demo_reprovide/quic/link/meet/service.rs src/p2p/demo_reprovide/quic/link/meet/tests.rs src/p2p/demo_reprovide/quic/path.rs src/p2p/demo_reprovide/quic/hub.rs desktop/src-tauri/src/wan.rs src/p2p/neighbor.rs desktop/src-tauri/src/wan_process.rs
       - name: Check desktop frontend syntax
         shell: pwsh
         run: |
@@ -129,6 +133,11 @@ jobs:
         run: ./scripts/prepare-windows-package.ps1
       - name: Test Desktop backend and node startup
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Suspend a neighbour with the packaged Windows host
+        shell: pwsh
+        run: |
+          $env:DH_TEST_BIN = (Resolve-Path 'desktop/src-tauri/resources/decentralhost.exe').Path
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml desktop_suspends_only -- --ignored
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
       - name: Build Windows NSIS installer

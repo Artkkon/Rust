@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod demo_reprovide;
+mod neighbor;
 mod relay_reservation;
 use relay_reservation::RelayPool;
 
@@ -616,8 +617,8 @@ pub async fn run_p2p_node(
     #[cfg(all(feature = "demo-quic", any(windows, target_os = "linux")))]
     let wan = demo_reprovide::quic::link::for_node(&action, &keypair, listen_port);
     #[cfg(not(all(feature = "demo-quic", any(windows, target_os = "linux"))))]
-    let wan = std::future::pending::<()>();
-    tokio::pin!(wan);
+    let wan = None::<std::future::Pending<()>>;
+    let mut neighbor = neighbor::Supervisor::new(wan);
     let mut swarm = build_hosting_swarm(keypair).await?;
 
     let tcp_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port).parse()?;
@@ -673,7 +674,7 @@ pub async fn run_p2p_node(
 
     loop {
         tokio::select! {
-            _ = &mut wan => return Err("WAN supervisor ended unexpectedly".into()),
+            _ = neighbor.run() => return Err("WAN supervisor ended unexpectedly".into()),
             signal = shutdown.wait() => {
                 let signal = signal?;
                 println!("[SHUTDOWN] Получен {signal}; прекращаем сетевую обработку");
@@ -830,6 +831,8 @@ pub async fn run_p2p_node(
                                             peers_targeted: None,
                                             error_code: Some("unsupported_protocol_version".to_string()),
                                         }
+                                    } else if request.command == "suspend_neighbor" {
+                                        neighbor.suspend(&request)
                                     } else if request.command != "update_host_offer" {
                                         LocalControlResponse {
                                             command_id: request.command_id.clone(),

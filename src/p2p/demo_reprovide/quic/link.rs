@@ -440,7 +440,7 @@ pub(crate) fn for_node(
     action: &crate::p2p::NodeAction,
     key: &Keypair,
     port: u16,
-) -> impl std::future::Future<Output = ()> + 'static {
+) -> Option<impl std::future::Future<Output = ()> + 'static> {
     let wan = [
         "DECENTRALHOST_WAN_PEER",
         "DECENTRALHOST_WAN_CONTACT",
@@ -457,23 +457,31 @@ pub(crate) fn for_node(
     let auto_port = std::env::var_os("DECENTRALHOST_AUTO_LAN_PORT");
     let enabled = matches!(action, crate::p2p::NodeAction::ListenOnly)
         && (auto_port.is_some() || wan.iter().chain(&lan).any(Option::is_some));
-    let key = enabled.then(|| key.clone());
-    async move {
-        if let Some(key) = key {
-            if port >= 1024 {
-                let me = key.public().to_peer_id();
-                if let Some(value) = auto_port {
-                    if let Some(pair) = auto::Pair::parse(me, port, &value, wan, lan) {
-                        pair.run(&key).await;
-                    }
-                } else if let Some(link) = NodeLink::parse(me, wan, lan) {
-                    link.run(&key, port).await;
-                }
-            }
-            status("rejected");
-        }
-        std::future::pending::<()>().await
+    if !enabled {
+        return None;
     }
+    enum Config {
+        Auto(auto::Pair),
+        Single(NodeLink),
+    }
+    let me = key.public().to_peer_id();
+    let configured = match auto_port {
+        Some(value) => auto::Pair::parse(me, port, &value, wan, lan).map(Config::Auto),
+        None => NodeLink::parse(me, wan, lan).map(Config::Single),
+    };
+    let Some(configured) = configured.filter(|_| port >= 1024) else {
+        status("rejected");
+        return None;
+    };
+    let key = key.clone();
+    Some(async move {
+        match configured {
+            Config::Auto(pair) => pair.run(&key).await,
+            Config::Single(link) => link.run(&key, port).await,
+        }
+        status("rejected");
+        std::future::pending::<()>().await
+    })
 }
 
 struct Candidate {
@@ -1640,6 +1648,88 @@ mod tests {
         assert!(read_contact(&path, id, Scope::Wan, None).is_none());
         std::fs::remove_file(&path).unwrap();
         assert!(read_contact(&path, id, Scope::Wan, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn suspend_neighbor_releases_verified_udp_and_does_not_resume_on_reissue() {
+        use crate::p2p::{neighbor::Supervisor, parse_local_control_command};
+        let dir = tempfile::tempdir().unwrap();
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let left = Candidate::reserve(0, true).await.unwrap();
+        let right = Candidate::reserve(0, true).await.unwrap();
+        let (here, there) = (left.bind, right.bind);
+        let file = dir.path().join("neighbor");
+        let remote = destination(b.public().to_peer_id(), there);
+        let contact = remote.full().to_string();
+        std::fs::write(&file, &contact).unwrap();
+        let link = NodeLink {
+            peer: remote.peer,
+            path: file.clone(),
+            scope: Scope::Loopback,
+            roaming: false,
+            backup: None,
+        };
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let local = TEST_STATUS.scope(tx, link.run(&a, here.port()));
+        let mut supervisor = Supervisor::new(Some(local));
+        let (_hold, rx) = watch::channel(Some(Approval::direct(destination(
+            a.public().to_peer_id(),
+            here,
+        ))));
+        let partner = supervise(
+            &b,
+            there.port(),
+            Some(Ipv4Addr::LOCALHOST),
+            rx,
+            Mode::Node {
+                roaming: false,
+                backup: None,
+            },
+        );
+        tokio::pin!(partner);
+        drop((left, right));
+        timeout(Duration::from_secs(18), async {
+            loop {
+                tokio::select! {
+                    _ = supervisor.run() => panic!("supervisor ended"),
+                    _ = &mut partner => panic!("partner ended"),
+                    event = events.recv() => if event.unwrap() == "verified" { break },
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let request = parse_local_control_command(
+            r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"suspend_neighbor","payload":{"query":""}}"#
+        ).unwrap();
+        assert_eq!(supervisor.suspend(&request).status, "neighbor_suspended");
+        assert!(events.is_closed());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), contact);
+        // QUIC may drain asynchronously. Test actual port reuse separately
+        // from the local acknowledgement that the supervisor was dropped.
+        let socket = timeout(Duration::from_secs(12), async {
+            loop {
+                match UdpSocket::bind(here).await {
+                    Ok(socket) => break socket,
+                    Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                        sleep(Duration::from_millis(100)).await
+                    }
+                    Err(err) => panic!("bind failed: {:?}", err.kind()),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(socket);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, contact).unwrap();
+        assert!(timeout(Duration::from_millis(2300), supervisor.run())
+            .await
+            .is_err());
+        assert!(UdpSocket::bind(here).await.is_ok());
+        assert_eq!(supervisor.suspend(&request).status, "neighbor_suspended");
     }
 
     #[tokio::test]

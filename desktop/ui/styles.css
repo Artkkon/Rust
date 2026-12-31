@@ -135,6 +135,12 @@ button {white-space: normal; overflow-wrap: anywhere}
 #replica-help, #estimate-form p, #manifest-form p {max-width: 78ch; line-height: 1.55}
 .panel {padding: var(--pad)}
 .panel-note {line-height: 1.6}
+#wan-controls {display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:10px 0}
+#wan-notice {flex:1 1 190px; color:var(--muted); font-size:12px; line-height:1.5}
+#wan-controls button {padding:8px 12px; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:8px; cursor:pointer}
+#wan-controls button:hover, #wan-controls button:focus-visible {border-color:var(--accent)}
+#wan-controls #wan-confirm {color:var(--warning); border-color:currentColor}
+#wan-controls[hidden], #wan-controls button[hidden] {display:none}
 .metric-grid, .content-grid, .monitor-layout, .monitor-column,
 .settings-grid, .tenant #planner {gap: var(--gap)}
 .metric-grid {margin-bottom: var(--gap)}

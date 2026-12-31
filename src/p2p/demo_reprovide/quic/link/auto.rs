@@ -353,6 +353,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suspend_neighbor_cancels_both_attempts_and_queued_proofs() {
+        use crate::p2p::{neighbor::Supervisor, parse_local_control_command};
+        let me = Keypair::generate_ed25519();
+        let remote = peer();
+        let leg = |port: u16| {
+            let mut leg = simulated(port);
+            let (events, proofs) = watch::channel(Instant::now());
+            leg.attempt = Some(Attempt {
+                run: Box::pin(pending()),
+                proofs,
+            });
+            let pin = Pin {
+                peer: remote,
+                addr: quic_addr(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 2)),
+            };
+            let (permit, receiver) = watch::channel(Some(Approval::direct(pin)));
+            (leg, events, permit, receiver)
+        };
+        let (mut lan, lp, lt, lr) = leg(6200);
+        let (mut wan, wp, wt, wr) = leg(6201);
+        lan.failures = 1;
+        wan.verified = true;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let selector = TEST_STATUS.scope(events, select_path(&me, lan, wan, lr, wr));
+        let mut supervisor = Supervisor::new(Some(selector));
+        assert!(futures::poll!(Box::pin(supervisor.run())).is_pending());
+        assert_eq!(rx.try_recv().unwrap(), "verified_wan");
+        lp.send(Instant::now()).unwrap();
+        wp.send(Instant::now()).unwrap();
+        let request = parse_local_control_command(
+            r#"{"protocol_version":1,"command_id":"550e8400-e29b-41d4-a716-446655440000","command":"suspend_neighbor","payload":{"query":""}}"#
+        ).unwrap();
+        assert_eq!(supervisor.suspend(&request).status, "neighbor_suspended");
+        assert!(lt.is_closed() && wt.is_closed() && lp.is_closed() && wp.is_closed());
+        assert!(futures::poll!(Box::pin(supervisor.run())).is_pending());
+        assert!(rx.try_recv().is_err() && rx.is_closed());
+    }
+
+    #[tokio::test]
     async fn revocation_wins_over_a_ready_proof_and_reject_blocks_public_attempts() {
         let me = Keypair::generate_ed25519();
         let pin = Pin {

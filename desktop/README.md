@@ -123,6 +123,14 @@ The installer includes the optional pinned QUIC heartbeat. Without explicit [lin
 
 The installer contains both the desktop shell and the node executable. The build is currently unsigned; Windows SmartScreen may show an unknown-publisher warning until a code-signing certificate is configured.
 
+## Disconnect a QUIC neighbour
+
+On the overview, select **Отключить связь QUIC** and confirm with **Отключить**. The button appears only for a managed node that advertises [neighbour control](../README.md#suspend-the-pinned-neighbour-until-restart). The preview and browser have no control over a node. **Отключено до перезапуска узла** appears only after confirmation from the process. If confirmation times out, check the current status before retrying.
+
+The host stays running. Contact files remain on disk and can enable the connection again after a restart. A pending action from an earlier process cannot disconnect the replacement node, even on the same port.
+
+CI checks the ordinary Linux host and the node staged for the Windows installer. To repeat locally, build `cargo build --locked --bin rust --features demo-quic` and set `DH_TEST_BIN` to the absolute path of that executable. Run `cargo test --manifest-path desktop/src-tauri/Cargo.toml desktop_suspends_only -- --ignored`. This opens the ordinary TCP and WebSocket listeners on temporary ports with disposable profiles and no bootstrap or approved contact. It checks control through the child process pipes, including an offer change and a restart. It does not launch a WebView.
+
 ## Current integration status
 
 - Connected: CPU model and usage, NVIDIA GPU 0 model, VRAM, load, temperature and power draw, host telemetry, OS detection, local node process start / stop.

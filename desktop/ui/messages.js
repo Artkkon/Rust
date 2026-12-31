@@ -1,5 +1,13 @@
 // Stable keys shared by both preview workspaces. Values are [ru, en].
 const messages = {
+  "wanSuspend": ["Отключить связь QUIC", "Disconnect QUIC"],
+  "wanSuspendHint": ["Отключится только связь с выбранным соседом. Хостинг продолжит работу.", "Only the selected neighbour link will disconnect. Hosting will keep running."],
+  "wanConfirmHint": ["Отключить QUIC до перезапуска узла? Файл контакта сохранится.", "Disconnect QUIC until the node restarts? The contact file will be kept."],
+  "wanConfirm": ["Отключить", "Disconnect"],
+  "wanCancel": ["Отмена", "Cancel"],
+  "wanSuspending": ["Ждём подтверждения от узла…", "Waiting for the node to confirm…"],
+  "wanSuspended": ["Отключено до перезапуска узла", "Disconnected until the node restarts"],
+  "wanUnconfirmed": ["Узел не подтвердил отключение. Проверьте состояние связи.", "The node has not confirmed disconnection. Check the link status."],
   "limitsOpen": ["Проверить лимиты хоста", "Check host limits"],
   "limitsHint": ["Черновик готов. Выберите файл лимитов хоста в формате JSON до 64 КиБ.", "Draft ready. Choose a host limits JSON file up to 64 KiB."],
   "limitsChecking": ["Сравниваем с лимитами…", "Checking limits…"],

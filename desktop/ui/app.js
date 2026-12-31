@@ -76,10 +76,53 @@ function showHardware(data, locale, translate) {
 }
 function setText(id, value) { const el = $(id); if (el) el.textContent = value; }
 
+// Keep confirmation and pending state tied to one managed child. The tag is
+// local to Desktop and is never a contact or a node credential.
+const wanText = key => preview.t(key, {}, "ru");
+let wanSession = null;
+let wanConfirming = false;
+let wanPending = null;
+
+function renderWanControls() {
+  const ready = controlsEnabled && wanSession !== null;
+  $("wan-controls").hidden = !ready;
+  const buttons = [
+    ["wan-suspend", "wanSuspend", !wanConfirming],
+    ["wan-confirm", "wanConfirm", wanConfirming],
+    ["wan-cancel", "wanCancel", wanConfirming]
+  ];
+  for (const [id, label, show] of buttons) {
+    const enabled = ready && !wanPending && show;
+    $(id).disabled = !enabled;
+    $(id).hidden = !enabled;
+    setText(id, wanText(label));
+  }
+  setText("wan-notice", ready ? wanText(wanPending ? "wanSuspending" :
+    wanConfirming ? "wanConfirmHint" : "wanSuspendHint") : "");
+}
+
+async function suspendNeighbor() {
+  if (!controlsEnabled || !wanSession || !wanConfirming || wanPending) return;
+  const pending = { session: wanSession, sentAt: Date.now() };
+  wanPending = pending;
+  wanConfirming = false;
+  renderWanControls();
+  try {
+    await invoke("suspend_neighbor", { session: pending.session });
+    if (wanPending === pending) await refresh();
+  } catch {
+    if (wanPending !== pending) return;
+    wanPending = null;
+    renderWanControls();
+    showToast(wanText("wanUnconfirmed"));
+    await refresh();
+  }
+}
+
 function renderWan(data) {
   const links = new Map([
     ["waiting", "Ждём адрес"], ["connecting", "Подключаемся"],
-    ["revoked", "Разрешение отозвано"],
+    ["revoked", "Разрешение отозвано"], ["suspended", wanText("wanSuspended")],
     ["direct_retry", "Повторяем прямое подключение"],
     ["meeting", "Запрашиваем контакт"], ["standby", "Подключаемся к резервному посреднику"],
     ["awaiting", "Посредник на связи, ждём партнёра"],
@@ -92,9 +135,21 @@ function renderWan(data) {
     ["verified", "Связь подтверждена"], ["reconnecting", "Восстанавливаем связь"],
     ["rejected", "Контакт отклонён"], ["stale", "Нет свежего ответа"]
   ]);
-  const active = data.node_running === true && typeof data.wan_status === "string";
+  const session = controlsEnabled && data.node_running === true && data.wan_status !== "suspended"
+    && typeof data.wan_control_session === "string" && data.wan_control_session.length > 0
+    ? data.wan_control_session : null;
+  if (session !== wanSession) {
+    wanSession = session;
+    wanConfirming = false;
+    wanPending = null;
+  } else if (wanPending && Date.now() - wanPending.sentAt >= 15000) {
+    wanPending = null;
+    showToast(wanText("wanUnconfirmed"));
+  }
+  const active = data.node_running === true && (session !== null || typeof data.wan_status === "string");
   $("wan-row").hidden = !active;
   setText("wan-status", active ? links.get(data.wan_status) ?? "Нет данных" : "—");
+  renderWanControls();
 }
 
 function selectedPort() {
@@ -147,12 +202,20 @@ function render(data) {
   $("node-toggle").dataset.action = data.node_running ? "stop" : "start";
 }
 
+let snapshotSequence = 0;
+let lastSnapshot = 0;
 async function refresh(manual = false) {
   if (!invoke) return preview.open();
+  const sequence = ++snapshotSequence;
   try {
-    render(await invoke("get_host_snapshot"));
+    const snapshot = await invoke("get_host_snapshot");
+    if (sequence < lastSnapshot) return;
+    lastSnapshot = sequence;
+    render(snapshot);
     if (manual && preview.isOpen()) showToast(preview.t("refreshed"));
   } catch (error) {
+    if (sequence < lastSnapshot) return;
+    lastSnapshot = sequence;
     renderWan({});
     if (preview.isOpen()) return preview.open(null, true);
     if (!controlsEnabled) setText("access-note", "Телеметрия недоступна. Управление отключено. Повторяем подключение…");
@@ -329,6 +392,18 @@ $("port").addEventListener("input", () => {
   if (controlsEnabled && !$("port").disabled) renderNodePorts({});
 });
 $("node-toggle").addEventListener("click", toggleNode);
+$("wan-suspend").addEventListener("click", () => {
+  if (!controlsEnabled || !wanSession || wanPending) return;
+  wanConfirming = true;
+  renderWanControls();
+  $("wan-cancel").focus?.();
+});
+$("wan-cancel").addEventListener("click", () => {
+  wanConfirming = false;
+  renderWanControls();
+  $("wan-suspend").focus?.();
+});
+$("wan-confirm").addEventListener("click", suspendNeighbor);
 $("save-policy").addEventListener("click", updateHostOffer);
 $("refresh").addEventListener("click", () => refresh(true));
 $("reload-logs").addEventListener("click", loadLogs);

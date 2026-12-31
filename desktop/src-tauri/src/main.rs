@@ -15,6 +15,8 @@ mod node_launch;
 #[path = "../../../src/node_startup.rs"]
 mod node_startup;
 mod wan;
+#[cfg(all(test, not(feature = "preview")))]
+mod wan_process;
 #[cfg(feature = "preview")]
 #[path = "../../../src/privacy_profile.rs"]
 mod privacy_profile;
@@ -102,6 +104,7 @@ struct HostSnapshot {
     node_port: Option<u16>,
     node_issue: Option<&'static str>,
     wan_status: Option<&'static str>,
+    wan_control_session: Option<String>,
     cpu_model: Option<String>,
     cpu_usage: Option<f32>,
     gpu: Option<hardware::Gpu>,
@@ -168,9 +171,10 @@ fn get_host_snapshot(
     slot.inspect()?;
     let running = slot.running.as_ref();
     let node_pid = running.map(|node| node.child.id());
-    let wan_status = running.and_then(|node| {
-        node.wan.lock().ok().and_then(|state| state.snapshot(std::time::Instant::now()))
-    });
+    let (wan_status, wan_control_session) = running.and_then(|node| {
+        let state = node.wan.lock().ok()?;
+        Some((state.snapshot(std::time::Instant::now()), state.session().map(str::to_owned)))
+    }).unwrap_or_default();
 
     Ok(HostSnapshot {
         preview: cfg!(feature = "preview"),
@@ -185,6 +189,7 @@ fn get_host_snapshot(
         node_port: running.map(|node| node.port).or_else(|| slot.last_exit.map(|(port, _)| port)),
         node_issue: slot.last_exit.map(|(_, reason)| reason),
         wan_status,
+        wan_control_session,
         cpu_model: readings.model,
         cpu_usage: readings.usage,
         gpu: readings.gpu,
@@ -250,12 +255,8 @@ fn start_node(app: tauri::AppHandle, port: u16, process: State<'_, NodeProcess>)
                 Ok(0) => break,
                 Ok(_) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if trimmed.starts_with("DH_WAN_CONTACT:") {
+                    if wan::handle_line(&wan_reader, trimmed) {
                         continue;
-                    } else if let Some(name) = trimmed.strip_prefix("DH_WAN_STATUS:") {
-                        if let Ok(mut state) = wan_reader.lock() {
-                            state.observe(name, std::time::Instant::now());
-                        }
                     } else if let Some(payload) = trimmed.strip_prefix("DH_CONTROL_RESPONSE:") {
                         if let Ok(event) = serde_json::from_str::<ControlEvent>(payload) {
                             if let Ok(mut queue) = events.lock() {
@@ -312,14 +313,35 @@ fn send_node_control(
         "command": command,
         "payload": { "query": query }
     });
-    let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
     let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
     slot.inspect()?;
     let node = slot.running.as_mut().ok_or("Node is not running")?;
-    node.control_stdin.write_all(&encoded).map_err(|error| format!("Cannot write to node control pipe: {error}"))?;
-    node.control_stdin.write_all(b"\n").map_err(|error| format!("Cannot delimit node control message: {error}"))?;
-    node.control_stdin.flush().map_err(|error| format!("Cannot flush node control pipe: {error}"))?;
+    write_control(&mut node.control_stdin, &payload)?;
     Ok(command_id)
+}
+
+fn write_control(pipe: &mut impl Write, payload: &serde_json::Value) -> Result<(), String> {
+    let mut encoded = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+    encoded.push(b'\n');
+    pipe.write_all(&encoded).and_then(|_| pipe.flush())
+        .map_err(|error| format!("Cannot write to node control pipe: {error}"))
+}
+
+#[cfg(not(feature = "preview"))]
+#[tauri::command]
+fn suspend_neighbor(session: String, process: State<'_, NodeProcess>) -> Result<(), String> {
+    request_neighbor_suspension(&session, &process)
+}
+
+#[cfg(not(feature = "preview"))]
+fn request_neighbor_suspension(session: &str, process: &NodeProcess) -> Result<(), String> {
+    let mut slot = process.node.lock().map_err(|_| "Node process lock poisoned")?;
+    slot.inspect()?;
+    let node = slot.running.as_mut().ok_or("Node is not running")?;
+    let request = node.wan.lock().map_err(|_| "Neighbor state unavailable")?
+        .suspend_request(session)?;
+    // A successful write is only a request. The child confirms on stdout.
+    write_control(&mut node.control_stdin, &request)
 }
 
 #[tauri::command]
@@ -362,6 +384,7 @@ fn main() {
         get_host_snapshot,
         get_node_logs,
         start_node,
+        suspend_neighbor,
         update_node_host_offer,
         get_control_events,
         stop_node

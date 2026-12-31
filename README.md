@@ -297,9 +297,23 @@ This experimental direct link checks whether two approved DH processes can still
 1. Build the node with `cargo build --offline --locked --bin rust --features demo-quic` on Windows or Linux. Run a normal listening node with `rust p2p <port>` using a port from 1024 through 64535. Verify each node’s Ed25519 PeerId over an independent trusted channel first.
 2. On each host set `DECENTRALHOST_WAN_PEER` to the other approved PeerId and `DECENTRALHOST_WAN_CONTACT` to an absolute, operator-controlled local file path. Restart the node with those settings. With all link settings absent the feature remains off. For a private subnet use the separate [LAN settings](#a-pinned-neighbour-on-one-private-lan). Enabling WAN sends IPv4 binding requests to Cloudflare STUN on UDP 3478, using the same port number as the TCP listener. The OS chooses a private or shared IPv4 interface. STUN observes the public mapping. The first lookup has up to seven seconds of response waits after DNS resolution.
 3. Exchange the CLI’s `DH_WAN_CONTACT` values privately. Save the other node’s single canonical `/ip4/<public-ip>/udp/<port>/quic-v1/p2p/<peer>` value in its contact file, without the prefix. Use UTF-8 without a BOM. Control write access to this file and its parents. A trusted coordinator may replace the file atomically. It cannot change the approved PeerId. Both ends must have current mappings. Fixed-address mode requires a new file when a peer moves. See the [optional roaming mode](#wan-address-changes).
-4. The node checks the file about every two seconds. [Revoking or replacing the approval](#withdrawing-and-renewing-a-wan-approval) interrupts the current link. Reconnection uses a fresh transport and a backoff of 2 to 60 seconds. A detected peer mismatch or invalid reply stops retries until the file changes. Each successful heartbeat produces `DH_WAN_STATUS:verified`. A timeout or failed connection never starts a data transfer. The ordinary Desktop shell can start this node via `DECENTRALHOST_NODE_BIN` with the same environment. It displays status only, discards the raw contact line and expires positive status after ten seconds without an update. Use the CLI or a trusted coordinator for initial contact exchange.
+4. The node checks the file about every two seconds. [Revoking or replacing the approval](#withdrawing-and-renewing-a-wan-approval) interrupts the current link. Reconnection uses a fresh transport and a backoff of 2 to 60 seconds. A detected peer mismatch or invalid reply stops retries until the file changes. Each successful heartbeat produces `DH_WAN_STATUS:verified`. A timeout or failed connection never starts a data transfer. The ordinary Desktop shell can start this node via `DECENTRALHOST_NODE_BIN` with the same environment. It displays status, supports [temporary suspension](#suspend-the-pinned-neighbour-until-restart), discards the raw contact line and expires positive status after ten seconds without an update. Use the CLI or a trusted coordinator for initial contact exchange.
 
 For a bounded exercise build with `--features demo-quic-fixture`. Start `rust wan-link-check auto` on both machines, exchange their contact values over trusted stdin, one line per process, and check both exit codes. One side intentionally disconnects. Look for one `[WAN] TEST DISCONNECT`, a reconnect on each side and two `[WAN] RECONNECTED` markers in total. The test stops after at most 75 seconds. Use `loopback` on both sides for an entirely local run. Keys last one process. This diagnostic has no relay fallback.
+
+#### Suspend the pinned neighbour until restart
+
+Use [Desktop](desktop/README.md#disconnect-a-quic-neighbour) to stop the optional LAN or WAN heartbeat while the host keeps running. In automatic mode this stops both paths. The node cancels pending retries, helper sessions and file watches. Transport cleanup can finish asynchronously. The host can still update its offer.
+
+A configured node announces `DH_WAN_CONTROL:suspend_v1`. Its local controller can send the following single line on the child's standard input with a fresh UUID for each new request.
+
+```json
+{"protocol_version":1,"command_id":"<UUID>","command":"suspend_neighbor","payload":{"query":""}}
+```
+
+The node reports `DH_WAN_STATUS:suspended` on transition and returns `neighbor_suspended` in the control response. Repeating the request is safe. A nonempty query returns `unexpected_neighbor_parameters`. A node without a configured neighbour returns `neighbor_unavailable`. There is no network command or resume command.
+
+Suspension leaves the contact files intact. Even replacing them cannot restart the link until the node process restarts. At restart, valid approvals apply again. To keep the link disabled across restarts, remove the corresponding approvals (both files in automatic mode) and prevent their reissue, or disable the link settings.
 
 #### Withdrawing and renewing a WAN approval
 

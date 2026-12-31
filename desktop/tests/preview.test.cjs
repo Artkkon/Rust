@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function openConsole(preview, browser = false, storage, language = 'en-US', hardware = {}, clock = Date, validate) {
+function openConsole(preview, browser = false, storage, language = 'en-US', hardware = {}, clock = Date, validate, actions = {}) {
   const read = name => fs.readFileSync(path.join(__dirname, "../ui", name), "utf8");
   const elements = new Map();
   for (const [tag, id] of read("index.html").matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
@@ -21,6 +21,7 @@ function openConsole(preview, browser = false, storage, language = 'en-US', hard
   const timers = [];
   const invoke = async (command, args) => {
     calls.push(command);
+    if (actions[command]) return actions[command](args);
     if (command === "check_draft_limits") return validate(args);
     if (command === "get_control_events") return [];
     if (command === "get_host_snapshot") return {
@@ -54,7 +55,8 @@ for (const [name, flag, browser] of [
     const { get, calls, timers } = openConsole(flag, browser);
     await new Promise(setImmediate);
     for (const tick of timers) await tick();
-    for (const id of ["node-toggle", "save-policy", "reload-logs", "port", "policy-storage"]) {
+    for (const id of ["node-toggle", "save-policy", "reload-logs", "port", "policy-storage",
+      "wan-suspend", "wan-confirm", "wan-cancel"]) {
       assert.equal(get(id).disabled, true, id);
       if (get(id).click) await get(id).click();
     }
@@ -698,4 +700,93 @@ test("WAN status requires a running node and suppresses arbitrary text", async (
   for (const tick of timers) await tick();
   assert.equal(get("wan-row").hidden, true);
   assert.equal(get("wan-status").textContent, "—");
+});
+
+test("suspension waits for the current node and leaves hosting controls available", async () => {
+  const data = { node_running: true, wan_status: "verified_lan", wan_control_session: "one" };
+  const sent = [];
+  const { get, timers } = openConsole(false, false, undefined, "ru", data, Date, undefined, {
+    suspend_neighbor: args => sent.push({ ...args })
+  });
+  await new Promise(setImmediate);
+  assert.equal(get("wan-controls").hidden, false);
+  await get("wan-confirm").click();
+  get("wan-suspend").click();
+  get("wan-cancel").click();
+  await get("wan-confirm").click();
+  assert.deepEqual(sent, []);
+  get("wan-suspend").click();
+  assert.match(get("wan-notice").textContent, /перезапуска/);
+  await Promise.all([get("wan-confirm").click(), get("wan-confirm").click()]);
+  assert.deepEqual(sent, [{ session: "one" }]);
+  assert.match(get("wan-notice").textContent, /Ждём/);
+  assert.match(get("wan-status").textContent, /локальной/);
+  data.wan_status = "suspended";
+  data.wan_control_session = null;
+  await timers[0]();
+  assert.match(get("wan-status").textContent, /Отключено до перезапуска/);
+  assert.equal(get("wan-controls").hidden, true);
+  assert.equal(get("node-toggle").dataset.action, "stop");
+  assert.equal(get("save-policy").disabled, false);
+});
+
+test("an older node, a replacement child and an expired request never confirm a suspension", async () => {
+  const data = { node_running: true, wan_status: "verified" };
+  let now = 0;
+  class Clock extends Date { static now() { return now; } }
+  const { get, timers, calls } = openConsole(false, false, undefined, "ru", data, Clock);
+  await new Promise(setImmediate);
+  assert.equal(get("wan-controls").hidden, true);
+  data.wan_control_session = "first";
+  await timers[0]();
+  get("wan-suspend").click();
+  data.wan_control_session = "second";
+  await timers[0]();
+  await get("wan-confirm").click();
+  assert.equal(calls.includes("suspend_neighbor"), false);
+  get("wan-suspend").click();
+  await get("wan-confirm").click();
+  now += 15000;
+  await timers[0]();
+  assert.match(get("toast").textContent, /не подтвердил/);
+  assert.equal(get("wan-suspend").disabled, false);
+  assert.equal(get("wan-status").textContent, "Связь подтверждена");
+  data.node_running = false;
+  await timers[0]();
+  assert.equal(get("wan-controls").hidden, true);
+});
+
+test("a closed control pipe never shows a successful disconnection", async () => {
+  const data = { node_running: true, wan_status: "connecting", wan_control_session: "child" };
+  const { get } = openConsole(false, false, undefined, "ru", data, Date, undefined, {
+    suspend_neighbor: () => { throw Error("private diagnostic"); }
+  });
+  await new Promise(setImmediate);
+  get("wan-suspend").click();
+  await get("wan-confirm").click();
+  assert.match(get("toast").textContent, /не подтвердил/);
+  assert.doesNotMatch(get("toast").textContent, /private/);
+  assert.equal(get("wan-status").textContent, "Подключаемся");
+  assert.equal(get("wan-suspend").disabled, false);
+});
+
+test("a late snapshot cannot bring back a suspended control", async () => {
+  const active = { preview: false, platform: "windows", node_running: true,
+    wan_control_session: "one", wan_status: "verified" };
+  let release, count = 0;
+  const { get, timers } = openConsole(false, false, undefined, "ru", {}, Date, undefined, {
+    get_host_snapshot: () => {
+      count++;
+      if (count === 1) return active;
+      if (count === 2) return new Promise(resolve => { release = resolve; });
+      return { ...active, wan_status: "suspended", wan_control_session: null };
+    }
+  });
+  await new Promise(setImmediate);
+  const older = timers[0]();
+  await timers[0]();
+  release(active);
+  await older;
+  assert.equal(get("wan-controls").hidden, true);
+  assert.match(get("wan-status").textContent, /Отключено до перезапуска/);
 });
