@@ -372,6 +372,16 @@ After building the fixture binary, run `node --test --test-name-pattern="live po
 
 If both sides observe a QUIC handshake timeout on the exact new contact, each reports `LIVE NEW HANDSHAKE TIMED OUT`. They can then complete two fresh exchanges and a separate receipt on the still-open original connection within the existing deadline. Require `LIVE LAST REPLY CONFIRMED` and `LIVE ORIGINAL VERIFIED` at both ends for this outcome. The switch remains incomplete and both diagnostics exit 1. Identity errors, an initial timeout, revocation and mismatched messages cannot select this outcome. Run `cargo test --locked --offline --bin rust --features demo-quic-fixture link::live::tests` to reproduce a silent second UDP port, interrupted paths and missing receipts on loopback.
 
+##### Withdraw a live approval by file
+
+For an isolated test append `--watch-contact <absolute-file>` to either live command, or to both. Use a fresh file in a temporary directory on each participating machine. Do not use a running node's contact file. Each local operator still verifies the initial contact and keeps stdin open.
+
+1. After both temporary contacts appear, put the other peer's original pin alone in the watched file, without the label. Use UTF-8 without a BOM and an optional final newline. Give that same pin to stdin. The file is checked before dialing the peer. In `auto` the local STUN lookup to announce the initial contact occurs earlier.
+2. Require `LIVE CONTACT WATCHED` locally. Keep the original file in place throughout the switch. It never needs the proposed port. Each check uses the node's regular-file reader, pinned address policy and file identity. The diagnostic only reads this file.
+3. To withdraw approval, remove the file after `LIVE PORT AGREED`. Local `LIVE REVOKED` and exit 1 are expected. The other process may see a transport failure. Require absence of `LIVE PORT ATTEMPT` on both sides when testing cancellation inside the one-second window before the new dial. Delete any remaining temporary files after both processes exit.
+
+The diagnostic polls every 200 ms and requests fresh reads at protocol boundaries including the second dial, commitment, receipt and local completion. Each read is limited to three seconds. Absence, invalid content, an observed change of contact or replacement of the file even with the same bytes cancels this run. A change and reversal on the same file between reads can escape polling. A new approval requires a new run. These checks do not enable a Desktop setting.
+
 ### WAN heartbeat over a pinned relay
 
 The ordinary `rust p2p <port>` process can use one explicitly approved Circuit Relay v2 session when a direct QUIC handshake times out. Both nodes need the `demo-quic` build, the peer and contact settings above, and `DECENTRALHOST_WAN_ROAM=1`. The control channel cannot fetch a snapshot or host a workload.

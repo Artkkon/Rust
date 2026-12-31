@@ -336,7 +336,7 @@ fn status(name: &'static str) {
 enum Scope {
     Wan,
     Lan(Lan),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
     Loopback,
 }
 
@@ -344,7 +344,7 @@ impl Scope {
     fn parse(self, value: &str, peer: PeerId, backup: Option<Backup>) -> Option<Approval> {
         match self {
             Self::Wan => Approval::parse(value, peer, false, backup),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "demo-quic-fixture"))]
             Self::Loopback => Approval::parse(value, peer, true, backup),
             Self::Lan(lan) => {
                 if backup.is_some() || value.len() > MAX_CONTACT {
@@ -360,7 +360,7 @@ impl Scope {
         match self {
             Self::Wan => None,
             Self::Lan(lan) => Some(lan.ip),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "demo-quic-fixture"))]
             Self::Loopback => Some(Ipv4Addr::LOCALHOST),
         }
     }
@@ -1148,7 +1148,7 @@ async fn control_line(limit: usize) -> Result<String, Error> {
 #[cfg(feature = "demo-quic-fixture")]
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
-    let usage = "wan-link-check auto|loopback [--move [--prepared|--live]|--follow [--prepared|--live]|--meet-check|--meet-move [--standby|--prepared]|--meet-follow [--standby]] or wan-link-check lan --bind <private-ipv4/prefix>";
+    let usage = "wan-link-check auto|loopback [--move [--prepared|--live [--watch-contact <absolute-file>]]|--follow [--prepared|--live [--watch-contact <absolute-file>]]|--meet-check|--meet-move [--standby|--prepared]|--meet-follow [--standby]] or wan-link-check lan --bind <private-ipv4/prefix>";
     let [transport, flags @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -1159,15 +1159,22 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
         (Some("auto" | "loopback"), _) => None,
         _ => return Err(usage.into()),
     };
-    let (flags, live) = match flags {
-        [role, option]
+    let (flags, live, watch_contact) = match flags {
+        [role, option, extra @ ..]
             if option == "--live"
                 && lan.is_none()
                 && matches!(role.to_str(), Some("--move" | "--follow")) =>
         {
-            (&flags[..1], true)
+            let file = match extra {
+                [] => None,
+                [flag, file] if flag == "--watch-contact" && local_path(Path::new(file)) => {
+                    Some(PathBuf::from(file))
+                }
+                _ => return Err(usage.into()),
+            };
+            (&flags[..1], true, file)
         }
-        _ => (flags, false),
+        _ => (flags, false, None),
     };
     let (flags, prepared) = match flags {
         [role, option]
@@ -1213,7 +1220,7 @@ pub(crate) async fn check(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
     let test = async {
         let key = Keypair::generate_ed25519();
         if live {
-            return live::run(&key, local, mode == Mode::Move).await;
+            return live::run(&key, local, mode == Mode::Move, watch_contact).await;
         }
         if prepared {
             return probe::prepared(&key, local, mode, meeting).await;

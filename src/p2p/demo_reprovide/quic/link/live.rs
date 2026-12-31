@@ -2,8 +2,8 @@
 //! address field on the wire. The offer is scoped to the approved peer and
 //! IPv4, and is consumed on the original authenticated connection only.
 use super::{
-    control_line, path, probe, quic_addr, Candidate, Error, Local, Nonce, Pin, DEADLINE,
-    MAX_CONTACT,
+    control_line, path, probe, quic_addr, read_contact, Approval, Candidate, Error, Local, Nonce,
+    Pin, Scope, DEADLINE, MAX_CONTACT,
 };
 use futures::StreamExt;
 use libp2p::{
@@ -22,8 +22,10 @@ use std::{
     future::Future,
     io::{Read, Write},
     net::SocketAddrV4,
+    path::PathBuf,
     time::Duration,
 };
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 const GRANT: Duration = Duration::from_secs(18);
@@ -159,6 +161,64 @@ fn consume_port(next: &mut Option<Pin>, expires: Instant, now: Instant) -> Resul
         return Err("expired live port".into());
     }
     Ok(pin)
+}
+
+// Optional second condition on the original stdin approval. There is only
+// one reader. A checkpoint waits for a new read, even during a periodic poll.
+struct FileChecks(Option<mpsc::Sender<oneshot::Sender<()>>>);
+
+impl FileChecks {
+    async fn check(&self) -> Result<(), Error> {
+        if let Some(checks) = &self.0 {
+            let (send, receive) = oneshot::channel();
+            checks
+                .send(send)
+                .await
+                .map_err(|_| "contact watcher closed")?;
+            receive.await?;
+        }
+        Ok(())
+    }
+}
+
+// Use the node's bounded regular-file reader, scope and file identity.
+// The file can only withdraw permission. Never dial an address learned here.
+async fn watch_contact(
+    file: Option<PathBuf>,
+    approved: &Approval,
+    local: bool,
+    mut checks: mpsc::Receiver<oneshot::Sender<()>>,
+) {
+    let Some(file) = file else {
+        return std::future::pending().await;
+    };
+    let scope = if local { Scope::Loopback } else { Scope::Wan };
+    let peer = approved.direct.peer;
+    let mut original = None;
+    loop {
+        let notify = tokio::select! {
+            biased;
+            msg = checks.recv() => match msg {
+                Some(reply) => Some(reply),
+                None => return,
+            },
+            _ = sleep(Duration::from_millis(200)) => None,
+        };
+        let path = file.clone();
+        let read = tokio::task::spawn_blocking(move || read_contact(&path, peer, scope, None));
+        let Ok(Ok(Some((current, identity)))) = timeout(Duration::from_secs(3), read).await else {
+            return;
+        };
+        if current != *approved || original.as_ref().is_some_and(|id| id != &identity) {
+            return;
+        }
+        original = Some(identity);
+        if let Some(reply) = notify {
+            if reply.send(()).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(NetworkBehaviour)]
@@ -358,10 +418,13 @@ async fn confirm_original(
     old: &mut Wire,
     first: ConnectionId,
     session: &mut Session,
+    checks: &FileChecks,
 ) -> Result<Outcome, Error> {
-    for step in [Stay, ConfirmOld, AckOld] {
+    for step in [Stay, ConfirmOld] {
         old.ask(first, session, step, None).await?;
     }
+    old.guard(checks.check()).await?;
+    old.ask(first, session, AckOld, None).await?;
     Ok(Outcome::OriginalVerified)
 }
 
@@ -373,6 +436,7 @@ async fn move_port(
     peer: &Pin,
     mut old: Wire,
     first: ConnectionId,
+    checks: &FileChecks,
 ) -> Result<Outcome, Error> {
     let mut session = Session::new();
     for step in [Hello, Initial] {
@@ -402,25 +466,30 @@ async fn move_port(
         .await?;
         drop(spare);
         let mut new = old.guard(Wire::listen(key, next, peer, true)).await?;
+        old.guard(checks.check()).await?;
         old.ask(first, &mut session, Open, None).await?;
+        old.guard(checks.check()).await?;
         println!("[WAN] LIVE PORT ATTEMPT");
         let Some(second) = old.guard(new.connect(peer, true)).await? else {
             println!("[WAN] LIVE NEW HANDSHAKE TIMED OUT");
             drop(new);
-            return confirm_original(&mut old, first, &mut session).await;
+            return confirm_original(&mut old, first, &mut session, checks).await;
         };
         for step in [Probe, Verify] {
             old.guard(new.ask(second, &mut session, step, None)).await?;
         }
         new.guard(old.ask(first, &mut session, Overlap, None))
             .await?;
+        old.guard(new.guard(checks.check())).await?;
         old.guard(new.ask(second, &mut session, Commit, None))
             .await?;
         println!("[WAN] LIVE BOTH PATHS VERIFIED");
         drop(old);
-        for step in [After, Finish, AckNew] {
+        for step in [After, Finish] {
             new.ask(second, &mut session, step, None).await?;
         }
+        new.guard(checks.check()).await?;
+        new.ask(second, &mut session, AckNew, None).await?;
         Ok(Outcome::Switched)
     })
     .await?
@@ -438,6 +507,7 @@ async fn follow(
     peer: &Pin,
     mut wire: Wire,
     first: ConnectionId,
+    checks: &FileChecks,
 ) -> Result<Outcome, Error> {
     let mut session = Session::new();
     let mut next = None;
@@ -469,6 +539,9 @@ async fn follow(
             return Err("live approval expired".into());
         }
         let reply = session.answer(req, step)?;
+        if matches!(step, Open | Commit | AckNew | AckOld) {
+            timeout_at(expires, checks.check()).await??;
+        }
         match step {
             Initial => println!("[WAN] LIVE INITIAL VERIFIED"),
             Offer => {
@@ -536,7 +609,12 @@ async fn follow(
     Err("incomplete live exchange".into())
 }
 
-pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), Error> {
+pub(super) async fn run(
+    key: &Keypair,
+    local: bool,
+    moving: bool,
+    file: Option<PathBuf>,
+) -> Result<(), Error> {
     let me = key.public().to_peer_id();
     let socket = Candidate::reserve(0, local).await?;
     socket.announce(me)?;
@@ -550,28 +628,40 @@ pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), 
     drop(socket);
     // The approval exists only while the trusted input pipe stays open.
     // EOF, an I/O failure or any extra byte cancels both sockets together.
-    let (revoke, revoked) = tokio::sync::oneshot::channel();
+    let (revoke, revoked) = oneshot::channel();
     std::thread::Builder::new().spawn(move || {
         let _ = std::io::stdin().lock().read_exact(&mut [0]);
         let _ = revoke.send(());
     })?;
+    let (send, receive) = mpsc::channel(1);
+    let checks = FileChecks(file.is_some().then_some(send));
     let exchange = async {
+        checks.check().await?;
+        if checks.0.is_some() {
+            println!("[WAN] LIVE CONTACT WATCHED");
+        }
         let mut wire = Wire::listen(key, here, peer, moving).await?;
         let first = wire
             .connect(peer, moving)
             .await?
             .ok_or("initial live handshake timed out")?;
-        if moving {
-            move_port(key, here, peer, wire, first).await
+        let outcome = if moving {
+            move_port(key, here, peer, wire, first, &checks).await?
         } else {
-            follow(here, peer, wire, first).await
-        }
+            follow(here, peer, wire, first, &checks).await?
+        };
+        checks.check().await?;
+        Ok::<_, Error>(outcome)
     };
     tokio::select! {
         biased;
         _ = revoked => {
             println!("[WAN] LIVE REVOKED");
             Err("live approval revoked".into())
+        }
+        _ = watch_contact(file, &approved, local, receive) => {
+            println!("[WAN] LIVE REVOKED");
+            Err("live contact withdrawn".into())
         }
         result = exchange => {
             let outcome = result?;
@@ -595,6 +685,53 @@ pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_file_watch_revokes_on_change_without_waiting_for_a_protocol_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("approval");
+        let peer = Keypair::generate_ed25519().public().to_peer_id();
+        let pin = format!("/ip4/127.0.0.1/udp/6200/quic-v1/p2p/{peer}");
+        let approved = probe::approval(&pin, true, None).unwrap();
+        std::fs::write(&file, &pin).unwrap();
+        let (send, receive) = mpsc::channel(1);
+        let checks = FileChecks(Some(send));
+        let observer = watch_contact(Some(file.clone()), &approved, true, receive);
+        let change = async {
+            checks.check().await.unwrap();
+            checks.check().await.unwrap();
+            // Same object and peer, different port. No more checkpoints.
+            std::fs::write(&file, pin.replace("/6200/", "/6201/")).unwrap();
+        };
+        timeout(DEADLINE, async { tokio::join!(observer, change) })
+            .await
+            .unwrap();
+        std::fs::write(&file, &pin).unwrap();
+        assert!(checks.check().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_cannot_reuse_a_sample_after_identical_file_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("approval");
+        let replacement = dir.path().join("replacement");
+        let peer = Keypair::generate_ed25519().public().to_peer_id();
+        let pin = format!("/ip4/127.0.0.1/udp/6200/quic-v1/p2p/{peer}");
+        let approved = probe::approval(&pin, true, None).unwrap();
+        std::fs::write(&file, &pin).unwrap();
+        std::fs::write(&replacement, &pin).unwrap();
+        let (send, receive) = mpsc::channel(1);
+        let checks = FileChecks(Some(send));
+        let observer = watch_contact(Some(file.clone()), &approved, true, receive);
+        let change = async {
+            checks.check().await.unwrap();
+            std::fs::rename(&replacement, &file).unwrap();
+            assert!(checks.check().await.is_err());
+        };
+        timeout(DEADLINE, async { tokio::join!(observer, change) })
+            .await
+            .unwrap();
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Scenario {
@@ -671,7 +808,8 @@ mod tests {
                 assert!(second.is_none());
                 drop(new);
                 if scenario == VerifyOriginal {
-                    let result = confirm_original(&mut old, first, &mut session).await?;
+                    let result =
+                        confirm_original(&mut old, first, &mut session, &FileChecks(None)).await?;
                     assert_eq!(result, Outcome::OriginalVerified);
                 } else {
                     for step in [Stay, ConfirmOld] {
@@ -715,7 +853,7 @@ mod tests {
                 .connect(&pa, false)
                 .await?
                 .ok_or("first peer timed out")?;
-            let result = follow(there, &pa, wire, first).await;
+            let result = follow(there, &pa, wire, first, &FileChecks(None)).await;
             let _ = done.send(());
             result
         };

@@ -3,7 +3,9 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const { spawn } = require('node:child_process')
+const fs = require('node:fs')
+const os = require('node:os')
+const { spawn, spawnSync } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { randomBytes } = require('node:crypto')
 const { allowedBind, allowedPeer } = require('./demo_quic_pair.cjs')
@@ -397,18 +399,28 @@ async function preparedPair(meeting) {
 test('prepared port reconnects both existing processes with one approval', () => preparedPair(false))
 test('prepared port re-registers once and both peers verify the new direct route', () => preparedPair(true))
 
-async function livePair(revoke) {
+async function livePair(revoke, watched = false) {
   const { start, close } = fixtureGroup()
+  const dir = watched && fs.mkdtempSync(path.join(os.tmpdir(), 'dh-live-'))
+  const file = role => path.join(dir, role.slice(2))
   try {
-    const link = role => start(['wan-link-check', 'loopback', role, '--live'],
+    const link = role => start(['wan-link-check', 'loopback', role, '--live',
+      ...(watched ? ['--watch-contact', file(role)] : [])],
       'DH_WAN_CONTACT:', undefined, (line, child) => {
         if (revoke === role && line === '[WAN] LIVE PORT AGREED') {
-          if (role === '--move') child.stdin.end()
+          if (watched && role === '--move') fs.unlinkSync(file(role))
+          else if (watched) fs.renameSync(file(role) + '.next', file(role))
+          else if (role === '--move') child.stdin.end()
           else child.stdin.write('revoke\n')
         }
       })
     const a = await link('--move')
     const b = await link('--follow')
+    if (watched) {
+      fs.writeFileSync(file('--move'), b.record + '\r\n', { flag: 'wx' })
+      fs.writeFileSync(file('--follow'), a.record + '\n', { flag: 'wx' })
+      if (revoke === '--follow') fs.copyFileSync(file(revoke), file(revoke) + '.next')
+    }
     // Exactly one initial address goes to each process. Keep both pipes open.
     a.child.stdin.write(b.record + '\n')
     b.child.stdin.write(a.record + '\n')
@@ -416,6 +428,10 @@ async function livePair(revoke) {
       const code = await p.done
       const states = p.events.filter(line => /^\[WAN\] [A-Z ]+$/.test(line))
       assert.ok(!p.events.some(line => line.includes('DH_WAN_NEXT_CONTACT:')))
+      if (watched) {
+        assert.ok(!p.events.some(line => line.includes(dir)))
+        assert.equal(states.shift(), '[WAN] LIVE CONTACT WATCHED')
+      }
       assert.equal(code, revoke ? 1 : 0, states.join(', '))
       if (revoke) {
         if (p === (revoke === '--move' ? a : b)) {
@@ -434,9 +450,53 @@ async function livePair(revoke) {
     }
   } finally {
     await close()
+    if (watched) fs.rmSync(dir, { recursive: true, force: true })
   }
 }
 
 test('live port switch proves overlapping paths and retires only the old link', () => livePair())
 test('live port offer expires on mover EOF before the new dial', () => livePair('--move'))
 test('live port offer can be revoked by the follower before the new dial', () => livePair('--follow'))
+test('live port switch with matching contact files keeps both original pins', () => livePair(undefined, true))
+test('live port removal on mover revokes the offer before the new dial', () => livePair('--move', true))
+test('live port replacement with identical bytes on follower revokes the offer', () => livePair('--follow', true))
+
+test('live port rejects missing, mismatched and multi-line contact files before dialing', async () => {
+  const { start, close } = fixtureGroup()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dh-approval-'))
+  const file = path.join(dir, 'contact')
+  try {
+    const b = await start(['wan-link-check', 'loopback', '--follow', '--live'], 'DH_WAN_CONTACT:')
+    for (const bad of ['absent', 'wrong port', 'extra pin']) {
+      const a = await start(['wan-link-check', 'loopback', '--move', '--live', '--watch-contact', file],
+        'DH_WAN_CONTACT:')
+      if (bad === 'wrong port') {
+        const other = b.record.replace(/\/udp\/(\d+)\//, (_, port) => '/udp/' + (port === '4200' ? 4201 : 4200) + '/')
+        assert.ok(other !== b.record)
+        fs.writeFileSync(file, other)
+      } else if (bad === 'extra pin') {
+        fs.writeFileSync(file, b.record + '\n' + a.record)
+      }
+      a.child.stdin.write(b.record + '\n')
+      assert.equal(await a.done, 1)
+      assert.deepEqual(a.events.filter(line => line.startsWith('[WAN]')), ['[WAN] LIVE REVOKED'])
+    }
+  } finally {
+    await close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('live port watch requires an absolute path and an explicit live role', () => {
+  for (const args of [
+    ['--move', '--live', '--watch-contact', 'relative'],
+    ['--follow', '--watch-contact', os.tmpdir()],
+    ['--meet-move', '--live', '--watch-contact', os.tmpdir()],
+    ['--move', '--prepared', '--watch-contact', os.tmpdir()],
+    ['--follow', '--live', '--watch-contact']
+  ]) {
+    const run = spawnSync(exe, ['wan-link-check', 'loopback', ...args], { timeout: 3000, windowsHide: true })
+    assert.equal(run.status, 1)
+    assert.ok(!run.stdout.includes('DH_WAN_CONTACT:'))
+  }
+})
