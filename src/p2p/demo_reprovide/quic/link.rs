@@ -3,7 +3,6 @@
 //! consume a read grant, serve a relay or cause a hosting operation.
 mod auto;
 mod lan;
-#[cfg(feature = "demo-quic-fixture")]
 mod live;
 use lan::Lan;
 pub(crate) mod meet;
@@ -44,15 +43,27 @@ const PORT_WAIT: Duration = Duration::from_secs(5);
 const MAX_CONTACT: usize = 160;
 type Nonce = [u8; 16];
 
+fn distinct_port(first: Local, second: Local) -> bool {
+    first.bind.ip() == second.bind.ip()
+        && first.bind.port() != second.bind.port()
+        && first.public.ip() == second.public.ip()
+        && first.public.port() != second.public.port()
+}
+
 #[derive(NetworkBehaviour)]
 struct Link {
     limits: connection_limits::Behaviour,
     heartbeat: rr::cbor::Behaviour<Nonce, Pong>,
     meeting: libp2p::swarm::behaviour::toggle::Toggle<meet::Exchange>,
+    exchange: libp2p::swarm::behaviour::toggle::Toggle<live::Exchange>,
 }
 
 impl Link {
     fn new(protocol: StreamProtocol, backup: bool, meeting: bool) -> Self {
+        Self::with_heartbeat(Some(protocol), backup, meeting)
+    }
+
+    fn with_heartbeat(protocol: Option<StreamProtocol>, backup: bool, meeting: bool) -> Self {
         let limits = ConnectionLimits::default()
             .with_max_pending_incoming(Some(2))
             .with_max_pending_outgoing(Some(1))
@@ -60,6 +71,7 @@ impl Link {
             .with_max_established(Some(if backup { 2 } else { 1 }));
         Self {
             limits: connection_limits::Behaviour::new(limits),
+            exchange: None.into(),
             meeting: meeting
                 .then(|| meet::exchange(rr::ProtocolSupport::Outbound))
                 .into(),
@@ -67,7 +79,7 @@ impl Link {
                 rr::cbor::codec::Codec::default()
                     .set_request_size_maximum(64)
                     .set_response_size_maximum(80),
-                [(protocol, rr::ProtocolSupport::Full)],
+                protocol.into_iter().map(|p| (p, rr::ProtocolSupport::Full)),
                 rr::Config::default()
                     .with_request_timeout(DEADLINE)
                     .with_max_concurrent_streams(2),
@@ -269,6 +281,7 @@ fn read_contact(
 
 // A removed, malformed or differently pinned contact revokes the live link.
 // Never learn a replacement identity from an address, STUN or an inbound dial.
+#[cfg(test)]
 async fn observe(
     path: PathBuf,
     peer: PeerId,
@@ -285,9 +298,24 @@ async fn observe_file(
     scope: Scope,
     mode: Option<Backup>,
     out: watch::Sender<Option<Approval>>,
+    report_initial: bool,
+) {
+    observe_checked(path, peer, scope, mode, out, report_initial, None).await;
+}
+
+// A transition checkpoint must sample the file again using the very same
+// identity and parsing rules as the periodic watcher. Never run two readers.
+async fn observe_checked(
+    path: PathBuf,
+    peer: PeerId,
+    scope: Scope,
+    mode: Option<Backup>,
+    out: watch::Sender<Option<Approval>>,
     mut report_initial: bool,
+    mut checks: Option<live::CheckRequests>,
 ) {
     let mut previous = None;
+    let mut reply: Option<tokio::sync::oneshot::Sender<()>> = None;
     loop {
         let file = path.clone();
         let mut read = tokio::task::spawn_blocking(move || read_contact(&file, peer, scope, mode));
@@ -296,6 +324,7 @@ async fn observe_file(
             Ok(result) => result.ok().flatten(),
             Err(_) => {
                 previous = None;
+                reply = None;
                 report_initial = false;
                 out.send_replace(None);
                 let _ = read.await;
@@ -307,14 +336,29 @@ async fn observe_file(
         // both local reads before deciding whether to contact STUN.
         let replaced = std::mem::take(&mut report_initial) || identity != previous;
         previous = identity;
-        out.send_if_modified(|old| {
+        let changed = out.send_if_modified(|old| {
             if !replaced && *old == next {
                 return false;
             }
             *old = next;
             true
         });
-        sleep(Duration::from_secs(2)).await;
+        if let Some(ack) = reply.take() {
+            if !changed && out.borrow().is_some() {
+                let _ = ack.send(());
+            }
+        }
+        if let Some(requests) = &mut checks {
+            tokio::select! {
+                request = requests.recv() => match request {
+                    Some(ack) => reply = Some(ack),
+                    None => return,
+                },
+                _ = sleep(Duration::from_secs(2)) => {}
+            }
+        } else {
+            sleep(Duration::from_secs(2)).await;
+        }
     }
 }
 
@@ -412,8 +456,9 @@ impl NodeLink {
         })
     }
 
-    async fn run(self, key: &Keypair, port: u16) {
+    async fn run(self, key: &Keypair, port: u16, role: Option<live::Role>) {
         let (tx, mut rx) = watch::channel(None);
+        let (plan, checks) = role.map(live::Plan::new).unzip();
         let mode = Mode::Node {
             roaming: self.roaming,
             backup: self.backup,
@@ -427,10 +472,10 @@ impl NodeLink {
                     return;
                 }
             }
-            let _ = supervise(key, port, self.scope.bind_ip(), rx, mode).await;
+            let _ = supervise_node(key, port, self.scope.bind_ip(), rx, mode, plan).await;
         };
         tokio::select! {
-            _ = observe(self.path, self.peer, self.scope, self.backup, tx) => {},
+            _ = observe_checked(self.path, self.peer, self.scope, self.backup, tx, false, checks) => {},
             _ = supervisor => {},
         }
     }
@@ -455,19 +500,26 @@ pub(crate) fn for_node(
     ]
     .map(std::env::var_os);
     let auto_port = std::env::var_os("DECENTRALHOST_AUTO_LAN_PORT");
+    let change = std::env::var_os("DECENTRALHOST_WAN_PORT_CHANGE");
     let enabled = matches!(action, crate::p2p::NodeAction::ListenOnly)
-        && (auto_port.is_some() || wan.iter().chain(&lan).any(Option::is_some));
+        && (auto_port.is_some() || change.is_some() || wan.iter().chain(&lan).any(Option::is_some));
     if !enabled {
         return None;
     }
     enum Config {
         Auto(auto::Pair),
-        Single(NodeLink),
+        Single(NodeLink, Option<live::Role>),
     }
     let me = key.public().to_peer_id();
     let configured = match auto_port {
-        Some(value) => auto::Pair::parse(me, port, &value, wan, lan).map(Config::Auto),
-        None => NodeLink::parse(me, wan, lan).map(Config::Single),
+        Some(value) if change.is_none() => {
+            auto::Pair::parse(me, port, &value, wan, lan).map(Config::Auto)
+        }
+        Some(_) => None,
+        None => NodeLink::parse(me, wan, lan).and_then(|link| {
+            let role = live::Role::parse(change.as_deref(), &link)?;
+            Some(Config::Single(link, role))
+        }),
     };
     let Some(configured) = configured.filter(|_| port >= 1024) else {
         status("rejected");
@@ -477,7 +529,7 @@ pub(crate) fn for_node(
     Some(async move {
         match configured {
             Config::Auto(pair) => pair.run(&key).await,
-            Config::Single(link) => link.run(&key, port).await,
+            Config::Single(link, role) => link.run(&key, port, role).await,
         }
         status("rejected");
         std::future::pending::<()>().await
@@ -627,6 +679,8 @@ impl Mode {
 
 struct Progress {
     route: Route,
+    change: Option<live::Plan>,
+    attempted: bool,
     failures: u32,
     tried_relay: bool,
     hint: Option<meet::Hint>,
@@ -651,6 +705,8 @@ impl Progress {
     fn new(mode: Mode) -> Self {
         Self {
             route: Route::new(mode.roaming()),
+            change: None,
+            attempted: false,
             failures: 0,
             tried_relay: false,
             hint: None,
@@ -732,6 +788,9 @@ impl Progress {
             }
             Err(err) => return Err(err.into()),
         };
+        if direct.is_none() {
+            status("mapping");
+        }
         Candidate::from_socket(socket, direct.is_some()).await
     }
 
@@ -816,12 +875,24 @@ impl SocketPlan {
     }
 }
 
+#[cfg(any(test, feature = "demo-quic-fixture"))]
 async fn supervise(
+    key: &Keypair,
+    port: u16,
+    direct: Option<Ipv4Addr>,
+    remote: watch::Receiver<Option<Approval>>,
+    mode: Mode,
+) -> Result<(), Error> {
+    supervise_node(key, port, direct, remote, mode, None).await
+}
+
+async fn supervise_node(
     key: &Keypair,
     port: u16,
     direct: Option<Ipv4Addr>,
     mut remote: watch::Receiver<Option<Approval>>,
     mode: Mode,
+    plan: Option<live::Plan>,
 ) -> Result<(), Error> {
     let me = key.public().to_peer_id();
     let mut progress = Progress::new(mode);
@@ -832,9 +903,11 @@ async fn supervise(
         activated: false,
     };
     loop {
-        if let Some((local, approved)) =
-            socket.prepare(me, &mut remote, &mut progress, mode).await?
-        {
+        let prepared = socket.prepare(me, &mut remote, &mut progress, mode).await?;
+        // A failed bind, STUN lookup or mapping refresh precedes any dial.
+        // Do not attribute this failure to the pinned neighbour.
+        let setup_retry = prepared.is_none() && socket.direct.is_none();
+        if let Some((local, approved)) = prepared {
             let pin = progress.target(&approved.direct, local.public);
             if pin.peer != approved.direct.peer || pin.peer == me {
                 return Err("self contact".into());
@@ -846,6 +919,9 @@ async fn supervise(
                 continue;
             }
             status("connecting");
+            if !progress.attempted {
+                progress.change = plan.clone();
+            }
             // Cancellation drops the entire transport, its in-flight request
             // and nonce before the next peer address can be used.
             tokio::select! {
@@ -881,7 +957,11 @@ async fn supervise(
         if std::mem::take(&mut progress.rebind) {
             socket.port = 0;
         }
-        status("reconnecting");
+        status(if setup_retry {
+            "wan_setup_retry"
+        } else {
+            "reconnecting"
+        });
         tokio::select! {
             biased;
             result = remote.changed() => { result?; progress = Progress::new(mode); },
@@ -951,12 +1031,17 @@ async fn connected(
         #[cfg(test)]
         disconnect_before_ack: false,
     };
-    let control = Link::new(
+    let mut control = Link::new(
         progress.route.protocol(),
         route.via.is_some(),
         meeting.is_some(),
     );
-    let mut swarm = path::build(key, &route, control, path::Channel::Control)?;
+    if let Some(change) = &progress.change {
+        change.enable(&mut control);
+    }
+    // The overlap can own two endpoints at once. Moving both swarms by
+    // value through nested futures exhausts the Windows CLI thread stack.
+    let mut swarm = Box::new(path::build(key, &route, control, path::Channel::Control)?);
     let mut relay_until = None;
     let listener = swarm.listen_on(listen.clone())?;
     let mut dial = None;
@@ -967,6 +1052,7 @@ async fn connected(
     #[cfg(any(test, feature = "demo-quic-fixture"))]
     let mut replies = 0u32;
     let mut finishing = false;
+    let mut current_status = "verified";
     loop {
         tokio::select! {
             biased;
@@ -1012,7 +1098,23 @@ async fn connected(
                         }
                         return Err("unexpected link".into());
                     }
-                    link = Some(connection_id);
+                    if let Some(plan) = progress.change.take() {
+                        progress.attempted = true;
+                        if observed.as_ref() != Some(pin) || endpoint.is_relayed() {
+                            return Ok(End::Rejected);
+                        }
+                        // Continue the normal heartbeat on exactly the retained
+                        // connection. No file or persistent route is modified.
+                        let kept = match Box::pin(plan.run(key, local, pin, swarm, connection_id)).await {
+                            Err(error) if error.is::<live::Rejected>() => return Ok(End::Rejected),
+                            result => result?,
+                        };
+                        swarm = kept.swarm;
+                        link = Some(kept.id);
+                        current_status = kept.status;
+                    } else {
+                        link = Some(connection_id);
+                    }
                     due = Instant::now();
                 }
                 SwarmEvent::OutgoingConnectionError { connection_id, error, .. }
@@ -1085,7 +1187,7 @@ async fn connected(
                         if let Some(proof) = &progress.proof {
                             proof.send_replace(Instant::now());
                         } else {
-                            status("verified");
+                            status(current_status);
                         }
                         match mode {
                             Mode::Node { .. } => { finishing = false; }
@@ -1671,7 +1773,7 @@ mod tests {
             backup: None,
         };
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let local = TEST_STATUS.scope(tx, link.run(&a, here.port()));
+        let local = TEST_STATUS.scope(tx, link.run(&a, here.port(), None));
         let mut supervisor = Supervisor::new(Some(local));
         let (_hold, rx) = watch::channel(Some(Approval::direct(destination(
             a.public().to_peer_id(),

@@ -1,6 +1,12 @@
 // Stable keys shared by both preview workspaces. Values are [ru, en].
 const messages = {
   "wanSuspend": ["Отключить связь QUIC", "Disconnect QUIC"],
+  "wanMapping": ["Уточняем внешний адрес через STUN", "Checking the public endpoint with STUN"],
+  "wanSetupRetry": ["Подготовка WAN не удалась. Повторяем", "WAN setup failed. Retrying"],
+  "wanPortCheck": ["Проверяем новый UDP-порт", "Checking a new UDP port"],
+  "wanNewPort": ["Связь подтверждена на новом порту", "Link verified on the new port"],
+  "wanOriginalPort": ["Связь сохранена на прежнем порту", "Link verified on the original port"],
+  "wanFixedPort": ["Связь подтверждена без смены порта", "Link verified without a port change"],
   "wanSuspendHint": ["Отключится только связь с выбранным соседом. Хостинг продолжит работу.", "Only the selected neighbour link will disconnect. Hosting will keep running."],
   "wanConfirmHint": ["Отключить QUIC до перезапуска узла? Файл контакта сохранится.", "Disconnect QUIC until the node restarts? The contact file will be kept."],
   "wanConfirm": ["Отключить", "Disconnect"],

@@ -122,6 +122,11 @@ async function suspendNeighbor() {
 function renderWan(data) {
   const links = new Map([
     ["waiting", "Ждём адрес"], ["connecting", "Подключаемся"],
+    ["mapping", wanText("wanMapping")], ["wan_setup_retry", wanText("wanSetupRetry")],
+    ["port_check", wanText("wanPortCheck")],
+    ["verified_new_port", wanText("wanNewPort")],
+    ["verified_original", wanText("wanOriginalPort")],
+    ["verified_fixed", wanText("wanFixedPort")],
     ["revoked", "Разрешение отозвано"], ["suspended", wanText("wanSuspended")],
     ["direct_retry", "Повторяем прямое подключение"],
     ["meeting", "Запрашиваем контакт"], ["standby", "Подключаемся к резервному посреднику"],

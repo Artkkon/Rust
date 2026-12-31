@@ -1,8 +1,8 @@
 //! Disposable direct and meeting exercises. No on-disk node,
 //! approval updates, address handoff after startup, or relay for data.
 use super::{
-    connected, meet, path, Approval, Backup, Candidate, End, Error, Link, Local, Mode, Pin,
-    Progress,
+    connected, distinct_port, meet, path, Approval, Backup, Candidate, End, Error, Link, Local,
+    Mode, Pin, Progress,
 };
 use futures::StreamExt;
 use libp2p::{identity::Keypair, swarm::SwarmEvent};
@@ -74,13 +74,6 @@ pub(super) async fn prepared(
     } else {
         direct(key, initial, &approved.direct, &target, spare).await
     }
-}
-
-pub(super) fn distinct_port(first: Local, second: Local) -> bool {
-    first.bind.ip() == second.bind.ip()
-        && first.bind.port() != second.bind.port()
-        && first.public.ip() == second.public.ip()
-        && first.public.port() != second.public.port()
 }
 
 fn valid_change(peer: &Pin, target: &Pin, initial: Local, here: Local) -> bool {

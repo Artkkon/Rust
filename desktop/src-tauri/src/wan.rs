@@ -60,6 +60,9 @@ impl WanState {
                 "suspended"
             }
             "waiting" => "waiting",
+            "mapping" => "mapping",
+            "wan_setup_retry" => "wan_setup_retry",
+            "port_check" => "port_check",
             "revoked" => "revoked",
             "connecting" => "connecting",
             "direct_retry" => "direct_retry",
@@ -67,6 +70,9 @@ impl WanState {
             "verified" => "verified",
             "verified_lan" => "verified_lan",
             "verified_wan" => "verified_wan",
+            "verified_new_port" => "verified_new_port",
+            "verified_original" => "verified_original",
+            "verified_fixed" => "verified_fixed",
             "relaying" => "relaying",
             "relayed" => "relayed",
             "meeting" => "meeting",
@@ -85,7 +91,8 @@ impl WanState {
     pub(super) fn snapshot(&self, now: Instant) -> Option<&'static str> {
         let (name, at) = self.last?;
         let lifetime = match name {
-            "verified" | "verified_lan" | "verified_wan" | "relayed" => 10,
+            "verified" | "verified_lan" | "verified_wan" | "relayed" | "verified_new_port"
+            | "verified_original" | "verified_fixed" => 10,
             "paired" | "paired_wait" | "paired_limit" => 8,
             _ => return Some(name),
         };
@@ -148,7 +155,13 @@ mod tests {
     fn auto_route_requires_a_fresh_exact_report_after_each_change() {
         let start = Instant::now();
         let mut state = WanState::default();
-        for name in ["verified_lan", "verified_wan"] {
+        for name in [
+            "verified_lan",
+            "verified_wan",
+            "verified_new_port",
+            "verified_original",
+            "verified_fixed",
+        ] {
             state.observe(name, start);
             assert_eq!(state.snapshot(start), Some(name));
             assert_eq!(
@@ -158,6 +171,19 @@ mod tests {
             state.observe(name, start);
             state.observe("revoked", start);
             assert_eq!(state.snapshot(start), Some("revoked"));
+            state.observe(&format!("{name} extra"), start);
+            assert_eq!(state.snapshot(start), Some("unknown"));
+        }
+    }
+
+    #[test]
+    fn setup_and_port_checks_clear_the_previous_proof() {
+        let start = Instant::now();
+        let mut state = WanState::default();
+        for name in ["mapping", "wan_setup_retry", "port_check"] {
+            state.observe("verified_new_port", start);
+            state.observe(name, start);
+            assert_eq!(state.snapshot(start), Some(name));
             state.observe(&format!("{name} extra"), start);
             assert_eq!(state.snapshot(start), Some("unknown"));
         }

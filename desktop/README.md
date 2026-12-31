@@ -125,6 +125,8 @@ The installer contains both the desktop shell and the node executable. The build
 
 ## Disconnect a QUIC neighbour
 
+With [one planned port change](../README.md#one-port-change-on-a-running-host) enabled at startup, the overview distinguishes WAN setup, the port check and a confirmed connection on the new or original port. Positive reports expire after ten seconds. The roles are configured outside Desktop. You can disconnect while a change is pending.
+
 On the overview, select **Отключить связь QUIC** and confirm with **Отключить**. The button appears only for a managed node that advertises [neighbour control](../README.md#suspend-the-pinned-neighbour-until-restart). The preview and browser have no control over a node. **Отключено до перезапуска узла** appears only after confirmation from the process. If confirmation times out, check the current status before retrying.
 
 The host stays running. Contact files remain on disk and can enable the connection again after a restart. A pending action from an earlier process cannot disconnect the replacement node, even on the same port.

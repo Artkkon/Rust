@@ -34,10 +34,15 @@ impl Host {
         assert!(exe.is_absolute() && exe.is_file());
         let port = restart_port
             .or_else(|| {
-                (0..64).find_map(|_| {
-                    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
-                    let port = socket.local_addr().ok()?.port();
-                    TcpListener::bind((Ipv4Addr::LOCALHOST, port.checked_add(1000)?)).ok()?;
+                // Consecutive OS-assigned ephemeral ports can all be above
+                // 64535, or their WebSocket partners can be reserved. Sample
+                // distinct pairs with room for both listeners in every try.
+                let seed = uuid::Uuid::new_v4().as_u128() as u32;
+                (0..64).find_map(|i| {
+                    let port = 20_000 + ((seed % 28_000 + i * 433) % 28_000) as u16;
+                    let ws = node_startup::ws_port(port).ok()?;
+                    let _tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+                    let _ws = TcpListener::bind((Ipv4Addr::LOCALHOST, ws)).ok()?;
                     Some(port)
                 })
             })

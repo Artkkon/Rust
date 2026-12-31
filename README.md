@@ -292,7 +292,7 @@ The two protocol versions do not negotiate a downgrade. The v2 read grants no te
 
 ### Pinned WAN heartbeat
 
-This experimental direct link checks whether two approved DH processes can still talk to each other. The only application message is a fresh challenge and its echo. The UDP listener has no storage, deployment, discovery, relay service or authorization RPC. A node may separately opt in to a [bounded relay circuit](#wan-heartbeat-over-a-pinned-relay) as a client. Signed snapshot reads remain separate, single-use operations.
+This experimental direct link checks whether two approved DH processes can still talk to each other. The default exchange consists of a fresh challenge and its echo. A separate [opt-in port change](#one-port-change-on-a-running-host) also allows a bounded negotiation on the authenticated connection. The UDP listener has no storage, deployment, discovery, relay service or authorization RPC. A node may separately opt in to a [bounded relay circuit](#wan-heartbeat-over-a-pinned-relay) as a client. Signed snapshot reads remain separate, single-use operations.
 
 1. Build the node with `cargo build --offline --locked --bin rust --features demo-quic` on Windows or Linux. Run a normal listening node with `rust p2p <port>` using a port from 1024 through 64535. Verify each node’s Ed25519 PeerId over an independent trusted channel first.
 2. On each host set `DECENTRALHOST_WAN_PEER` to the other approved PeerId and `DECENTRALHOST_WAN_CONTACT` to an absolute, operator-controlled local file path. Restart the node with those settings. With all link settings absent the feature remains off. For a private subnet use the separate [LAN settings](#a-pinned-neighbour-on-one-private-lan). Enabling WAN sends IPv4 binding requests to Cloudflare STUN on UDP 3478, using the same port number as the TCP listener. The OS chooses a private or shared IPv4 interface. STUN observes the public mapping. The first lookup has up to seven seconds of response waits after DNS resolution.
@@ -371,6 +371,28 @@ To exercise UDP rebinding with the fixture build, start `rust wan-link-check aut
 For a **prepared port change** use `rust wan-link-check auto --move --prepared` and `rust wan-link-check auto --follow --prepared`. The mover reserves two UDP ports and publishes `DH_WAN_CONTACT` and `DH_WAN_NEXT_CONTACT`. Verify both contacts privately. They must have the same PeerId and IPv4 address with distinct ports. Send the mover the follower's single contact. Send the follower one trusted line containing `<moving-pin> <moving-next-pin>` separated by one space. Supply only the pin values, without labels. No further input is needed.
 
 Both ends must print `PREPARED INITIAL VERIFIED` after two heartbeat replies. The mover keeps the spare socket reserved through this exchange. Both sides then release the original QUIC connection. The follower must recover its exact original mapping. A changed mapping on the reserved port, a new approval epoch or an unexpected remote address fails the exercise. Require the same two change markers as above, `RECONNECTED` and exit 0 at both ends. This tests a planned interruption within 75 seconds. It gives no evidence about unannounced address changes or uninterrupted delivery.
+
+#### One port change on a running host
+
+The ordinary `demo-quic` build supports **one planned UDP port change** per approval. Both owners must opt in. This changes the optional direct WAN heartbeat only. The hosting port, WebSocket listener, profile, node identity and files stay the same.
+
+1. Use the [fixed WAN setup](#pinned-wan-heartbeat) on two trusted machines. Leave roaming, helper, LAN and automatic LAN selection settings unset. Keep the two original approval files private.
+2. Before starting `rust p2p <port>`, set `DECENTRALHOST_WAN_PORT_CHANGE=move-once` on the host that will reserve a second UDP port. Set `DECENTRALHOST_WAN_PORT_CHANGE=follow-once` on the other host. Omit the variable for normal operation. An invalid value or an incompatible combination disables the optional link and reports `rejected`.
+3. Exchange and approve the initial contacts as usual. The first authenticated connection starts the negotiation automatically. Do not copy a second contact or change the hosting port. Watch the status on **both** hosts.
+
+| Status | Meaning |
+| --- | --- |
+| `mapping`, `wan_setup_retry` | Checking the public mapping, or retrying local WAN preparation before dialing. |
+| `port_check` | The hosts exchanged initial challenges and are checking the transition. |
+| `verified_new_port` | A new ordinary heartbeat confirmed the retained connection on the new port. |
+| `verified_original` | Both hosts confirmed the original connection after an unsuccessful attempt, then this host received a fresh heartbeat reply. |
+| `verified_fixed` | The optional exchange was unavailable. The fixed heartbeat succeeded without a port change. A legacy host reports `verified`. |
+
+The dedicated `/decentral-host/wan-host-port/1.0.0` exchange carries one port number, session challenges and acknowledgements. The follower derives the address from the original approved IPv4 and PeerId. It consumes the port once within an 18-second grant. The mover requires unchanged local and external IPv4 addresses and distinct ports. Each side rechecks its approval file at transition checkpoints. The original path must answer again after two challenges on the additional path. The mover retires it only after the new connection confirms the commit. Both nodes then continue the normal fixed heartbeat. Only a fresh reply on the retained connection produces a positive status.
+
+If the spare cannot be prepared or both new handshakes time out, the peers can confirm the original connection again. A transport interruption can cause a reconnect using the original approval. A rejected identity, invalid port or invalid challenge requires renewed approval. After a successful move the new destination lasts only for this connection. The next reconnect starts at the original contact without spending a second attempt. Restarting a node or replacing its approval begins a new local session. Remove the setting to disable future attempts. [Desktop suspension](#suspend-the-pinned-neighbour-until-restart) cancels both paths.
+
+This mode does not detect a network change or authorize another IPv4. For simultaneous address changes exchange updated contacts over the trusted channel. Run `cargo test --locked --offline --bin rust --features demo-quic link::live::host::` for the local host tests. The diagnostic below uses a different protocol and cannot authorize a running host.
 
 #### Negotiate one port while the original connection is live
 

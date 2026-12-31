@@ -1,10 +1,14 @@
-//! An opt-in, single port change on a live diagnostic pair. There is no
+//! An opt-in, single port change on a live pair. There is no
 //! address field on the wire. The offer is scoped to the approved peer and
 //! IPv4, and is consumed on the original authenticated connection only.
+#[cfg(feature = "demo-quic-fixture")]
+use super::{control_line, MAX_CONTACT};
 use super::{
-    control_line, path, probe, quic_addr, read_contact, Approval, Candidate, Error, Local, Nonce,
-    Pin, Scope, DEADLINE, MAX_CONTACT,
+    distinct_port, path, quic_addr, Candidate, Error, Link, LinkEvent, Local, Nonce, Pin, Pong,
+    DEADLINE,
 };
+#[cfg(any(test, feature = "demo-quic-fixture"))]
+use super::{probe, read_contact, Approval, Scope};
 use futures::StreamExt;
 use libp2p::{
     connection_limits::{self, ConnectionLimits},
@@ -13,22 +17,36 @@ use libp2p::{
     request_response as rr,
     swarm::{
         dial_opts::{DialOpts, PeerCondition},
-        ConnectionId, NetworkBehaviour, SwarmEvent,
+        ConnectionId, SwarmEvent,
     },
     PeerId, StreamProtocol, Swarm,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    future::Future,
-    io::{Read, Write},
-    net::SocketAddrV4,
-    path::PathBuf,
-    time::Duration,
-};
+#[cfg(feature = "demo-quic-fixture")]
+use std::io::{Read, Write};
+#[cfg(any(test, feature = "demo-quic-fixture"))]
+use std::path::PathBuf;
+use std::{future::Future, net::SocketAddrV4, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 const GRANT: Duration = Duration::from_secs(18);
+mod host;
+pub(super) use host::{Plan, Role};
+pub(super) type CheckRequests = mpsc::Receiver<oneshot::Sender<()>>;
+pub(super) type Exchange = rr::cbor::Behaviour<Request, Reply>;
+
+// Protocol violations require renewed approval. A transport interruption
+// alone can use the original file again. Never classify errors by text.
+#[derive(Debug)]
+pub(super) struct Rejected(&'static str);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
 // v1 could report completion on a local flush alone. Never negotiate it
 // for a run that promises a receipt from the remote peer.
 const PROTOCOL: StreamProtocol = StreamProtocol::new("/decentral-host/wan-live-port/2.0.0");
@@ -56,11 +74,12 @@ use Step::*;
 enum Outcome {
     Switched,
     OriginalVerified,
+    Fixed,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+pub(super) struct Request {
     step: Step,
     port: Option<u16>,
     epoch: Nonce,
@@ -70,7 +89,7 @@ struct Request {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reply {
+pub(super) struct Reply {
     epoch: Nonce,
     echo: Nonce,
     challenge: Nonce,
@@ -104,7 +123,7 @@ impl Session {
 
     fn record(&mut self, peer_epoch: Nonce, next: Nonce) -> Result<(), Error> {
         if self.peer_epoch.is_some_and(|known| known != peer_epoch) {
-            return Err("live session changed".into());
+            return Err(Rejected("live session changed").into());
         }
         self.peer_epoch = Some(peer_epoch);
         self.previous = Some(next);
@@ -117,7 +136,7 @@ impl Session {
             || req.previous != self.previous
             || (step == Hello) != self.previous.is_none()
         {
-            return Err("unexpected live challenge".into());
+            return Err(Rejected("unexpected live challenge").into());
         }
         let challenge = rand::random();
         self.record(req.epoch, challenge)?;
@@ -130,7 +149,7 @@ impl Session {
 
     fn receive(&mut self, req: Request, reply: Reply) -> Result<(), Error> {
         if reply.echo != req.nonce || req.previous != self.previous {
-            return Err("mismatched live response".into());
+            return Err(Rejected("mismatched live response").into());
         }
         self.record(reply.epoch, reply.challenge)
     }
@@ -150,7 +169,7 @@ fn next_pin(original: &Pin, port: u16, here: Local) -> Result<Pin, Error> {
         || next.addr == quic_addr(here.bind)
         || next.addr == quic_addr(here.public)
     {
-        return Err("invalid live port".into());
+        return Err(Rejected("invalid live port").into());
     }
     Ok(next)
 }
@@ -165,6 +184,7 @@ fn consume_port(next: &mut Option<Pin>, expires: Instant, now: Instant) -> Resul
 
 // Optional second condition on the original stdin approval. There is only
 // one reader. A checkpoint waits for a new read, even during a periodic poll.
+#[derive(Clone)]
 struct FileChecks(Option<mpsc::Sender<oneshot::Sender<()>>>);
 
 impl FileChecks {
@@ -183,6 +203,7 @@ impl FileChecks {
 
 // Use the node's bounded regular-file reader, scope and file identity.
 // The file can only withdraw permission. Never dial an address learned here.
+#[cfg(any(test, feature = "demo-quic-fixture"))]
 async fn watch_contact(
     file: Option<PathBuf>,
     approved: &Approval,
@@ -221,47 +242,78 @@ async fn watch_contact(
     }
 }
 
-#[derive(NetworkBehaviour)]
-struct Control {
-    limits: connection_limits::Behaviour,
-    exchange: rr::cbor::Behaviour<Request, Reply>,
+struct Wire {
+    swarm: Box<Swarm<path::Endpoint<Link>>>,
+    peer: PeerId,
+    host: bool,
 }
 
-struct Wire {
-    swarm: Swarm<path::Endpoint<Control>>,
-    peer: PeerId,
+struct Retained {
+    wire: Wire,
+    id: ConnectionId,
+    outcome: Outcome,
 }
 
 enum Event {
     Message(ConnectionId, rr::Message<Request, Reply>),
     Sent(ConnectionId, rr::InboundRequestId),
     Closed(ConnectionId),
+    Unsupported(ConnectionId, rr::OutboundRequestId),
+    Echo(ConnectionId, Nonce, rr::ResponseChannel<Pong>),
 }
 
 impl Wire {
-    async fn listen(key: &Keypair, here: Local, peer: &Pin, moving: bool) -> Result<Self, Error> {
-        let limits = ConnectionLimits::default()
+    fn retain(mut self, id: ConnectionId, outcome: Outcome) -> Retained {
+        *self.swarm.behaviour_mut().rpc.limits.limits_mut() = Self::limits(1);
+        Retained {
+            wire: self,
+            id,
+            outcome,
+        }
+    }
+
+    fn limits(count: u32) -> ConnectionLimits {
+        ConnectionLimits::default()
             .with_max_pending_incoming(Some(2))
             .with_max_pending_outgoing(Some(1))
-            .with_max_established_per_peer(Some(if moving { 1 } else { 2 }))
-            .with_max_established(Some(if moving { 1 } else { 2 }));
+            .with_max_established_per_peer(Some(count))
+            .with_max_established(Some(count))
+    }
+
+    fn configure(control: &mut Link, moving: bool, host: bool) {
         let support = if moving {
             rr::ProtocolSupport::Outbound
         } else {
             rr::ProtocolSupport::Inbound
         };
-        let control = Control {
-            limits: connection_limits::Behaviour::new(limits),
-            exchange: rr::cbor::Behaviour::with_codec(
-                rr::cbor::codec::Codec::default()
-                    .set_request_size_maximum(256)
-                    .set_response_size_maximum(192),
-                [(PROTOCOL, support)],
-                rr::Config::default()
-                    .with_request_timeout(DEADLINE)
-                    .with_max_concurrent_streams(2),
-            ),
-        };
+        control.limits = connection_limits::Behaviour::new(Self::limits(1));
+        control.exchange = Some(rr::cbor::Behaviour::with_codec(
+            rr::cbor::codec::Codec::default()
+                .set_request_size_maximum(256)
+                .set_response_size_maximum(192),
+            [(if host { host::PROTOCOL } else { PROTOCOL }, support)],
+            rr::Config::default()
+                .with_request_timeout(DEADLINE)
+                .with_max_concurrent_streams(2),
+        ))
+        .into();
+    }
+
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
+    async fn listen(key: &Keypair, here: Local, peer: &Pin, moving: bool) -> Result<Self, Error> {
+        Self::open(key, here, peer, moving, false).await
+    }
+
+    async fn open(
+        key: &Keypair,
+        here: Local,
+        peer: &Pin,
+        moving: bool,
+        host: bool,
+    ) -> Result<Self, Error> {
+        let protocol = host.then(|| super::Route::new(false).protocol());
+        let mut control = Link::with_heartbeat(protocol, false, false);
+        Self::configure(&mut control, moving, host);
         let route = super::super::Route {
             listen: quic_addr(here.bind),
             remote: peer.addr.clone(),
@@ -272,7 +324,7 @@ impl Wire {
             #[cfg(test)]
             disconnect_before_ack: false,
         };
-        let mut swarm = path::build(key, &route, control, path::Channel::Control)?;
+        let mut swarm = Box::new(path::build(key, &route, control, path::Channel::Control)?);
         let listener = swarm.listen_on(route.listen.clone())?;
         loop {
             match swarm.select_next_some().await {
@@ -283,6 +335,7 @@ impl Wire {
                     return Ok(Self {
                         swarm,
                         peer: peer.peer,
+                        host,
                     })
                 }
                 SwarmEvent::ListenerError { .. }
@@ -328,12 +381,14 @@ impl Wire {
                 } if connection_id == expected && path::helper_timed_out(pin, &error) => {
                     return Ok(None)
                 }
-                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(ControlEvent::Exchange(
+                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(LinkEvent::Exchange(
                     rr::Event::ResponseSent { .. },
                 ))) => {}
-                SwarmEvent::ConnectionEstablished { .. } => {
-                    return Err("unexpected live endpoint".into())
-                }
+                SwarmEvent::ConnectionEstablished { .. }
+                | SwarmEvent::OutgoingConnectionError {
+                    error: libp2p::swarm::DialError::WrongPeerId { .. },
+                    ..
+                } => return Err(Rejected("unexpected live endpoint").into()),
                 SwarmEvent::ConnectionClosed { .. } => return Err("live connection closed".into()),
                 SwarmEvent::OutgoingConnectionError { .. } => {
                     return Err("live handshake failed".into())
@@ -353,28 +408,73 @@ impl Wire {
                 SwarmEvent::ConnectionClosed { connection_id, .. } => {
                     return Ok(Event::Closed(connection_id))
                 }
-                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(ControlEvent::Exchange(
+                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(LinkEvent::Exchange(
                     rr::Event::Message {
                         peer,
                         connection_id,
                         message,
                     },
                 ))) if peer == self.peer => return Ok(Event::Message(connection_id, message)),
-                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(ControlEvent::Exchange(
+                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(LinkEvent::Exchange(
                     rr::Event::ResponseSent {
                         peer,
                         connection_id,
                         request_id,
                     },
                 ))) if peer == self.peer => return Ok(Event::Sent(connection_id, request_id)),
-                SwarmEvent::ConnectionEstablished { .. }
-                | SwarmEvent::OutgoingConnectionError { .. }
+                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(LinkEvent::Exchange(
+                    rr::Event::OutboundFailure {
+                        peer,
+                        connection_id,
+                        request_id,
+                        error: rr::OutboundFailure::UnsupportedProtocols,
+                    },
+                ))) if self.host && peer == self.peer => {
+                    return Ok(Event::Unsupported(connection_id, request_id))
+                }
+                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(LinkEvent::Heartbeat(
+                    rr::Event::Message {
+                        peer,
+                        connection_id,
+                        message:
+                            rr::Message::Request {
+                                request, channel, ..
+                            },
+                    },
+                ))) if self.host && peer == self.peer => {
+                    return Ok(Event::Echo(connection_id, request, channel))
+                }
+                SwarmEvent::Behaviour(path::EndpointEvent::Rpc(LinkEvent::Heartbeat(
+                    rr::Event::ResponseSent { .. },
+                ))) if self.host => continue,
+                SwarmEvent::ConnectionEstablished { .. } => {
+                    return Err(Rejected("unexpected live endpoint").into())
+                }
+                SwarmEvent::OutgoingConnectionError { .. }
                 | SwarmEvent::ListenerError { .. }
                 | SwarmEvent::ListenerClosed { .. }
                 | SwarmEvent::Behaviour(_) => return Err("unexpected live event".into()),
                 _ => {}
             }
         }
+    }
+
+    fn exchange(&mut self) -> Result<&mut Exchange, Error> {
+        self.swarm
+            .behaviour_mut()
+            .rpc
+            .exchange
+            .as_mut()
+            .ok_or_else(|| "port exchange disabled".into())
+    }
+
+    fn echo(&mut self, nonce: Nonce, channel: rr::ResponseChannel<Pong>) -> Result<(), Error> {
+        self.swarm
+            .behaviour_mut()
+            .rpc
+            .heartbeat
+            .send_response(channel, Pong::Fixed(nonce))
+            .map_err(|_| "heartbeat response failed".into())
     }
 
     // One mover swarm per socket. Peer-level request dispatch cannot choose
@@ -385,32 +485,52 @@ impl Wire {
         session: &mut Session,
         step: Step,
         port: Option<u16>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let req = session.request(step, port);
-        let sent = self
-            .swarm
-            .behaviour_mut()
-            .rpc
-            .exchange
-            .send_request(&self.peer, req);
-        match timeout(DEADLINE, self.event()).await?? {
-            Event::Message(
-                link,
-                rr::Message::Response {
-                    request_id,
-                    response,
-                },
-            ) if link == id && sent == request_id => session.receive(req, response),
-            _ => Err("wrong live response path".into()),
+        let peer = self.peer;
+        let sent = self.exchange()?.send_request(&peer, req);
+        let limit = Instant::now() + DEADLINE;
+        loop {
+            match timeout_at(limit, self.event()).await?? {
+                Event::Message(
+                    link,
+                    rr::Message::Response {
+                        request_id,
+                        response,
+                    },
+                ) if link == id && sent == request_id => {
+                    session.receive(req, response)?;
+                    return Ok(true);
+                }
+                Event::Unsupported(link, request)
+                    if step == Hello && link == id && request == sent =>
+                {
+                    return Ok(false)
+                }
+                Event::Echo(link, nonce, channel)
+                    if link == id && matches!(step, Hello | AckNew | AckOld) =>
+                {
+                    self.echo(nonce, channel)?
+                }
+                Event::Closed(_) => return Err("live connection closed".into()),
+                _ => return Err(Rejected("wrong live response path").into()),
+            }
+        }
+    }
+
+    async fn guard_result<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Error> {
+        tokio::select! {
+            biased;
+            event = self.event() => match event? {
+                Event::Closed(_) => Err("live path lost during transition".into()),
+                _ => Err(Rejected("unexpected message during transition").into()),
+            },
+            result = work => Ok(result),
         }
     }
 
     async fn guard<T>(&mut self, work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-        tokio::select! {
-            biased;
-            _ = self.event() => Err("live path lost during transition".into()),
-            result = work => result,
-        }
+        self.guard_result(work).await?
     }
 }
 
@@ -437,35 +557,64 @@ async fn move_port(
     mut old: Wire,
     first: ConnectionId,
     checks: &FileChecks,
-) -> Result<Outcome, Error> {
+) -> Result<Retained, Error> {
     let mut session = Session::new();
     for step in [Hello, Initial] {
-        old.ask(first, &mut session, step, None).await?;
+        if !old.ask(first, &mut session, step, None).await? {
+            return Ok(old.retain(first, Outcome::Fixed));
+        }
     }
     println!("[WAN] LIVE INITIAL VERIFIED");
+    if old.host {
+        super::status("port_check");
+        old.guard(checks.check()).await?;
+    }
     let spare = old
-        .guard(Candidate::reserve(0, here.bind.ip().is_loopback()))
+        .guard_result(Candidate::reserve(0, here.bind.ip().is_loopback()))
         .await?;
+    let spare = match spare {
+        Ok(socket) => socket,
+        Err(_) if old.host => return stay(old, first, &mut session, checks).await,
+        Err(err) => return Err(err),
+    };
     let next = spare.location();
-    if !probe::distinct_port(here, next)
+    if !distinct_port(here, next)
         || peer.addr == quic_addr(next.public)
         || peer.addr == quic_addr(next.bind)
     {
+        if old.host {
+            drop(spare);
+            return stay(old, first, &mut session, checks).await;
+        }
         return Err("no distinct live port".into());
     }
     timeout(GRANT, async {
+        old.guard(checks.check()).await?;
         old.ask(first, &mut session, Offer, Some(next.public.port()))
             .await?;
         println!("[WAN] LIVE PORT AGREED");
         // Give the operator a cancellation window and recheck STUN before
         // asking the other side to send anything to the second port.
-        old.guard(spare.hold(async {
-            sleep(Duration::from_secs(1)).await;
-            Ok(())
-        }))
-        .await?;
+        let held = old
+            .guard_result(spare.hold(async {
+                sleep(Duration::from_secs(1)).await;
+                Ok(())
+            }))
+            .await?;
         drop(spare);
-        let mut new = old.guard(Wire::listen(key, next, peer, true)).await?;
+        if held.is_err() && old.host {
+            return stay(old, first, &mut session, checks).await;
+        }
+        held?;
+        let host = old.host;
+        let opened = old
+            .guard_result(Wire::open(key, next, peer, true, host))
+            .await?;
+        let mut new = match opened {
+            Ok(wire) => wire,
+            Err(_) if host => return stay(old, first, &mut session, checks).await,
+            Err(err) => return Err(err),
+        };
         old.guard(checks.check()).await?;
         old.ask(first, &mut session, Open, None).await?;
         old.guard(checks.check()).await?;
@@ -473,7 +622,7 @@ async fn move_port(
         let Some(second) = old.guard(new.connect(peer, true)).await? else {
             println!("[WAN] LIVE NEW HANDSHAKE TIMED OUT");
             drop(new);
-            return confirm_original(&mut old, first, &mut session, checks).await;
+            return stay(old, first, &mut session, checks).await;
         };
         for step in [Probe, Verify] {
             old.guard(new.ask(second, &mut session, step, None)).await?;
@@ -490,9 +639,19 @@ async fn move_port(
         }
         new.guard(checks.check()).await?;
         new.ask(second, &mut session, AckNew, None).await?;
-        Ok(Outcome::Switched)
+        Ok(new.retain(second, Outcome::Switched))
     })
     .await?
+}
+
+async fn stay(
+    mut old: Wire,
+    first: ConnectionId,
+    session: &mut Session,
+    checks: &FileChecks,
+) -> Result<Retained, Error> {
+    let outcome = confirm_original(&mut old, first, session, checks).await?;
+    Ok(old.retain(first, outcome))
 }
 
 fn path_for(step: Step, old: ConnectionId, new: Option<ConnectionId>) -> Option<ConnectionId> {
@@ -508,7 +667,7 @@ async fn follow(
     mut wire: Wire,
     first: ConnectionId,
     checks: &FileChecks,
-) -> Result<Outcome, Error> {
+) -> Result<Retained, Error> {
     let mut session = Session::new();
     let mut next = None;
     let mut second = None;
@@ -521,7 +680,19 @@ async fn follow(
         steps = rest;
         let expected = path_for(step, first, second).ok_or("missing live connection")?;
         let (id, req, channel) = loop {
-            match timeout_at(expires, wire.event()).await?? {
+            let event = if wire.host && step == Hello {
+                match timeout(DEADLINE, wire.event()).await {
+                    Ok(event) => event?,
+                    Err(_) => return Ok(wire.retain(first, Outcome::Fixed)),
+                }
+            } else {
+                timeout_at(expires, wire.event()).await??
+            };
+            match event {
+                Event::Echo(link, nonce, channel) if step == Hello && link == first => {
+                    wire.echo(nonce, channel)?;
+                    return Ok(wire.retain(first, Outcome::Fixed));
+                }
                 Event::Sent(..) => continue,
                 Event::Closed(link) if step == After && link == first && !closed => closed = true,
                 Event::Message(
@@ -532,18 +703,32 @@ async fn follow(
                         channel,
                     },
                 ) if link == expected => break (request_id, request, channel),
-                _ => return Err("wrong live request path".into()),
+                Event::Closed(_) => return Err("wrong live request path".into()),
+                _ => return Err(Rejected("wrong live request path").into()),
             }
         };
         if Instant::now() >= expires {
             return Err("live approval expired".into());
         }
+        // A host can fail to reserve or recheck its second port before
+        // opening it. Stay on the authenticated original and prove liveness.
+        let step = if wire.host && matches!(step, Offer | Open) && req.step == Stay {
+            steps = &[ConfirmOld, AckOld];
+            Stay
+        } else {
+            step
+        };
         let reply = session.answer(req, step)?;
         if matches!(step, Open | Commit | AckNew | AckOld) {
             timeout_at(expires, checks.check()).await??;
         }
         match step {
-            Initial => println!("[WAN] LIVE INITIAL VERIFIED"),
+            Initial => {
+                println!("[WAN] LIVE INITIAL VERIFIED");
+                if wire.host {
+                    super::status("port_check");
+                }
+            }
             Offer => {
                 let port = req.port.ok_or("missing live port")?;
                 next = Some(next_pin(peer, port, here)?);
@@ -565,14 +750,12 @@ async fn follow(
             }
             _ => {}
         }
-        wire.swarm
-            .behaviour_mut()
-            .rpc
-            .exchange
+        wire.exchange()?
             .send_response(channel, reply)
             .map_err(|_| "live response failed")?;
         if step == Open {
             let pin = consume_port(&mut next, expires, Instant::now())?;
+            *wire.swarm.behaviour_mut().rpc.limits.limits_mut() = Wire::limits(2);
             println!("[WAN] LIVE PORT ATTEMPT");
             second = timeout_at(expires, wire.connect(&pin, false)).await??;
             if second.is_none() {
@@ -590,8 +773,19 @@ async fn follow(
                 match timeout_at(expires, wire.event()).await?? {
                     Event::Sent(link, sent) if link == expected && sent == id => break,
                     Event::Sent(..) => continue,
+                    Event::Echo(link, nonce, channel) if link == expected => {
+                        wire.echo(nonce, channel)?
+                    }
                     _ => return Err("final live response not sent".into()),
                 }
+            }
+            let outcome = if step == AckOld {
+                Outcome::OriginalVerified
+            } else {
+                Outcome::Switched
+            };
+            if wire.host {
+                return Ok(wire.retain(expected, outcome));
             }
             // Allow the receipt response to drain, within the original grant.
             let drain = expires.min(Instant::now() + Duration::from_secs(1));
@@ -600,15 +794,13 @@ async fn follow(
                 Ok(Ok(Event::Closed(link))) if link == expected => {}
                 _ => return Err("unexpected live completion".into()),
             }
-            if step == AckOld {
-                return Ok(Outcome::OriginalVerified);
-            }
-            return Ok(Outcome::Switched);
+            return Ok(wire.retain(expected, outcome));
         }
     }
     Err("incomplete live exchange".into())
 }
 
+#[cfg(feature = "demo-quic-fixture")]
 pub(super) async fn run(
     key: &Keypair,
     local: bool,
@@ -651,7 +843,7 @@ pub(super) async fn run(
             follow(here, peer, wire, first, &checks).await?
         };
         checks.check().await?;
-        Ok::<_, Error>(outcome)
+        Ok::<_, Error>(outcome.outcome)
     };
     tokio::select! {
         biased;
@@ -853,7 +1045,9 @@ mod tests {
                 .connect(&pa, false)
                 .await?
                 .ok_or("first peer timed out")?;
-            let result = follow(there, &pa, wire, first, &FileChecks(None)).await;
+            let result = follow(there, &pa, wire, first, &FileChecks(None))
+                .await
+                .map(|kept| kept.outcome);
             let _ = done.send(());
             result
         };
