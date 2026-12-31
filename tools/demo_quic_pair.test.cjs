@@ -422,11 +422,11 @@ async function livePair(revoke) {
           assert.ok(states.includes('[WAN] LIVE PORT AGREED'))
           assert.ok(states.includes('[WAN] LIVE REVOKED'))
         }
-        assert.ok(!states.some(line => /ATTEMPT|BOTH PATHS|SWITCH|MAPPING CHANGED|ADDRESS VERIFIED/.test(line)))
+        assert.ok(!states.some(line => /ATTEMPT|BOTH PATHS|LAST REPLY|SWITCH|MAPPING CHANGED|ADDRESS VERIFIED|ORIGINAL VERIFIED/.test(line)))
       } else {
         assert.deepEqual(states, [
           '[WAN] LIVE INITIAL VERIFIED', '[WAN] LIVE PORT AGREED', '[WAN] LIVE PORT ATTEMPT',
-          '[WAN] LIVE BOTH PATHS VERIFIED',
+          '[WAN] LIVE BOTH PATHS VERIFIED', '[WAN] LIVE LAST REPLY CONFIRMED',
           p === a ? '[WAN] LOCAL MAPPING CHANGED' : '[WAN] PEER ADDRESS VERIFIED',
           '[WAN] LIVE SWITCH VERIFIED'
         ])

@@ -27,7 +27,9 @@ use std::{
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 const GRANT: Duration = Duration::from_secs(18);
-const PROTOCOL: StreamProtocol = StreamProtocol::new("/decentral-host/wan-live-port/1.0.0");
+// v1 could report completion on a local flush alone. Never negotiate it
+// for a run that promises a receipt from the remote peer.
+const PROTOCOL: StreamProtocol = StreamProtocol::new("/decentral-host/wan-live-port/2.0.0");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Step {
@@ -41,8 +43,10 @@ enum Step {
     Commit,
     After,
     Finish,
+    AckNew,
     Stay,
     ConfirmOld,
+    AckOld,
 }
 use Step::*;
 
@@ -355,7 +359,7 @@ async fn confirm_original(
     first: ConnectionId,
     session: &mut Session,
 ) -> Result<Outcome, Error> {
-    for step in [Stay, ConfirmOld] {
+    for step in [Stay, ConfirmOld, AckOld] {
         old.ask(first, session, step, None).await?;
     }
     Ok(Outcome::OriginalVerified)
@@ -414,10 +418,9 @@ async fn move_port(
             .await?;
         println!("[WAN] LIVE BOTH PATHS VERIFIED");
         drop(old);
-        for step in [After, Finish] {
+        for step in [After, Finish, AckNew] {
             new.ask(second, &mut session, step, None).await?;
         }
-        println!("[WAN] LOCAL MAPPING CHANGED");
         Ok(Outcome::Switched)
     })
     .await?
@@ -425,8 +428,8 @@ async fn move_port(
 
 fn path_for(step: Step, old: ConnectionId, new: Option<ConnectionId>) -> Option<ConnectionId> {
     match step {
-        Hello | Initial | Offer | Open | Overlap | Stay | ConfirmOld => Some(old),
-        Probe | Verify | Commit | After | Finish => new.filter(|id| *id != old),
+        Hello | Initial | Offer | Open | Overlap | Stay | ConfirmOld | AckOld => Some(old),
+        Probe | Verify | Commit | After | Finish | AckNew => new.filter(|id| *id != old),
     }
 }
 
@@ -442,7 +445,7 @@ async fn follow(
     let mut closed = false;
     let mut expires = Instant::now() + Duration::from_secs(15);
     let mut steps: &[Step] = &[
-        Hello, Initial, Offer, Open, Probe, Verify, Overlap, Commit, After, Finish,
+        Hello, Initial, Offer, Open, Probe, Verify, Overlap, Commit, After, Finish, AckNew,
     ];
     while let Some((&step, rest)) = steps.split_first() {
         steps = rest;
@@ -501,10 +504,15 @@ async fn follow(
             second = timeout_at(expires, wire.connect(&pin, false)).await??;
             if second.is_none() {
                 println!("[WAN] LIVE NEW HANDSHAKE TIMED OUT");
-                steps = &[Stay, ConfirmOld];
+                steps = &[Stay, ConfirmOld, AckOld];
             }
         }
         if matches!(step, Finish | ConfirmOld) {
+            // Only a new request echoing this reply's challenge proves that
+            // the mover received it. A local flush or a close cannot do so.
+            expires = expires.min(Instant::now() + DEADLINE);
+        }
+        if matches!(step, AckNew | AckOld) {
             loop {
                 match timeout_at(expires, wire.event()).await?? {
                     Event::Sent(link, sent) if link == expected && sent == id => break,
@@ -512,15 +520,16 @@ async fn follow(
                     _ => return Err("final live response not sent".into()),
                 }
             }
-            match timeout(Duration::from_secs(1), wire.event()).await {
+            // Allow the receipt response to drain, within the original grant.
+            let drain = expires.min(Instant::now() + Duration::from_secs(1));
+            match timeout_at(drain, wire.event()).await {
                 Err(_) => {}
                 Ok(Ok(Event::Closed(link))) if link == expected => {}
                 _ => return Err("unexpected live completion".into()),
             }
-            if step == ConfirmOld {
+            if step == AckOld {
                 return Ok(Outcome::OriginalVerified);
             }
-            println!("[WAN] PEER ADDRESS VERIFIED");
             return Ok(Outcome::Switched);
         }
     }
@@ -565,9 +574,16 @@ pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), 
             Err("live approval revoked".into())
         }
         result = exchange => {
-            if result? == Outcome::OriginalVerified {
+            let outcome = result?;
+            println!("[WAN] LIVE LAST REPLY CONFIRMED");
+            if outcome == Outcome::OriginalVerified {
                 println!("[WAN] LIVE ORIGINAL VERIFIED");
                 return Err("live switch incomplete".into());
+            }
+            if moving {
+                println!("[WAN] LOCAL MAPPING CHANGED");
+            } else {
+                println!("[WAN] PEER ADDRESS VERIFIED");
             }
             println!("[WAN] LIVE SWITCH VERIFIED");
             std::io::stdout().flush()?;
@@ -580,8 +596,28 @@ pub(super) async fn run(key: &Keypair, local: bool, moving: bool) -> Result<(), 
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn unanswered_new_port_requires_two_fresh_replies_on_the_still_open_original() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scenario {
+        LoseOriginalBeforeOverlap,
+        LoseNewAfterCommit,
+        NoReceiptOnNew,
+        SilentAfterFinish,
+        NoReceiptOnOriginal,
+        VerifyOriginal,
+    }
+
+    async fn close_link(wire: &mut Wire, id: ConnectionId) -> Result<(), Error> {
+        assert!(wire.swarm.close_connection(id));
+        assert!(
+            matches!(timeout(DEADLINE, wire.event()).await??, Event::Closed(link) if link == id)
+        );
+        Ok(())
+    }
+
+    // Drive the real follower with a mover that can stop at an exact step.
+    // Keep the other connection alive until the follower makes its decision.
+    async fn exercise(scenario: Scenario) {
+        use Scenario::*;
         let a = Keypair::generate_ed25519();
         let b = Keypair::generate_ed25519();
         let reserve = || Candidate::reserve(0, true);
@@ -606,7 +642,12 @@ mod tests {
             peer: pb.peer,
             addr: quic_addr(sink.public),
         };
+        let target = match scenario {
+            VerifyOriginal | NoReceiptOnOriginal => &silent,
+            _ => &pb,
+        };
         drop((left, right, spare));
+        let (done, wait) = tokio::sync::oneshot::channel();
         let mover = async {
             let mut old = Wire::listen(&a, here, &pb, true).await?;
             let first = old
@@ -623,11 +664,50 @@ mod tests {
                 )
                 .await?;
             }
-            let mut new = Wire::listen(&a, next, &silent, true).await?;
+            let mut new = Wire::listen(&a, next, target, true).await?;
             old.ask(first, &mut session, Open, None).await?;
-            assert!(old.guard(new.connect(&silent, true)).await?.is_none());
-            drop(new);
-            confirm_original(&mut old, first, &mut session).await
+            let second = old.guard(new.connect(target, true)).await?;
+            if matches!(scenario, VerifyOriginal | NoReceiptOnOriginal) {
+                assert!(second.is_none());
+                drop(new);
+                if scenario == VerifyOriginal {
+                    let result = confirm_original(&mut old, first, &mut session).await?;
+                    assert_eq!(result, Outcome::OriginalVerified);
+                } else {
+                    for step in [Stay, ConfirmOld] {
+                        old.ask(first, &mut session, step, None).await?;
+                    }
+                    close_link(&mut old, first).await?;
+                }
+                return Ok::<_, Error>(());
+            }
+            let second = second.ok_or("new link timed out")?;
+            for step in [Probe, Verify] {
+                old.guard(new.ask(second, &mut session, step, None)).await?;
+            }
+            if scenario == LoseOriginalBeforeOverlap {
+                close_link(&mut old, first).await?;
+                wait.await?;
+                return Ok(());
+            }
+            new.guard(old.ask(first, &mut session, Overlap, None))
+                .await?;
+            old.guard(new.ask(second, &mut session, Commit, None))
+                .await?;
+            if scenario == LoseNewAfterCommit {
+                close_link(&mut new, second).await?;
+                wait.await?;
+                return Ok(());
+            }
+            drop(old);
+            for step in [After, Finish] {
+                new.ask(second, &mut session, step, None).await?;
+            }
+            if scenario == SilentAfterFinish {
+                timeout(DEADLINE + Duration::from_secs(3), wait).await??;
+                return Ok(());
+            }
+            close_link(&mut new, second).await
         };
         let follower = async {
             let mut wire = Wire::listen(&b, there, &pa, false).await?;
@@ -635,18 +715,53 @@ mod tests {
                 .connect(&pa, false)
                 .await?
                 .ok_or("first peer timed out")?;
-            follow(there, &pa, wire, first).await
+            let result = follow(there, &pa, wire, first).await;
+            let _ = done.send(());
+            result
         };
-        let result = timeout(Duration::from_secs(25), async {
-            tokio::try_join!(mover, follower)
+        let (sent, received) = timeout(Duration::from_secs(25), async {
+            tokio::join!(mover, follower)
         })
         .await
-        .unwrap()
         .unwrap();
-        assert_eq!(
-            result,
-            (Outcome::OriginalVerified, Outcome::OriginalVerified)
-        );
+        sent.unwrap();
+        if scenario == VerifyOriginal {
+            assert_eq!(received.unwrap(), Outcome::OriginalVerified);
+        } else if scenario == SilentAfterFinish {
+            assert!(received.unwrap_err().is::<tokio::time::error::Elapsed>());
+        } else {
+            assert_eq!(received.unwrap_err().to_string(), "wrong live request path");
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_new_port_requires_two_fresh_replies_on_the_still_open_original() {
+        exercise(Scenario::VerifyOriginal).await;
+    }
+
+    #[tokio::test]
+    async fn losing_original_before_overlap_aborts_with_the_new_link_open() {
+        exercise(Scenario::LoseOriginalBeforeOverlap).await;
+    }
+
+    #[tokio::test]
+    async fn losing_new_after_commit_aborts_even_if_the_original_is_open() {
+        exercise(Scenario::LoseNewAfterCommit).await;
+    }
+
+    #[tokio::test]
+    async fn closing_after_finish_without_a_receipt_does_not_prove_the_switch() {
+        exercise(Scenario::NoReceiptOnNew).await;
+    }
+
+    #[tokio::test]
+    async fn holding_the_new_link_open_without_a_receipt_expires() {
+        exercise(Scenario::SilentAfterFinish).await;
+    }
+
+    #[tokio::test]
+    async fn closing_after_confirm_old_without_a_receipt_does_not_prove_recovery() {
+        exercise(Scenario::NoReceiptOnOriginal).await;
     }
 
     #[test]
@@ -723,13 +838,40 @@ mod tests {
     }
 
     #[test]
+    fn receipt_requires_the_right_path_session_and_last_challenge_exactly_once() {
+        for (last, ack, wrong) in [(Finish, AckNew, AckOld), (ConfirmOld, AckOld, AckNew)] {
+            let (mut client, mut server) = (Session::new(), Session::new());
+            let hello = client.request(Hello, None);
+            client
+                .receive(hello, server.answer(hello, Hello).unwrap())
+                .unwrap();
+            let req = client.request(last, None);
+            let reply = server.answer(req, last).unwrap();
+            // This request was made before receiving the last reply.
+            assert!(server.answer(client.request(ack, None), ack).is_err());
+            client.receive(req, reply).unwrap();
+            assert!(server.answer(client.request(wrong, None), ack).is_err());
+            let good = client.request(ack, None);
+            let mut other = good;
+            other.epoch[0] ^= 1;
+            assert!(server.answer(other, ack).is_err());
+            let accepted = server.answer(good, ack).unwrap();
+            client.receive(good, accepted).unwrap();
+            assert!(server.answer(good, ack).is_err());
+            assert!(client.receive(good, accepted).is_err());
+        }
+    }
+
+    #[test]
     fn overlap_must_cross_back_to_the_original_connection_before_commit() {
         let old = ConnectionId::new_unchecked(1);
         let new = ConnectionId::new_unchecked(2);
-        for step in [Hello, Initial, Offer, Open, Overlap, Stay, ConfirmOld] {
+        for step in [
+            Hello, Initial, Offer, Open, Overlap, Stay, ConfirmOld, AckOld,
+        ] {
             assert_eq!(path_for(step, old, Some(new)), Some(old));
         }
-        for step in [Probe, Verify, Commit, After, Finish] {
+        for step in [Probe, Verify, Commit, After, Finish, AckNew] {
             assert_eq!(path_for(step, old, None), None);
             assert_eq!(path_for(step, old, Some(old)), None);
             assert_eq!(path_for(step, old, Some(new)), Some(new));
