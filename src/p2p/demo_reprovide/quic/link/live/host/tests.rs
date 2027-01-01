@@ -6,7 +6,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
 struct End {
     key: Keypair,
@@ -57,7 +60,7 @@ impl End {
         let key = self.key.clone();
         let port = self.local;
         let join = tokio::spawn(async move {
-            let run = TEST_STATUS.scope(tx, link.run(&key, port, role));
+            let run = TEST_STATUS.scope(tx, link.run(&key, port, role, None));
             let mut supervisor = Supervisor::new(Some(TEST_PORT.scope(trace, run)));
             tokio::select! {
                 _ = supervisor.run() => panic!("unexpected supervisor exit"),

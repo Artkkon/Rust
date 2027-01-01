@@ -9,6 +9,7 @@ pub(crate) mod meet;
 mod mobility;
 #[cfg(any(test, feature = "demo-quic-fixture"))]
 mod probe;
+mod wake;
 use super::{
     super::stun,
     grant,
@@ -36,6 +37,7 @@ use tokio::{
     sync::watch,
     time::{sleep, sleep_until, Instant},
 };
+pub(crate) use wake::Interfaces;
 
 const PERIOD: Duration = Duration::from_secs(3);
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -456,9 +458,18 @@ impl NodeLink {
         })
     }
 
-    async fn run(self, key: &Keypair, port: u16, role: Option<live::Role>) {
+    async fn run(
+        self,
+        key: &Keypair,
+        port: u16,
+        role: Option<live::Role>,
+        network: Option<wake::Subscription>,
+    ) {
         let (tx, mut rx) = watch::channel(None);
         let (plan, checks) = role.map(live::Plan::new).unzip();
+        let (wake, requests) = network.unzip();
+        // Fixed port negotiation and roaming are mutually exclusive.
+        let checks = checks.or(requests);
         let mode = Mode::Node {
             roaming: self.roaming,
             backup: self.backup,
@@ -472,7 +483,7 @@ impl NodeLink {
                     return;
                 }
             }
-            let _ = supervise_node(key, port, self.scope.bind_ip(), rx, mode, plan).await;
+            let _ = supervise_node(key, port, self.scope.bind_ip(), rx, mode, plan, wake).await;
         };
         tokio::select! {
             _ = observe_checked(self.path, self.peer, self.scope, self.backup, tx, false, checks) => {},
@@ -485,6 +496,7 @@ pub(crate) fn for_node(
     action: &crate::p2p::NodeAction,
     key: &Keypair,
     port: u16,
+    interfaces: &mut Interfaces,
 ) -> Option<impl std::future::Future<Output = ()> + 'static> {
     let wan = [
         "DECENTRALHOST_WAN_PEER",
@@ -525,11 +537,15 @@ pub(crate) fn for_node(
         status("rejected");
         return None;
     };
+    let network = match &configured {
+        Config::Single(link, None) => interfaces.subscribe(link),
+        _ => None,
+    };
     let key = key.clone();
     Some(async move {
         match configured {
             Config::Auto(pair) => pair.run(&key).await,
-            Config::Single(link, role) => link.run(&key, port, role).await,
+            Config::Single(link, role) => link.run(&key, port, role, network).await,
         }
         status("rejected");
         std::future::pending::<()>().await
@@ -883,7 +899,7 @@ async fn supervise(
     remote: watch::Receiver<Option<Approval>>,
     mode: Mode,
 ) -> Result<(), Error> {
-    supervise_node(key, port, direct, remote, mode, None).await
+    supervise_node(key, port, direct, remote, mode, None, None).await
 }
 
 async fn supervise_node(
@@ -893,6 +909,7 @@ async fn supervise_node(
     mut remote: watch::Receiver<Option<Approval>>,
     mode: Mode,
     plan: Option<live::Plan>,
+    mut wake: Option<wake::Wake>,
 ) -> Result<(), Error> {
     let me = key.public().to_peer_id();
     let mut progress = Progress::new(mode);
@@ -962,10 +979,10 @@ async fn supervise_node(
         } else {
             "reconnecting"
         });
-        tokio::select! {
-            biased;
-            result = remote.changed() => { result?; progress = Progress::new(mode); },
-            _ = sleep(progress.retry()) => {}
+        match wake::wait(&mut remote, wake.as_mut(), progress.retry()).await? {
+            wake::Reason::ApprovalChanged => progress = Progress::new(mode),
+            wake::Reason::Interface => println!("[WAN] RETRY AFTER LOCAL ADDRESS CHANGE"),
+            wake::Reason::Timer => {}
         }
     }
 }
@@ -1774,7 +1791,7 @@ mod tests {
             backup: None,
         };
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let local = TEST_STATUS.scope(tx, link.run(&a, here.port(), None));
+        let local = TEST_STATUS.scope(tx, link.run(&a, here.port(), None, None));
         let mut supervisor = Supervisor::new(Some(local));
         let (_hold, rx) = watch::channel(Some(Approval::direct(destination(
             a.public().to_peer_id(),

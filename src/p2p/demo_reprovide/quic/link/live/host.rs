@@ -4,7 +4,7 @@ use super::super::{path, Error, Link, Local, NodeLink, Pin, Scope};
 use super::{follow, move_port, CheckRequests, FileChecks, Outcome, Wire};
 use libp2p::{identity::Keypair, swarm::ConnectionId, StreamProtocol, Swarm};
 use std::{ffi::OsStr, time::Duration};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::time::timeout;
 
 pub(super) const PROTOCOL: StreamProtocol =
     StreamProtocol::new("/decentral-host/wan-host-port/1.0.0");
@@ -48,14 +48,8 @@ pub(in super::super) struct Active {
 
 impl Plan {
     pub(in super::super) fn new(role: Role) -> (Self, CheckRequests) {
-        let (send, receive) = mpsc::channel(1);
-        (
-            Self {
-                role,
-                checks: FileChecks(Some(send)),
-            },
-            receive,
-        )
+        let (checks, receive) = FileChecks::channel();
+        (Self { role, checks }, receive)
     }
 
     pub(in super::super) fn enable(&self, control: &mut Link) {

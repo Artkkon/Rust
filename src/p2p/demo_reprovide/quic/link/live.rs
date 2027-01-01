@@ -208,10 +208,15 @@ fn consume_port(next: &mut Option<Pin>, expires: Instant, now: Instant) -> Resul
 // Optional second condition on the original stdin approval. There is only
 // one reader. A checkpoint waits for a new read, even during a periodic poll.
 #[derive(Clone)]
-struct FileChecks(Option<mpsc::Sender<oneshot::Sender<()>>>);
+pub(super) struct FileChecks(Option<mpsc::Sender<oneshot::Sender<()>>>);
 
 impl FileChecks {
-    async fn check(&self) -> Result<(), Error> {
+    pub(super) fn channel() -> (Self, CheckRequests) {
+        let (send, receive) = mpsc::channel(1);
+        (Self(Some(send)), receive)
+    }
+
+    pub(super) async fn check(&self) -> Result<(), Error> {
         if let Some(checks) = &self.0 {
             let (send, receive) = oneshot::channel();
             checks

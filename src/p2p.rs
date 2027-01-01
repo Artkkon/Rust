@@ -615,14 +615,16 @@ pub async fn run_p2p_node(
     // The pinned WAN control plane owns a separate swarm. No hosting or
     // relay protocol is exposed on its UDP listener. Drop it with this loop.
     #[cfg(all(feature = "demo-quic", any(windows, target_os = "linux")))]
-    let wan = demo_reprovide::quic::link::for_node(&action, &keypair, listen_port);
+    let mut interfaces = demo_reprovide::quic::link::Interfaces::default();
+    #[cfg(all(feature = "demo-quic", any(windows, target_os = "linux")))]
+    let wan = demo_reprovide::quic::link::for_node(&action, &keypair, listen_port, &mut interfaces);
     #[cfg(not(all(feature = "demo-quic", any(windows, target_os = "linux"))))]
     let wan = None::<std::future::Pending<()>>;
     let mut neighbor = neighbor::Supervisor::new(wan);
     let mut swarm = build_hosting_swarm(keypair).await?;
 
     let tcp_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port).parse()?;
-    swarm.listen_on(tcp_addr).map_err(|error| StartupError {
+    let _tcp_listener = swarm.listen_on(tcp_addr).map_err(|error| StartupError {
         code: crate::node_startup::TCP_UNAVAILABLE,
         detail: format!("Cannot listen on P2P TCP port {listen_port}: {error}"),
     })?;
@@ -920,6 +922,8 @@ pub async fn run_p2p_node(
                 }
             }
             event = swarm.select_next_some() => {
+                #[cfg(all(feature = "demo-quic", any(windows, target_os = "linux")))]
+                interfaces.observe(_tcp_listener, &event);
                 if let Some(reservation) = relay_reservation.as_mut() {
                     reservation.observe(&mut swarm, &event, Instant::now());
                 }
