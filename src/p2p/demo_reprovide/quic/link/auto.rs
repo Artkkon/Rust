@@ -66,10 +66,19 @@ impl Pair {
     }
 
     pub(super) async fn run(self, key: &Keypair, network: Option<wake::Subscription>) {
+        let lan = Leg::new(self.lan_port, self.lan.scope.bind_ip());
+        self.run_with_lan(key, network, lan).await;
+    }
+
+    async fn run_with_lan(
+        self,
+        key: &Keypair,
+        network: Option<wake::Subscription>,
+        mut lan: Leg<'_>,
+    ) {
         let (lt, mut lr) = watch::channel(None);
         let (wt, mut wr) = watch::channel(None);
         let (wake, checks) = network.unzip();
-        let mut lan = Leg::new(self.lan_port, self.lan.scope.bind_ip());
         lan.wake = wake;
         let wan = Leg::new(self.wan_port, self.wan.scope.bind_ip());
         let supervisor = async {
@@ -128,7 +137,8 @@ struct Leg<'a> {
     direct: Option<Ipv4Addr>,
     attempt: Option<Attempt<'a>>,
     wake: Option<wake::Wake>,
-    pause: Option<BoxFuture<'static, bool>>,
+    pause: Option<BoxFuture<'static, Option<Instant>>>,
+    regular_at: Option<Instant>,
     verified: bool,
     rejected: bool,
     failures: u32,
@@ -142,6 +152,7 @@ impl<'a> Leg<'a> {
             attempt: None,
             wake: None,
             pause: None,
+            regular_at: None,
             verified: false,
             rejected: false,
             failures: 0,
@@ -152,10 +163,23 @@ impl<'a> Leg<'a> {
         // A new approval drops the pending check but cannot reset the
         // interface cooldown or disconnect the single file watcher.
         self.pause = None;
+        self.regular_at = None;
         self.attempt = None;
         self.verified = false;
         self.rejected = false;
         self.failures = 0;
+    }
+
+    fn take_delay(&mut self, now: Instant) -> Duration {
+        if let Some(due) = self.regular_at.take() {
+            // A failed early probe may finish just before the ordinary
+            // retry. Still leave the minimum interval between attempts.
+            due.saturating_duration_since(now).max(retry_delay(0))
+        } else if self.failures == 0 {
+            Duration::ZERO
+        } else {
+            retry_delay(self.failures - 1)
+        }
     }
 
     fn start(&mut self, key: &'a Keypair, permit: &Permit) {
@@ -165,11 +189,7 @@ impl<'a> Leg<'a> {
         let (tx, proofs) = watch::channel(Instant::now());
         let (port, direct) = (self.port, self.direct);
         let mut approval = permit.clone();
-        let pause = if self.failures == 0 {
-            Duration::ZERO
-        } else {
-            retry_delay(self.failures - 1)
-        };
+        let pause = self.take_delay(Instant::now());
         if !pause.is_zero() {
             self.pause = Some(Box::pin(wake::pause(self.wake.as_ref(), pause)));
         }
@@ -201,9 +221,9 @@ impl<'a> Leg<'a> {
         // Both approval receivers are polled first in select_path. Waking
         // starts only this queued attempt and never counts as a path proof.
         if let Some(pause) = &mut self.pause {
-            let early = pause.await;
+            self.regular_at = pause.await;
             self.pause = None;
-            if let Some(wake) = self.wake.as_mut().filter(|_| early) {
+            if let (Some(wake), Some(_)) = (&mut self.wake, self.regular_at) {
                 wake.advanced();
                 println!("[LAN] RETRY AFTER LOCAL ADDRESS CHANGE");
             }
@@ -214,7 +234,7 @@ impl<'a> Leg<'a> {
         }
     }
 
-    fn apply(&mut self, event: Event) {
+    fn apply(&mut self, event: Event, now: Instant) {
         match event {
             Event::Proof => {
                 self.verified = true;
@@ -224,9 +244,16 @@ impl<'a> Leg<'a> {
                 self.attempt = None;
                 self.verified = false;
                 self.rejected = event == Event::Rejected;
+                // Only this host saw the interface event. If its probe
+                // missed a sleeping peer, keep the original retry and
+                // failure count so their ordinary attempts can still meet.
+                if !self.rejected && self.regular_at.is_some_and(|due| now < due) {
+                    return;
+                }
                 self.failures = self.failures.saturating_add(1);
             }
         }
+        self.regular_at = None;
     }
 }
 
@@ -242,7 +269,11 @@ async fn select_path<'a>(
     let mut previous = "waiting";
     let mut activated = false;
     let mut proof = false;
+    let mut retiring = None;
     loop {
+        if !lan.verified {
+            retiring = None;
+        }
         let allowed = lr.borrow().is_some() || wr.borrow().is_some();
         let name = if lan.rejected || wan.rejected {
             // Authentication failures are not evidence of network loss.
@@ -264,6 +295,15 @@ async fn select_path<'a>(
             activated = true;
             lan.start(key, &lr);
             if lan.verified {
+                // The peer may still be receiving its first LAN reply.
+                // Delay closing only an established WAN transport for one
+                // heartbeat interval. Never poll it or reuse its proofs.
+                if wan.verified {
+                    retiring = wan
+                        .attempt
+                        .take()
+                        .map(|old| (old, Box::pin(tokio::time::sleep(super::PERIOD))));
+                }
                 wan.reset();
                 "verified_lan"
             } else {
@@ -295,15 +335,22 @@ async fn select_path<'a>(
             }
             result = wr.changed() => {
                 if result.is_err() { return; }
+                retiring = None;
                 wan.reset();
             }
+            _ = async {
+                match &mut retiring {
+                    Some((_, timer)) => timer.await,
+                    None => pending().await,
+                }
+            } => retiring = None,
             event = lan.next() => {
                 proof = event == Event::Proof;
-                lan.apply(event);
+                lan.apply(event, Instant::now());
             }
             event = wan.next() => {
                 proof = event == Event::Proof;
-                wan.apply(event);
+                wan.apply(event, Instant::now());
             }
         }
     }
@@ -379,6 +426,43 @@ mod tests {
 
     fn simulated(port: u16) -> Leg<'static> {
         Leg::new(port, Some(Ipv4Addr::LOCALHOST))
+    }
+
+    #[test]
+    fn only_a_missed_early_attempt_can_keep_one_unspent_retry() {
+        let due = Instant::now() + retry_delay(3);
+        let early = || {
+            let mut leg = simulated(6200);
+            leg.failures = 4;
+            leg.regular_at = Some(due);
+            leg
+        };
+        for seconds in [1, 2, 6] {
+            let mut lan = early();
+            let now = due - Duration::from_secs(seconds);
+            lan.apply(Event::Lost, now);
+            assert_eq!(lan.failures, 4);
+            assert_eq!(lan.take_delay(now), Duration::from_secs(seconds.max(2)));
+            assert!(lan.regular_at.is_none());
+            lan.apply(Event::Lost, due + retry_delay(0));
+            assert_eq!(lan.failures, 5);
+            assert_eq!(lan.take_delay(due + retry_delay(0)), retry_delay(4));
+        }
+        for now in [due, due + Duration::from_millis(1)] {
+            let mut lan = early();
+            lan.apply(Event::Lost, now);
+            assert_eq!(lan.failures, 5);
+            assert_eq!(lan.take_delay(now), retry_delay(4));
+        }
+        let mut lan = early();
+        lan.apply(Event::Proof, due - retry_delay(0));
+        assert!(lan.verified && lan.regular_at.is_none() && lan.failures == 0);
+        let mut lan = early();
+        lan.apply(Event::Rejected, due - retry_delay(0));
+        assert!(lan.rejected && lan.regular_at.is_none());
+        let mut lan = early();
+        lan.reset();
+        assert!(lan.regular_at.is_none() && lan.failures == 0);
     }
 
     #[tokio::test]
@@ -481,6 +565,66 @@ mod tests {
             assert!(!matches!(event, "verified" | "rejected" | "relayed"));
             if event == wanted {
                 return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_wan_is_silent_and_dropped_on_timeout_or_either_revocation() {
+        let key = Keypair::generate_ed25519();
+        // A LAN withdrawal can immediately schedule a fresh WAN bind.
+        let held = Candidate::reserve(0, true).await.unwrap();
+        let grant = Some(Approval::direct(Pin {
+            peer: peer(),
+            addr: quic_addr("127.0.0.1:6100".parse().unwrap()),
+        }));
+        for revoke in [Some("wan"), Some("lan"), None] {
+            let leg = |port| {
+                let mut leg = simulated(port);
+                let (tx, proofs) = watch::channel(Instant::now());
+                leg.attempt = Some(Attempt {
+                    run: Box::pin(pending()),
+                    proofs,
+                });
+                (leg, tx)
+            };
+            let (lan, lp) = leg(6200);
+            let (mut wan, wp) = leg(held.bind.port());
+            wan.verified = true;
+            let (lt, lr) = watch::channel(grant.clone());
+            let (wt, wr) = watch::channel(grant.clone());
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let selector = TEST_STATUS.scope(events, select_path(&key, lan, wan, lr, wr));
+            tokio::pin!(selector);
+            assert!(futures::poll!(&mut selector).is_pending());
+            assert_eq!(rx.try_recv().unwrap(), "verified_wan");
+            let start = Instant::now();
+            lp.send(start).unwrap();
+            assert!(futures::poll!(&mut selector).is_pending());
+            assert_eq!(rx.try_recv().unwrap(), "verified_lan");
+            wp.send(Instant::now()).unwrap();
+            assert!(futures::poll!(&mut selector).is_pending());
+            assert!(rx.try_recv().is_err() && !wp.is_closed());
+            if let Some(side) = revoke {
+                if side == "wan" {
+                    wt.send_replace(None);
+                } else {
+                    lt.send_replace(None);
+                }
+                assert!(futures::poll!(&mut selector).is_pending());
+                assert!(wp.is_closed());
+                assert_eq!(lp.is_closed(), side == "lan");
+                assert!(!matches!(
+                    rx.try_recv(),
+                    Ok("verified_wan" | "verified_lan")
+                ));
+            } else {
+                tokio::select! {
+                    _ = &mut selector => panic!("selector stopped"),
+                    result = timeout(super::super::PERIOD + Duration::from_secs(2), wp.closed()) => result.unwrap(),
+                }
+                assert!(start.elapsed() >= super::super::PERIOD);
+                assert!(!lp.is_closed() && rx.try_recv().is_err());
             }
         }
     }
@@ -649,6 +793,170 @@ mod tests {
         assert!(tx.is_closed());
     }
 
+    fn approval_file(
+        dir: &std::path::Path,
+        name: &str,
+        partner: &Keypair,
+        socket: &Candidate,
+    ) -> (NodeLink, String) {
+        let peer = partner.public().to_peer_id();
+        let path = dir.join(name);
+        let approval = Pin {
+            peer,
+            addr: quic_addr(socket.public),
+        }
+        .full()
+        .to_string();
+        std::fs::write(&path, &approval).unwrap();
+        (
+            NodeLink {
+                peer,
+                path,
+                scope: Scope::Loopback,
+                roaming: false,
+                backup: None,
+            },
+            approval,
+        )
+    }
+
+    #[tokio::test]
+    async fn one_sided_return_meets_an_already_dialing_peer() {
+        one_sided_return(Return::Dialing).await;
+    }
+
+    #[tokio::test]
+    async fn one_sided_return_preserves_the_sleeping_peers_retry() {
+        one_sided_return(Return::Sleeping).await;
+    }
+
+    #[tokio::test]
+    async fn one_sided_return_cannot_resume_a_withdrawn_grant() {
+        one_sided_return(Return::Withdraw).await;
+    }
+
+    #[derive(PartialEq)]
+    enum Return {
+        Dialing,
+        Sleeping,
+        Withdraw,
+    }
+
+    async fn one_sided_return(case: Return) {
+        use libp2p::{core::transport::ListenerId, swarm::SwarmEvent};
+
+        let dialing = case == Return::Dialing;
+        // The larger identity initiates QUIC. The first datagram at the
+        // silent port witnesses a real attempt before that port is released.
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let (a, b) = if (a.public().to_peer_id() < b.public().to_peer_id()) == dialing {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let al = Candidate::reserve(0, true).await.unwrap();
+        let bl = Candidate::reserve(0, true).await.unwrap();
+        let aw = Candidate::reserve(0, true).await.unwrap();
+        let bw = Candidate::reserve(0, true).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let grant = |name, key: &Keypair, socket: &Candidate| {
+            approval_file(dir.path(), name, key, socket).0
+        };
+        let left = Pair {
+            lan: grant("lan-a", &b, &bl),
+            wan: grant("wan-a", &b, &bw),
+            lan_port: al.bind.port(),
+            wan_port: aw.bind.port(),
+        };
+        let right = Pair {
+            lan: grant("lan-b", &a, &al),
+            wan: grant("wan-b", &a, &aw),
+            lan_port: bl.bind.port(),
+            wan_port: bw.bind.port(),
+        };
+        let mut ai = wake::Interfaces::default();
+        let mut bi = wake::Interfaces::default();
+        let an = left.subscribe(&mut ai);
+        let bn = right.subscribe(&mut bi);
+        let mut first = simulated(left.lan_port);
+        let mut second = simulated(right.lan_port);
+        // Seed prior failures only. Both nodes use their ordinary timers,
+        // full file observers and independent LAN/WAN QUIC connections.
+        first.failures = 4;
+        second.failures = if dialing { 1 } else { 4 };
+        let normal = retry_delay(first.failures - 1);
+        let (silent, sender) = if dialing { (al, bl) } else { (bl, al) };
+        let source = sender.bind;
+        drop((sender, aw, bw));
+        let (at, mut ar) = mpsc::unbounded_channel();
+        let (bt, mut br) = mpsc::unbounded_channel();
+        let started = Instant::now();
+        let check = async {
+            tokio::join!(
+                expect(&mut ar, "verified_wan"),
+                expect(&mut br, "verified_wan")
+            );
+            let tcp = ListenerId::next();
+            let up = || {
+                ai.observe(
+                    tcp,
+                    &SwarmEvent::<()>::NewListenAddr {
+                        listener_id: tcp,
+                        address: "/ip4/127.0.0.1/tcp/4100".parse().unwrap(),
+                    },
+                )
+            };
+            if !dialing {
+                up();
+            }
+            let (_, from) = silent.socket.recv_from(&mut [0; 2048]).await.unwrap();
+            assert!(from == source.into());
+            eprintln!("first LAN datagram at {} ms", started.elapsed().as_millis());
+            assert!((retry_delay(0)..normal).contains(&started.elapsed()));
+            if dialing {
+                // B has already started on its normal two-second timer.
+                up();
+            } else {
+                // B stays silent through A's first handshake timeout.
+                for _ in 0..4 {
+                    assert_eq!(ar.recv().await, Some("verified_wan"));
+                    assert_eq!(br.recv().await, Some("verified_wan"));
+                }
+                if case == Return::Withdraw {
+                    std::fs::remove_file(dir.path().join("lan-a")).unwrap();
+                }
+            }
+            drop(silent);
+            if case == Return::Withdraw {
+                for _ in 0..3 {
+                    assert_eq!(ar.recv().await, Some("verified_wan"));
+                    assert_eq!(br.recv().await, Some("verified_wan"));
+                }
+                assert!(started.elapsed() > normal);
+                return;
+            }
+            let switched = async |events: &mut Events| {
+                while let Some(event) = events.recv().await {
+                    if event == "verified_lan" {
+                        eprintln!("confirmed LAN at {} ms", started.elapsed().as_millis());
+                        assert_eq!(started.elapsed() < normal, dialing);
+                        assert_eq!(events.recv().await, Some("verified_lan"));
+                        return;
+                    }
+                    assert_eq!(event, "verified_wan");
+                }
+                panic!("selector stopped");
+            };
+            tokio::join!(switched(&mut ar), switched(&mut br));
+        };
+        tokio::select! {
+            _ = TEST_STATUS.scope(at, left.run_with_lan(&a, an, first)) => panic!("left stopped"),
+            _ = TEST_STATUS.scope(bt, right.run_with_lan(&b, bn, second)) => panic!("right stopped"),
+            result = timeout(normal + Duration::from_secs(12), check) => result.expect("one-sided return deadline"),
+        }
+    }
+
     // Both routes use real, independent QUIC sockets on loopback. This
     // exercises the production watcher and selector without contacting STUN.
     #[tokio::test]
@@ -668,25 +976,7 @@ mod tests {
         let bw = Candidate::reserve(0, true).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let make = |name: &str, partner: &Keypair, socket: &Candidate| {
-            let peer = partner.public().to_peer_id();
-            let path = dir.path().join(name);
-            let approval = Pin {
-                peer,
-                addr: quic_addr(socket.public),
-            }
-            .full()
-            .to_string();
-            std::fs::write(&path, &approval).unwrap();
-            (
-                NodeLink {
-                    peer,
-                    path,
-                    scope: Scope::Loopback,
-                    roaming: false,
-                    backup: None,
-                },
-                approval,
-            )
+            approval_file(dir.path(), name, partner, socket)
         };
         let (la, va) = make("lan-a", &b, &bl);
         let stale = Pin {

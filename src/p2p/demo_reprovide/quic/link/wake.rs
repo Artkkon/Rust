@@ -135,21 +135,23 @@ impl Wake {
 
 // The selector may poll a different path many times while this pause is
 // pending. Keep the deadline, stability window and checkpoint in one future.
+// Only an early start returns the deadline it interrupted.
 pub(super) fn pause(
     wake: Option<&Wake>,
     delay: Duration,
-) -> impl std::future::Future<Output = bool> + Send + 'static {
+) -> impl std::future::Future<Output = Option<Instant>> + Send + 'static {
     let timer = sleep(delay);
+    let deadline = timer.deadline();
     let signal = wake.and_then(|w| w.arm(delay));
     async move {
         let Some(signal) = signal else {
             timer.await;
-            return false;
+            return None;
         };
         tokio::select! {
             biased;
-            _ = timer => false,
-            _ = signal => true,
+            _ = timer => None,
+            _ = signal => Some(deadline),
         }
     }
 }
@@ -177,8 +179,8 @@ pub(super) async fn wait(
             result?;
             Ok(Reason::ApprovalChanged)
         }
-        early = pause => {
-            if let Some(wake) = wake.filter(|_| early) {
+        interrupted = pause => {
+            if let Some(wake) = wake.filter(|_| interrupted.is_some()) {
                 wake.advanced();
                 Ok(Reason::Interface)
             } else {
@@ -313,7 +315,7 @@ mod tests {
                 },
             );
             ack.send(()).unwrap();
-            assert!(!retry.await);
+            assert!(retry.await.is_none());
             assert!(start.elapsed() >= MIN_DELAY);
         };
         timeout(MIN_DELAY + Duration::from_secs(1), exercise)
