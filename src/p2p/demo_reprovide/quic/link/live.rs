@@ -36,6 +36,29 @@ pub(super) use host::{Plan, Role};
 pub(super) type CheckRequests = mpsc::Receiver<oneshot::Sender<()>>;
 pub(super) type Exchange = rr::cbor::Behaviour<Request, Reply>;
 
+// Progress only. Never pass network data or errors to this output, and never
+// feed it into the heartbeat status channel. The test tap is task-local so
+// parallel trials cannot contribute evidence to each other.
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_PORT: mpsc::UnboundedSender<&'static str>;
+}
+macro_rules! port_event {
+    ($name:literal) => {{
+        #[cfg(test)]
+        let _ = TEST_PORT.try_with(|events| events.send($name));
+        println!(concat!("DH_WAN_PORT:", $name));
+    }};
+}
+
+pub(super) fn initial_path(requested: bool, punch: bool) {
+    match (requested, punch) {
+        (false, _) => port_event!("initial_inbound"),
+        (true, true) => port_event!("initial_punch"),
+        (true, false) => port_event!("initial_dial"),
+    }
+}
+
 // Protocol violations require renewed approval. A transport interruption
 // alone can use the original file again. Never classify errors by text.
 #[derive(Debug)]
@@ -348,9 +371,7 @@ impl Wire {
         }
     }
 
-    // None is reserved for the transport's typed handshake timeout on this
-    // exact dial. An identity, protocol or listener error ends the exercise.
-    async fn connect(&mut self, pin: &Pin, moving: bool) -> Result<Option<ConnectionId>, Error> {
+    fn start_dial(&mut self, pin: &Pin, moving: bool) -> Result<ConnectionId, Error> {
         let dial = DialOpts::peer_id(self.peer)
             .condition(PeerCondition::Always)
             .addresses(vec![pin.addr.clone()]);
@@ -361,6 +382,50 @@ impl Wire {
         };
         let expected = dial.connection_id();
         self.swarm.dial(dial).map_err(|_| "live dial failed")?;
+        Ok(expected)
+    }
+
+    #[cfg(any(test, feature = "demo-quic-fixture"))]
+    async fn connect(&mut self, pin: &Pin, moving: bool) -> Result<Option<ConnectionId>, Error> {
+        let expected = self.start_dial(pin, moving)?;
+        self.handshake(pin, expected).await
+    }
+
+    async fn connect_next(
+        &mut self,
+        pin: &Pin,
+        moving: bool,
+    ) -> Result<Option<ConnectionId>, Error> {
+        println!("[WAN] LIVE PORT ATTEMPT");
+        let expected = self
+            .start_dial(pin, moving)
+            .inspect_err(|_| port_event!("dial_failed"))?;
+        // Accepted by this swarm. This makes no claim about packet delivery.
+        if moving {
+            port_event!("dial_queued");
+        } else {
+            port_event!("punch_queued");
+        }
+        let result = self.handshake(pin, expected).await;
+        match &result {
+            Ok(Some(_)) => port_event!("handshake_matched"),
+            Ok(None) => {
+                port_event!("handshake_timeout");
+                println!("[WAN] LIVE NEW HANDSHAKE TIMED OUT");
+            }
+            Err(error) if error.is::<Rejected>() => port_event!("handshake_rejected"),
+            Err(_) => port_event!("handshake_failed"),
+        }
+        result
+    }
+
+    // None is reserved for the transport's typed handshake timeout on this
+    // exact dial. An identity, protocol or listener error ends the exercise.
+    async fn handshake(
+        &mut self,
+        pin: &Pin,
+        expected: ConnectionId,
+    ) -> Result<Option<ConnectionId>, Error> {
         loop {
             match self.swarm.select_next_some().await {
                 SwarmEvent::ConnectionEstablished {
@@ -534,6 +599,21 @@ impl Wire {
     }
 }
 
+async fn reserve_spare(local: bool) -> Result<Candidate, Error> {
+    let direct = local.then_some(std::net::Ipv4Addr::LOCALHOST);
+    let socket = Candidate::bind_socket(0, direct, None)
+        .await
+        .inspect_err(|_| port_event!("bind_failed"))?;
+    port_event!("socket_bound");
+    let candidate = Candidate::from_socket(socket, local)
+        .await
+        .inspect_err(|_| port_event!("candidate_failed"))?;
+    if !local {
+        port_event!("stun_mapped");
+    }
+    Ok(candidate)
+}
+
 async fn confirm_original(
     old: &mut Wire,
     first: ConnectionId,
@@ -570,7 +650,7 @@ async fn move_port(
         old.guard(checks.check()).await?;
     }
     let spare = old
-        .guard_result(Candidate::reserve(0, here.bind.ip().is_loopback()))
+        .guard_result(reserve_spare(here.bind.ip().is_loopback()))
         .await?;
     let spare = match spare {
         Ok(socket) => socket,
@@ -582,6 +662,7 @@ async fn move_port(
         || peer.addr == quic_addr(next.public)
         || peer.addr == quic_addr(next.bind)
     {
+        port_event!("candidate_conflict");
         if old.host {
             drop(spare);
             return stay(old, first, &mut session, checks).await;
@@ -601,6 +682,13 @@ async fn move_port(
                 Ok(())
             }))
             .await?;
+        // Only a WAN socket actually ran STUN. Its last observation is
+        // about this socket, before the QUIC listener binds the same port.
+        if held.is_err() {
+            port_event!("recheck_failed");
+        } else if next.bind != next.public {
+            port_event!("stun_rechecked");
+        }
         drop(spare);
         if held.is_err() && old.host {
             return stay(old, first, &mut session, checks).await;
@@ -609,18 +697,18 @@ async fn move_port(
         let host = old.host;
         let opened = old
             .guard_result(Wire::open(key, next, peer, true, host))
-            .await?;
+            .await?
+            .inspect_err(|_| port_event!("listener_failed"));
         let mut new = match opened {
             Ok(wire) => wire,
             Err(_) if host => return stay(old, first, &mut session, checks).await,
             Err(err) => return Err(err),
         };
+        port_event!("listener_ready");
         old.guard(checks.check()).await?;
         old.ask(first, &mut session, Open, None).await?;
         old.guard(checks.check()).await?;
-        println!("[WAN] LIVE PORT ATTEMPT");
-        let Some(second) = old.guard(new.connect(peer, true)).await? else {
-            println!("[WAN] LIVE NEW HANDSHAKE TIMED OUT");
+        let Some(second) = old.guard(new.connect_next(peer, true)).await? else {
             drop(new);
             return stay(old, first, &mut session, checks).await;
         };
@@ -732,6 +820,7 @@ async fn follow(
             Offer => {
                 let port = req.port.ok_or("missing live port")?;
                 next = Some(next_pin(peer, port, here)?);
+                port_event!("offer_checked");
                 expires = Instant::now() + GRANT;
                 println!("[WAN] LIVE PORT AGREED");
             }
@@ -756,10 +845,8 @@ async fn follow(
         if step == Open {
             let pin = consume_port(&mut next, expires, Instant::now())?;
             *wire.swarm.behaviour_mut().rpc.limits.limits_mut() = Wire::limits(2);
-            println!("[WAN] LIVE PORT ATTEMPT");
-            second = timeout_at(expires, wire.connect(&pin, false)).await??;
+            second = timeout_at(expires, wire.connect_next(&pin, false)).await??;
             if second.is_none() {
-                println!("[WAN] LIVE NEW HANDSHAKE TIMED OUT");
                 steps = &[Stay, ConfirmOld, AckOld];
             }
         }
@@ -995,7 +1082,7 @@ mod tests {
             }
             let mut new = Wire::listen(&a, next, target, true).await?;
             old.ask(first, &mut session, Open, None).await?;
-            let second = old.guard(new.connect(target, true)).await?;
+            let second = old.guard(new.connect_next(target, true)).await?;
             if matches!(scenario, VerifyOriginal | NoReceiptOnOriginal) {
                 assert!(second.is_none());
                 drop(new);
@@ -1051,12 +1138,27 @@ mod tests {
             let _ = done.send(());
             result
         };
+        let (tx, mut left) = mpsc::unbounded_channel();
+        let (rx, mut right) = mpsc::unbounded_channel();
         let (sent, received) = timeout(Duration::from_secs(25), async {
-            tokio::join!(mover, follower)
+            tokio::join!(TEST_PORT.scope(tx, mover), TEST_PORT.scope(rx, follower))
         })
         .await
         .unwrap();
         sent.unwrap();
+        let handshake = match scenario {
+            VerifyOriginal | NoReceiptOnOriginal => "handshake_timeout",
+            _ => "handshake_matched",
+        };
+        // A matched handshake is possible even if a later proof fails.
+        // Only the second dial contributes to these per-participant events.
+        assert_eq!(left.recv().await, Some("dial_queued"));
+        assert_eq!(left.recv().await, Some(handshake));
+        assert_eq!(left.recv().await, None);
+        assert_eq!(right.recv().await, Some("offer_checked"));
+        assert_eq!(right.recv().await, Some("punch_queued"));
+        assert_eq!(right.recv().await, Some(handshake));
+        assert_eq!(right.recv().await, None);
         if scenario == VerifyOriginal {
             assert_eq!(received.unwrap(), Outcome::OriginalVerified);
         } else if scenario == SilentAfterFinish {
@@ -1069,6 +1171,37 @@ mod tests {
     #[tokio::test]
     async fn unanswered_new_port_requires_two_fresh_replies_on_the_still_open_original() {
         exercise(Scenario::VerifyOriginal).await;
+    }
+
+    #[tokio::test]
+    async fn second_handshake_with_another_identity_is_rejected_without_timeout() {
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let left = Candidate::reserve(0, true).await.unwrap();
+        let right = Candidate::reserve(0, true).await.unwrap();
+        let here = left.location();
+        let there = right.location();
+        let mover = Pin {
+            peer: a.public().to_peer_id(),
+            addr: quic_addr(here.public),
+        };
+        let other = Pin {
+            peer: Keypair::generate_ed25519().public().to_peer_id(),
+            addr: quic_addr(there.public),
+        };
+        drop((left, right));
+        let mut server = Wire::listen(&b, there, &mover, false).await.unwrap();
+        let mut client = Wire::listen(&a, here, &other, true).await.unwrap();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let dial = TEST_PORT.scope(sender, client.connect_next(&other, true));
+        let result = tokio::select! {
+            result = timeout(DEADLINE, dial) => result.unwrap(),
+            _ = async { loop { server.swarm.select_next_some().await; } } => unreachable!(),
+        };
+        assert!(result.unwrap_err().is::<Rejected>());
+        assert_eq!(events.recv().await, Some("dial_queued"));
+        assert_eq!(events.recv().await, Some("handshake_rejected"));
+        assert_eq!(events.recv().await, None);
     }
 
     #[tokio::test]

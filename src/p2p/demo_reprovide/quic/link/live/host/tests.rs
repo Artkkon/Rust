@@ -1,5 +1,5 @@
 use super::super::super::{quic_addr, Candidate, TEST_STATUS};
-use super::super::{Event, Session, Step};
+use super::super::{Event, Session, Step, TEST_PORT};
 use super::*;
 use crate::p2p::{neighbor::Supervisor, parse_local_control_command};
 use std::{
@@ -17,6 +17,7 @@ struct End {
 
 struct Running {
     events: mpsc::UnboundedReceiver<&'static str>,
+    stages: mpsc::UnboundedReceiver<&'static str>,
     stop: oneshot::Sender<()>,
     join: JoinHandle<()>,
 }
@@ -51,12 +52,13 @@ impl End {
             backup: None,
         };
         let (tx, events) = mpsc::unbounded_channel();
+        let (trace, stages) = mpsc::unbounded_channel();
         let (stop, signal) = oneshot::channel();
         let key = self.key.clone();
         let port = self.local;
         let join = tokio::spawn(async move {
-            let mut supervisor =
-                Supervisor::new(Some(TEST_STATUS.scope(tx, link.run(&key, port, role))));
+            let run = TEST_STATUS.scope(tx, link.run(&key, port, role));
+            let mut supervisor = Supervisor::new(Some(TEST_PORT.scope(trace, run)));
             tokio::select! {
                 _ = supervisor.run() => panic!("unexpected supervisor exit"),
                 msg = signal => if msg.is_ok() {
@@ -67,7 +69,12 @@ impl End {
                 },
             }
         });
-        Running { events, stop, join }
+        Running {
+            events,
+            stages,
+            stop,
+            join,
+        }
     }
 
     fn original(&self) {
@@ -76,6 +83,18 @@ impl End {
 }
 
 impl Running {
+    fn check_stages(&mut self, rest: &[&str]) {
+        let first = self.stages.try_recv().unwrap();
+        assert!(matches!(
+            first,
+            "initial_dial" | "initial_punch" | "initial_inbound"
+        ));
+        for expected in rest {
+            assert_eq!(self.stages.try_recv().unwrap(), *expected);
+        }
+        assert!(self.stages.try_recv().is_err());
+    }
+
     async fn wait(&mut self, status: &str) {
         timeout(Duration::from_secs(22), async {
             loop {
@@ -157,6 +176,13 @@ async fn normal_heartbeat_continues_on_new_port_then_reconnects_on_original_with
     for status in ["port_check", "verified_new_port", "verified_new_port"] {
         tokio::join!(left.wait(status), right.wait(status));
     }
+    left.check_stages(&[
+        "socket_bound",
+        "listener_ready",
+        "dial_queued",
+        "handshake_matched",
+    ]);
+    right.check_stages(&["offer_checked", "punch_queued", "handshake_matched"]);
     a.original();
     b.original();
     left.suspend().await;
@@ -165,6 +191,8 @@ async fn normal_heartbeat_continues_on_new_port_then_reconnects_on_original_with
     // The restarted mover is new. The stationary approval was already
     // used, so its original port is still valid but it cannot move again.
     tokio::join!(next.wait("verified_fixed"), right.wait("verified"));
+    next.check_stages(&[]);
+    assert!(right.stages.try_recv().is_err());
     tokio::join!(next.suspend(), right.suspend());
 }
 
@@ -210,6 +238,7 @@ async fn invalid_port_requires_renewal_instead_of_automatic_fallback() {
         .await
         .is_err());
     right.wait("rejected").await;
+    right.check_stages(&[]);
     assert!(timeout(Duration::from_millis(2300), right.events.recv())
         .await
         .is_err());

@@ -13,7 +13,7 @@ pub(super) fn handle_line(state: &std::sync::Mutex<WanState>, line: &str) -> boo
             state.capability(value);
         }
     } else {
-        return line.starts_with("DH_WAN_CONTACT:");
+        return line.starts_with("DH_WAN_CONTACT:") || line.starts_with("DH_WAN_PORT:");
     }
     true
 }
@@ -111,6 +111,9 @@ mod tests {
     fn link_records_stay_out_of_logs_and_unknown_capabilities_do_nothing() {
         let state = std::sync::Mutex::new(WanState::default());
         assert!(handle_line(&state, "DH_WAN_CONTACT:private"));
+        assert!(handle_line(&state, "DH_WAN_PORT:handshake_matched"));
+        assert!(handle_line(&state, "DH_WAN_PORT:unrecognized"));
+        assert_eq!(state.lock().unwrap().snapshot(Instant::now()), None);
         assert!(handle_line(&state, "DH_WAN_CONTROL:suspend_v1 extra"));
         assert!(handle_line(&state, "DH_WAN_STATUS:suspended extra"));
         assert!(!handle_line(&state, "DH_CONTROL_RESPONSE:{}"));

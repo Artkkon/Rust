@@ -433,6 +433,21 @@ async function livePair(revoke, watched = false) {
         assert.equal(states.shift(), '[WAN] LIVE CONTACT WATCHED')
       }
       assert.equal(code, revoke ? 1 : 0, states.join(', '))
+      // These records describe local progress only. Loopback never queries
+      // STUN, and a revoked pair must not enter the replacement handshake.
+      const progress = p.events.filter(line => line.startsWith('DH_WAN_PORT:'))
+      const expected = p === a
+        ? ['socket_bound', 'listener_ready', 'dial_queued', 'handshake_matched']
+        : ['offer_checked', 'punch_queued', 'handshake_matched']
+      if (revoke) {
+        // A remote withdrawal can race with the local bind. The mover
+        // still needs a fresh Open reply before submitting the dial.
+        const remoteCancel = p === a && revoke === '--follow'
+        assert.ok(progress.length <= (remoteCancel ? 2 : 1))
+        if (p === a || revoke === '--follow') assert.ok(progress.length >= 1)
+        expected.length = progress.length
+      }
+      assert.deepEqual(progress, expected.map(name => 'DH_WAN_PORT:' + name))
       if (revoke) {
         if (p === (revoke === '--move' ? a : b)) {
           assert.ok(states.includes('[WAN] LIVE PORT AGREED'))

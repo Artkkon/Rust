@@ -394,6 +394,22 @@ If the spare cannot be prepared or both new handshakes time out, the peers can c
 
 This mode does not detect a network change or authorize another IPv4. For simultaneous address changes exchange updated contacts over the trusted channel. Run `cargo test --locked --offline --bin rust --features demo-quic link::live::host::` for the local host tests. The diagnostic below uses a different protocol and cannot authorize a running host.
 
+##### Reading the second connection trace
+
+Compare the `DH_WAN_PORT:` lines from both processes in order. The suffix is a fixed event name. It carries no address, port number, peer identifier or packet content. Keep the separate `DH_WAN_CONTACT` private. Desktop discards these diagnostic lines. They cannot change link status or refresh its lifetime.
+
+| Where | Events in order | What was observed |
+| --- | --- | --- |
+| Ordinary host | `initial_dial`, `initial_punch` or `initial_inbound` | How the original approved connection was established. The first two identify the requested dial or simultaneous open. |
+| Mover | `socket_bound`, `stun_mapped`, `stun_rechecked`, `listener_ready` | A spare UDP socket was bound. STUN returned the same mapping twice before that socket closed. QUIC then opened the selected local port. |
+| Follower | `offer_checked` | The proposed port passed the local checks. The follower does not perform a second STUN lookup. |
+| Both | `dial_queued` on the mover, `punch_queued` on the follower | The local swarm accepted the second attempt. Packet delivery is still unknown. |
+| Both | `handshake_matched`, `handshake_timeout`, `handshake_rejected` or `handshake_failed` | The exact second connection matched the pinned endpoint, the transport reported its handshake timeout, an unexpected identity or endpoint was rejected, or the attempt failed otherwise. |
+
+Earlier failures use `bind_failed`, `candidate_failed`, `candidate_conflict`, `recheck_failed`, `listener_failed` or `dial_failed`. A trace interrupted by cancellation, expiry or loss of the original path can stop without a handshake result. Never infer a timeout from a missing line. A successful STUN recheck says nothing about the mapping after QUIC binds. Even a matching handshake can be followed by a failed challenge. Require fresh `verified_new_port` on **both** ordinary hosts for a successful change. Count `verified_original` separately.
+
+The `--live` diagnostic shares the replacement trace. Loopback omits both STUN events. Use the diagnostic completion markers below for that mode.
+
 #### Negotiate one port while the original connection is live
 
 This opt-in `demo-quic-fixture` exercise uses two disposable peers. Use matching builds on both machines. The `--live` protocol now requires `/decentral-host/wan-live-port/2.0.0` and cannot negotiate v1. Both operators explicitly allow one additional UDP port on the originally pinned peer's IPv4 address. Use it only with a trusted partner. It carries control challenges only. It has no relay, meeting service, persistent approval or workload access.

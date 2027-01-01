@@ -1103,6 +1103,7 @@ async fn connected(
                         if observed.as_ref() != Some(pin) || endpoint.is_relayed() {
                             return Ok(End::Rejected);
                         }
+                        live::initial_path(dial == Some(connection_id), punch);
                         // Continue the normal heartbeat on exactly the retained
                         // connection. No file or persistent route is modified.
                         let kept = match Box::pin(plan.run(key, local, pin, swarm, connection_id)).await {
