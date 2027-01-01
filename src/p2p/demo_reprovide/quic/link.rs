@@ -1148,7 +1148,12 @@ async fn connected(
                         println!("[WAN] FRESH CONTACT HANDSHAKE TIMED OUT");
                     }
                     if let Some(helper) = meeting {
-                        return meet::follow(&mut swarm, key, local, pin, helper, standby, progress).await;
+                        let result = meet::follow(&mut swarm, key, local, pin, helper, standby, progress).await;
+                        // Ask QUIC to close the endpoint before dropping
+                        // the swarm. Its UDP port is needed by the next
+                        // attempt within the existing contact lifetime.
+                        swarm.remove_listener(listener);
+                        return result;
                     }
                     let via = route.via.as_ref().ok_or("no approved backup")?;
                     // One circuit attempt per approval. A late direct link, a

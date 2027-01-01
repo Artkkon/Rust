@@ -185,7 +185,7 @@ pub(super) async fn meet_only(
             _ => {}
         }
     }
-    meet::follow(
+    let result = meet::follow(
         &mut swarm,
         key,
         here,
@@ -194,7 +194,9 @@ pub(super) async fn meet_only(
         approved.standby.as_ref(),
         state,
     )
-    .await
+    .await;
+    swarm.remove_listener(listener);
+    result
 }
 
 pub(super) async fn exercise(
