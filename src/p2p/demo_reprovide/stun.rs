@@ -7,6 +7,9 @@ use std::{
 };
 use tokio::{net::UdpSocket, time::timeout};
 
+#[cfg(feature = "demo-quic-fixture")]
+pub(crate) mod rebind;
+
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
 // RFC 6598 may be assigned to the local interface by a carrier or VPN.
@@ -58,9 +61,16 @@ fn mapped(packet: &[u8], id: &[u8; 12]) -> Option<SocketAddrV4> {
     result
 }
 
+enum Service {
+    Connected,
+    // Only the standalone fixture reopens a port without UDP connect().
+    #[cfg(feature = "demo-quic-fixture")]
+    Rebound(std::net::SocketAddr),
+}
+
 // Retransmissions share a transaction ID. Only a complete timeout (no
 // usable response) can trigger a new transaction on the connected socket.
-async fn transaction(socket: &UdpSocket) -> Result<Option<SocketAddrV4>, Error> {
+async fn transaction(socket: &UdpSocket, service: Service) -> Result<Option<SocketAddrV4>, Error> {
     let id: [u8; 12] = rand::random();
     let mut req = [0u8; 20];
     req[1] = 1;
@@ -68,10 +78,24 @@ async fn transaction(socket: &UdpSocket) -> Result<Option<SocketAddrV4>, Error> 
     req[8..].copy_from_slice(&id);
     let mut buf = [0; 2048];
     for ms in [500, 1000, 2000] {
-        socket.send(&req).await?;
+        match service {
+            Service::Connected => socket.send(&req).await?,
+            #[cfg(feature = "demo-quic-fixture")]
+            Service::Rebound(peer) => socket.send_to(&req, peer).await?,
+        };
         let read = async {
             loop {
-                let n = socket.recv(&mut buf).await?;
+                let n = match service {
+                    Service::Connected => socket.recv(&mut buf).await?,
+                    #[cfg(feature = "demo-quic-fixture")]
+                    Service::Rebound(peer) => {
+                        let (n, from) = socket.recv_from(&mut buf).await?;
+                        if from != peer {
+                            continue;
+                        }
+                        n
+                    }
+                };
                 if let Some(addr) = mapped(&buf[..n], &id) {
                     return Ok(Some(addr));
                 }
@@ -85,7 +109,7 @@ async fn transaction(socket: &UdpSocket) -> Result<Option<SocketAddrV4>, Error> 
 }
 
 async fn probe(socket: &UdpSocket) -> Result<SocketAddrV4, Error> {
-    transaction(socket)
+    transaction(socket, Service::Connected)
         .await?
         .ok_or_else(|| "STUN response timeout".into())
 }
@@ -94,7 +118,7 @@ async fn probe(socket: &UdpSocket) -> Result<SocketAddrV4, Error> {
 // Keep the original route, service and local port. An old response cannot
 // establish the new mapping. Refresh and handoff still get one window.
 async fn initial_mapping(socket: &UdpSocket) -> Result<SocketAddrV4, Error> {
-    match transaction(socket).await? {
+    match transaction(socket, Service::Connected).await? {
         Some(addr) => Ok(addr),
         None => probe(socket).await,
     }
@@ -201,7 +225,7 @@ pub(crate) fn run(args: Vec<std::ffi::OsString>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn response(id: &[u8]) -> Vec<u8> {
+    pub(super) fn response(id: &[u8]) -> Vec<u8> {
         let mut msg = vec![1, 1, 0, 20];
         msg.extend(COOKIE);
         msg.extend(id);

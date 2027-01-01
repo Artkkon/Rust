@@ -99,6 +99,10 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
         return Ok(ExitCode::SUCCESS);
     }
     #[cfg(all(feature = "demo-quic-fixture", any(windows, target_os = "linux")))]
+    if command.as_deref() == Some(OsStr::new("wan-rebind-check")) {
+        return p2p::demo_reprovide::stun::rebind::run(args.collect());
+    }
+    #[cfg(all(feature = "demo-quic-fixture", any(windows, target_os = "linux")))]
     if command.as_deref() == Some(OsStr::new("wan-link-check")) {
         p2p::demo_reprovide::quic::link::check(args.collect())?;
         return Ok(ExitCode::SUCCESS);

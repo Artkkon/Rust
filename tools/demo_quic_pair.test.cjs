@@ -12,6 +12,15 @@ const { allowedBind, allowedPeer } = require('./demo_quic_pair.cjs')
 const exe = path.resolve(process.env.DH_TEST_BIN || path.join(__dirname, '..', 'target',
   'debug', process.platform === 'win32' ? 'rust.exe' : 'rust'))
 
+test('STUN rebind check rejects other routes or extra arguments without echoing input', () => {
+  for (const args of [[], ['loopback'], ['auto', '--server', 'example.invalid'], ['auto', '12345']]) {
+    const run = spawnSync(exe, ['wan-rebind-check', ...args], { timeout: 3000, windowsHide: true })
+    assert.equal(run.status, 1)
+    assert.equal(run.stdout.length, 0)
+    assert.equal(run.stderr.toString().trim(), 'Error: "wan-rebind-check auto"')
+  }
+})
+
 test('shared IPv4 is only a local WAN binding', () => {
   for (const n of [63, 64, 69, 70, 99, 100, 119, 120, 127, 128]) {
     const ip = '100.' + n + '.255.255'

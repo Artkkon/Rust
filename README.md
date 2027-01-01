@@ -414,6 +414,20 @@ Earlier failures use `bind_failed`, `candidate_failed`, `candidate_conflict`, `r
 
 The `--live` diagnostic shares the replacement trace. Loopback omits both STUN events. Use the diagnostic completion markers below for that mode.
 
+##### Check UDP mapping after a rebind
+
+For a separate measurement on one machine, run the following command on the route you want to test.
+
+```text
+cargo run --locked --bin rust --features demo-quic-fixture -- wan-rebind-check auto
+```
+
+This diagnostic uses two temporary UDP ports assigned by the OS. It keeps one control socket open and compares both mappings at the same Cloudflare STUN IPv4 and port. After a one-second pause it rechecks both, closes the spare socket and binds a new, unconnected socket to the exact local IPv4 and port of the spare. It checks the new socket immediately and again after two seconds, each time checking the control too. Only replies from the selected STUN service with the current transaction ID count. The check has a 45-second deadline. It takes no peer address, identity, port or server argument.
+
+The only success is `DH_STUN_REBIND:same_mapping` with exit 0. The other results exit 1. `port_changed` and `address_changed` indicate a difference after the rebind while the control still matched. `changed_before_rebind` means the spare had already changed. A control change, a missing response, a bind failure or conflicting mappings leave the comparison inconclusive. The output contains no addresses or ports.
+
+This measures what one STUN service sees during a short interval. It cannot establish the mapping seen by a different destination, prove a QUIC handshake or authorize a peer. Keep these results separate from the [two-host trace](#reading-the-second-connection-trace).
+
 #### Negotiate one port while the original connection is live
 
 This opt-in `demo-quic-fixture` exercise uses two disposable peers. Use matching builds on both machines. The `--live` protocol now requires `/decentral-host/wan-live-port/2.0.0` and cannot negotiate v1. Both operators explicitly allow one additional UDP port on the originally pinned peer's IPv4 address. Use it only with a trusted partner. It carries control challenges only. It has no relay, meeting service, persistent approval or workload access.
