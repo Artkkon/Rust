@@ -538,13 +538,14 @@ pub(crate) fn for_node(
         return None;
     };
     let network = match &configured {
+        Config::Auto(pair) => pair.subscribe(interfaces),
         Config::Single(link, None) => interfaces.subscribe(link),
         _ => None,
     };
     let key = key.clone();
     Some(async move {
         match configured {
-            Config::Auto(pair) => pair.run(&key).await,
+            Config::Auto(pair) => pair.run(&key, network).await,
             Config::Single(link, role) => link.run(&key, port, role, network).await,
         }
         status("rejected");

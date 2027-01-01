@@ -1,9 +1,9 @@
-//! Shorten a sleeping roaming retry after a local interface comes up.
+//! Shorten a sleeping roaming or preferred LAN retry on an interface event.
 //! The existing wildcard TCP listener supplies the notifications. Neither an
 //! address nor a new dial target crosses into the neighbour task.
 use super::{live, stun, Approval, Error, NodeLink, Scope};
 use libp2p::{core::transport::ListenerId, multiaddr::Protocol, swarm::SwarmEvent};
-use std::time::Duration;
+use std::{net::Ipv4Addr, time::Duration};
 use tokio::{
     sync::watch,
     time::{sleep, Instant},
@@ -13,8 +13,13 @@ const MIN_DELAY: Duration = Duration::from_secs(8);
 const STABLE: Duration = Duration::from_secs(2);
 const COOLDOWN: Duration = Duration::from_secs(60);
 
+enum Interest {
+    Roaming,
+    Local(Ipv4Addr),
+}
+
 #[derive(Default)]
-pub(crate) struct Interfaces(Option<watch::Sender<bool>>);
+pub(crate) struct Interfaces(Option<(Interest, watch::Sender<bool>)>);
 
 pub(super) type Subscription = (Wake, live::CheckRequests);
 
@@ -23,21 +28,31 @@ impl Interfaces {
         if !matches!(link.scope, Scope::Wan) || !link.roaming || link.backup.is_some() {
             return None;
         }
+        Some(self.listen(Interest::Roaming))
+    }
+
+    pub(super) fn subscribe_lan(&mut self, ip: Ipv4Addr) -> Subscription {
+        self.listen(Interest::Local(ip))
+    }
+
+    fn listen(&mut self, interest: Interest) -> Subscription {
         let (send, events) = watch::channel(false);
-        self.0 = Some(send);
+        self.0 = Some((interest, send));
         let (checks, requests) = live::FileChecks::channel();
-        Some((
+        (
             Wake {
                 events,
                 checks,
                 until: None,
             },
             requests,
-        ))
+        )
     }
 
     pub(crate) fn observe<T>(&self, tcp: ListenerId, event: &SwarmEvent<T>) {
-        let Some(send) = &self.0 else { return };
+        let Some((interest, send)) = &self.0 else {
+            return;
+        };
         let (addr, up) = match event {
             SwarmEvent::NewListenAddr {
                 listener_id,
@@ -54,9 +69,16 @@ impl Interfaces {
             _ => return,
         };
         let mut parts = addr.iter();
-        if matches!((parts.next(), parts.next(), parts.next()),
-            (Some(Protocol::Ip4(ip)), Some(Protocol::Tcp(_)), None) if stun::wan_bind(ip))
-        {
+        let (Some(Protocol::Ip4(ip)), Some(Protocol::Tcp(_)), None) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        let relevant = match interest {
+            Interest::Roaming => stun::wan_bind(ip),
+            Interest::Local(expected) => ip == *expected,
+        };
+        if relevant {
             let _ = send.send(up);
         }
     }
@@ -69,29 +91,65 @@ pub(super) struct Wake {
 }
 
 impl Wake {
-    async fn ready(&mut self) {
+    pub(super) fn advanced(&mut self) {
+        self.until = Some(Instant::now() + COOLDOWN);
+    }
+
+    fn arm(
+        &self,
+        delay: Duration,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        if delay < MIN_DELAY || self.until.is_some_and(|until| Instant::now() < until) {
+            return None;
+        }
         // Ignore the startup enumeration and events from a previous wait,
         // a running connection, a dial or a different approval.
-        self.events.borrow_and_update();
+        let mut events = self.events.clone();
+        events.borrow_and_update();
+        Some(Self::ready(events, self.checks.clone()))
+    }
+
+    async fn ready(mut events: watch::Receiver<bool>, checks: live::FileChecks) {
         let mut up = false;
         loop {
             tokio::select! {
                 biased;
-                result = self.events.changed() => {
+                result = events.changed() => {
                     if result.is_err() {
                         return std::future::pending().await;
                     }
-                    up = *self.events.borrow_and_update();
+                    up = *events.borrow_and_update();
                 }
                 _ = sleep(STABLE), if up => {
                     // Ask the single file watcher for a new read. Any change
                     // during that read invalidates this particular wake-up.
-                    if self.checks.check().await.is_ok() && matches!(self.events.has_changed(), Ok(false)) {
+                    if checks.check().await.is_ok() && matches!(events.has_changed(), Ok(false)) {
                         return;
                     }
                     up = false;
                 }
             }
+        }
+    }
+}
+
+// The selector may poll a different path many times while this pause is
+// pending. Keep the deadline, stability window and checkpoint in one future.
+pub(super) fn pause(
+    wake: Option<&Wake>,
+    delay: Duration,
+) -> impl std::future::Future<Output = bool> + Send + 'static {
+    let timer = sleep(delay);
+    let signal = wake.and_then(|w| w.arm(delay));
+    async move {
+        let Some(signal) = signal else {
+            timer.await;
+            return false;
+        };
+        tokio::select! {
+            biased;
+            _ = timer => false,
+            _ = signal => true,
         }
     }
 }
@@ -111,25 +169,21 @@ pub(super) async fn wait(
     wake: Option<&mut Wake>,
     delay: Duration,
 ) -> Result<Reason, Error> {
-    let enabled = wake.filter(|w| {
-        delay >= MIN_DELAY
-            && w.until.is_none_or(|t| Instant::now() >= t)
-            && remote.borrow().is_some()
-    });
+    let wake = wake.filter(|_| remote.borrow().is_some());
+    let pause = pause(wake.as_deref(), delay);
     tokio::select! {
         biased;
         result = remote.changed() => {
             result?;
             Ok(Reason::ApprovalChanged)
         }
-        _ = sleep(delay) => Ok(Reason::Timer),
-        wake = async {
-            let Some(wake) = enabled else { return std::future::pending().await };
-            wake.ready().await;
-            wake
-        } => {
-            wake.until = Some(Instant::now() + COOLDOWN);
-            Ok(Reason::Interface)
+        early = pause => {
+            if let Some(wake) = wake.filter(|_| early) {
+                wake.advanced();
+                Ok(Reason::Interface)
+            } else {
+                Ok(Reason::Timer)
+            }
         },
     }
 }
@@ -165,6 +219,34 @@ mod tests {
             listener_id: id,
             address: address.parse().unwrap(),
         }
+    }
+
+    #[test]
+    fn preferred_lan_filters_the_exact_bind_before_notifying_the_selector() {
+        let mut iface = Interfaces::default();
+        let (mut wake, _requests) = iface.subscribe_lan("10.2.3.4".parse().unwrap());
+        let tcp = ListenerId::next();
+        let host = "/ip4/10.2.3.4/tcp/4100";
+        iface.observe(tcp, &added(ListenerId::next(), host));
+        for other in [
+            "/ip4/10.2.3.5/tcp/4100",
+            "/ip4/100.64.10.2/tcp/4100",
+            "/ip4/10.2.3.4/tcp/5100/ws",
+            "/ip4/10.2.3.4/udp/4100/quic-v1",
+        ] {
+            iface.observe(tcp, &added(tcp, other));
+        }
+        assert!(!wake.events.has_changed().unwrap());
+        iface.observe(tcp, &added(tcp, host));
+        assert!(*wake.events.borrow_and_update());
+        let lost = |addr: &str| SwarmEvent::<()>::ExpiredListenAddr {
+            listener_id: tcp,
+            address: addr.parse().unwrap(),
+        };
+        iface.observe(tcp, &lost("/ip4/10.2.3.5/tcp/4100"));
+        assert!(!wake.events.has_changed().unwrap());
+        iface.observe(tcp, &lost(host));
+        assert!(!*wake.events.borrow_and_update());
     }
 
     #[test]
@@ -206,6 +288,37 @@ mod tests {
             );
             assert!(!*wake.events.borrow_and_update());
         }
+    }
+
+    #[tokio::test]
+    async fn losing_lan_during_the_file_check_keeps_the_original_retry_deadline() {
+        let mut iface = Interfaces::default();
+        let (wake, mut requests) = iface.subscribe_lan("10.2.3.4".parse().unwrap());
+        let tcp = ListenerId::next();
+        let host = "/ip4/10.2.3.4/tcp/4100";
+        let start = Instant::now();
+        let retry = pause(Some(&wake), MIN_DELAY);
+        tokio::pin!(retry);
+        iface.observe(tcp, &added(tcp, host));
+        let exercise = async {
+            let ack = tokio::select! {
+                ack = requests.recv() => ack.unwrap(),
+                _ = &mut retry => panic!("retry before the check"),
+            };
+            iface.observe(
+                tcp,
+                &SwarmEvent::<()>::ExpiredListenAddr {
+                    listener_id: tcp,
+                    address: host.parse().unwrap(),
+                },
+            );
+            ack.send(()).unwrap();
+            assert!(!retry.await);
+            assert!(start.elapsed() >= MIN_DELAY);
+        };
+        timeout(MIN_DELAY + Duration::from_secs(1), exercise)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

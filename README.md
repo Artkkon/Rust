@@ -346,9 +346,11 @@ The `demo-quic` build of `rust p2p <port>` can prefer LAN and retry a second app
 
 DH tries an approved LAN path first. On loss, bind failure or lack of LAN approval, it can use the approved WAN path. LAN retries continue with backoff. A fresh local heartbeat switches back to LAN and closes the WAN attempt. An explicit peer or reply rejection blocks the pair until the rejected approval changes. No relay or roaming mode runs here. Without the extra port, mixing LAN and WAN settings remains an error.
 
+If the host reports the **exact configured LAN IPv4** during a retry delay of 8, 16, 32 or 60 seconds, DH can try LAN early. It waits two seconds for that address to settle and rereads the same LAN approval. Losing the address cancels the early retry. The ordinary deadline still applies. DH advances at most one retry per minute and keeps a working WAN connection until LAN proves reachability. `[LAN] RETRY AFTER LOCAL ADDRESS CHANGE` marks the start of the attempt. The other node may still be waiting for its own retry.
+
 The CLI reports `verified_lan` or `verified_wan` only after a fresh reply on that path. Desktop displays the route and expires the confirmation after ten seconds. Changing a contact file can reauthorize that route without restarting. Changes to local binding settings require a restart.
 
-Run `cargo test --locked --offline --bin rust --features demo-quic link::auto::` for two real QUIC paths on loopback. The test holds the preferred ports, releases them, withdraws one active grant, and checks recovery and revocation without external network access.
+Run `cargo test --locked --offline --bin rust --features demo-quic -- link::auto:: link::wake::` for two real QUIC paths on loopback and simulated interface events. The tests cover occupied ports, continued WAN heartbeats during LAN retries, address loss during an approval check, recovery and revocation without external network access.
 
 #### Direct check on one private LAN
 

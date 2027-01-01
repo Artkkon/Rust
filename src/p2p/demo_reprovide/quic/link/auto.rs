@@ -1,8 +1,8 @@
 //! Direct heartbeat failover for two independently approved paths.
 //! The selector never forwards data, learns endpoints or writes an approval.
 use super::{
-    connected, observe_file, retry_delay, status, Approval, Candidate, End, Error, Mode, NodeLink,
-    Progress, PORT_WAIT,
+    connected, observe_checked, observe_file, retry_delay, status, wake, Approval, Candidate, End,
+    Error, Mode, NodeLink, Progress, PORT_WAIT,
 };
 use futures::future::BoxFuture;
 use libp2p::{identity::Keypair, PeerId};
@@ -12,10 +12,7 @@ use std::{
     net::Ipv4Addr,
     time::Duration,
 };
-use tokio::{
-    sync::watch,
-    time::{sleep, Instant},
-};
+use tokio::{sync::watch, time::Instant};
 
 pub(super) struct Pair {
     lan: NodeLink,
@@ -58,10 +55,22 @@ impl Pair {
         })
     }
 
-    pub(super) async fn run(self, key: &Keypair) {
+    pub(super) fn subscribe(
+        &self,
+        interfaces: &mut wake::Interfaces,
+    ) -> Option<wake::Subscription> {
+        self.lan
+            .scope
+            .bind_ip()
+            .map(|ip| interfaces.subscribe_lan(ip))
+    }
+
+    pub(super) async fn run(self, key: &Keypair, network: Option<wake::Subscription>) {
         let (lt, mut lr) = watch::channel(None);
         let (wt, mut wr) = watch::channel(None);
-        let lan = Leg::new(self.lan_port, self.lan.scope.bind_ip());
+        let (wake, checks) = network.unzip();
+        let mut lan = Leg::new(self.lan_port, self.lan.scope.bind_ip());
+        lan.wake = wake;
         let wan = Leg::new(self.wan_port, self.wan.scope.bind_ip());
         let supervisor = async {
             status("waiting");
@@ -71,7 +80,7 @@ impl Pair {
             }
         };
         tokio::select! {
-            _ = observe_file(self.lan.path, self.lan.peer, self.lan.scope, None, lt, true) => {},
+            _ = observe_checked(self.lan.path, self.lan.peer, self.lan.scope, None, lt, true, checks) => {},
             _ = observe_file(self.wan.path, self.wan.peer, self.wan.scope, None, wt, true) => {},
             _ = supervisor => {},
         }
@@ -118,6 +127,8 @@ struct Leg<'a> {
     port: u16,
     direct: Option<Ipv4Addr>,
     attempt: Option<Attempt<'a>>,
+    wake: Option<wake::Wake>,
+    pause: Option<BoxFuture<'static, bool>>,
     verified: bool,
     rejected: bool,
     failures: u32,
@@ -129,6 +140,8 @@ impl<'a> Leg<'a> {
             port,
             direct,
             attempt: None,
+            wake: None,
+            pause: None,
             verified: false,
             rejected: false,
             failures: 0,
@@ -136,7 +149,13 @@ impl<'a> Leg<'a> {
     }
 
     fn reset(&mut self) {
-        *self = Self::new(self.port, self.direct);
+        // A new approval drops the pending check but cannot reset the
+        // interface cooldown or disconnect the single file watcher.
+        self.pause = None;
+        self.attempt = None;
+        self.verified = false;
+        self.rejected = false;
+        self.failures = 0;
     }
 
     fn start(&mut self, key: &'a Keypair, permit: &Permit) {
@@ -151,10 +170,10 @@ impl<'a> Leg<'a> {
         } else {
             retry_delay(self.failures - 1)
         };
+        if !pause.is_zero() {
+            self.pause = Some(Box::pin(wake::pause(self.wake.as_ref(), pause)));
+        }
         let run = Box::pin(async move {
-            if !pause.is_zero() {
-                sleep(pause).await;
-            }
             let socket =
                 Candidate::bind_socket(port, direct, Some(Instant::now() + PORT_WAIT)).await?;
             let candidate = Candidate::from_socket(socket, direct.is_some()).await?;
@@ -179,6 +198,16 @@ impl<'a> Leg<'a> {
     }
 
     async fn next(&mut self) -> Event {
+        // Both approval receivers are polled first in select_path. Waking
+        // starts only this queued attempt and never counts as a path proof.
+        if let Some(pause) = &mut self.pause {
+            let early = pause.await;
+            self.pause = None;
+            if let Some(wake) = self.wake.as_mut().filter(|_| early) {
+                wake.advanced();
+                println!("[LAN] RETRY AFTER LOCAL ADDRESS CHANGE");
+            }
+        }
         match &mut self.attempt {
             Some(attempt) => attempt.next().await,
             None => pending().await,
@@ -457,6 +486,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoked_lan_wins_over_a_checked_wake_without_disturbing_wan() {
+        use libp2p::{core::transport::ListenerId, swarm::SwarmEvent};
+
+        let key = Keypair::generate_ed25519();
+        let pin = Pin {
+            peer: peer(),
+            addr: quic_addr("127.0.0.1:6100".parse().unwrap()),
+        };
+        let (lt, lr) = watch::channel(Some(Approval::direct(pin.clone())));
+        let (_wt, wr) = watch::channel(Some(Approval::direct(pin)));
+        let mut iface = wake::Interfaces::default();
+        let (wake, mut requests) = iface.subscribe_lan(Ipv4Addr::LOCALHOST);
+        let mut lan = simulated(6200);
+        lan.wake = Some(wake);
+        lan.failures = 3;
+        lan.start(&key, &lr);
+        lan.attempt.as_mut().unwrap().run = Box::pin(async { panic!("revoked LAN started") });
+        let mut wan = simulated(6201);
+        let (tx, proofs) = watch::channel(Instant::now());
+        wan.attempt = Some(Attempt {
+            run: Box::pin(pending()),
+            proofs,
+        });
+        wan.verified = true;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let selector = TEST_STATUS.scope(events, select_path(&key, lan, wan, lr, wr));
+        let tcp = ListenerId::next();
+        let exercise = async {
+            assert_eq!(rx.recv().await, Some("verified_wan"));
+            iface.observe(
+                tcp,
+                &SwarmEvent::<()>::NewListenAddr {
+                    listener_id: tcp,
+                    address: "/ip4/127.0.0.1/tcp/4100".parse().unwrap(),
+                },
+            );
+            let ack = requests.recv().await.unwrap();
+            lt.send_replace(None);
+            ack.send(()).unwrap();
+            tx.send(Instant::now()).unwrap();
+            assert_eq!(rx.recv().await, Some("verified_wan"));
+            assert!(!tx.is_closed() && !requests.is_closed());
+            assert!(rx.try_recv().is_err());
+        };
+        tokio::select! {
+            _ = selector => panic!("selector stopped"),
+            result = timeout(Duration::from_secs(7), exercise) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn wan_heartbeats_do_not_restart_the_lan_pause_or_its_pending_check() {
+        use libp2p::{core::transport::ListenerId, swarm::SwarmEvent};
+
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let al = Candidate::reserve(0, true).await.unwrap();
+        let bl = Candidate::reserve(0, true).await.unwrap();
+        let aw = Candidate::reserve(0, true).await.unwrap();
+        let bw = Candidate::reserve(0, true).await.unwrap();
+        let permit = |key: &Keypair, socket: &Candidate| {
+            watch::channel(Some(Approval::direct(Pin {
+                peer: key.public().to_peer_id(),
+                addr: quic_addr(socket.public),
+            })))
+        };
+        let (_alt, alr) = permit(&b, &bl);
+        let (_blt, blr) = permit(&a, &al);
+        let (_awt, awr) = permit(&b, &bw);
+        let (_bwt, bwr) = permit(&a, &aw);
+        let waiting = |candidate: &Candidate| {
+            let mut iface = wake::Interfaces::default();
+            let (wake, requests) = iface.subscribe_lan(Ipv4Addr::LOCALHOST);
+            let mut leg = simulated(candidate.bind.port());
+            leg.wake = Some(wake);
+            // Start inside a 32 s retry. Both transports use real QUIC on loopback.
+            leg.failures = 5;
+            (leg, iface, requests)
+        };
+        let (left, ai, mut ac) = waiting(&al);
+        let (right, bi, mut bc) = waiting(&bl);
+        let (at, mut ar) = mpsc::unbounded_channel();
+        let (bt, mut br) = mpsc::unbounded_channel();
+        let first = select_path(&a, left, simulated(aw.bind.port()), alr, awr);
+        let second = select_path(&b, right, simulated(bw.bind.port()), blr, bwr);
+        drop((al, bl, aw, bw));
+        let exercise = async {
+            tokio::join!(
+                expect(&mut ar, "verified_wan"),
+                expect(&mut br, "verified_wan")
+            );
+            let tcp = ListenerId::next();
+            let up = SwarmEvent::<()>::NewListenAddr {
+                listener_id: tcp,
+                address: "/ip4/127.0.0.1/tcp/4100".parse().unwrap(),
+            };
+            ai.observe(tcp, &up);
+            bi.observe(tcp, &up);
+            let (a_check, b_check) = tokio::join!(ac.recv(), bc.recv());
+            // Hold the checkpoint across two more WAN proofs. The timer
+            // and the acknowledgment must survive selector cancellation.
+            for _ in 0..2 {
+                assert_eq!(ar.recv().await, Some("verified_wan"));
+                assert_eq!(br.recv().await, Some("verified_wan"));
+            }
+            a_check.unwrap().send(()).unwrap();
+            b_check.unwrap().send(()).unwrap();
+            tokio::join!(
+                expect(&mut ar, "verified_lan"),
+                expect(&mut br, "verified_lan")
+            );
+            ai.observe(tcp, &up);
+            assert_eq!(ar.recv().await, Some("verified_lan"));
+            assert_eq!(br.recv().await, Some("verified_lan"));
+            assert!(ac.try_recv().is_err() && bc.try_recv().is_err());
+        };
+        tokio::select! {
+            _ = TEST_STATUS.scope(at, first) => panic!("left stopped"),
+            _ = TEST_STATUS.scope(bt, second) => panic!("right stopped"),
+            result = timeout(Duration::from_secs(24), exercise) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
     async fn preferred_route_never_starts_public_mapping_before_its_first_failure() {
         let me = Keypair::generate_ed25519();
         let approved = Some(Approval::direct(Pin {
@@ -564,6 +717,11 @@ mod tests {
             wan_port: bw.bind.port(),
         };
         drop((aw, bw));
+        let mut ai = wake::Interfaces::default();
+        let mut bi = wake::Interfaces::default();
+        let left_network = left.subscribe(&mut ai);
+        let right_network = right.subscribe(&mut bi);
+        assert!(left_network.is_some() && right_network.is_some());
         let (at, mut ar) = mpsc::unbounded_channel();
         let (bt, mut br) = mpsc::unbounded_channel();
         let check = async {
@@ -634,8 +792,8 @@ mod tests {
             );
         };
         tokio::select! {
-            _ = TEST_STATUS.scope(at, left.run(&a)) => panic!("left stopped"),
-            _ = TEST_STATUS.scope(bt, right.run(&b)) => panic!("right stopped"),
+            _ = TEST_STATUS.scope(at, left.run(&a, left_network)) => panic!("left stopped"),
+            _ = TEST_STATUS.scope(bt, right.run(&b, right_network)) => panic!("right stopped"),
             result = timeout(Duration::from_secs(110), check) => result.expect("local selection deadline"),
         }
     }
