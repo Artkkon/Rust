@@ -981,6 +981,31 @@ async fn two_moving_nodes_exchange_contacts_and_reconnect_without_new_approval()
     move_both(false).await;
 }
 
+async fn rebind_moved(label: &str, state: &mut Progress, here: Local, approved: &Pin) -> Candidate {
+    let until = state.hint.as_ref().expect("signed contact required").until;
+    let delay = state.retry();
+    assert_eq!(delay, Duration::from_secs(2));
+    sleep(delay).await;
+    let started = Instant::now();
+    let result = state
+        .bind_next(here.bind.port(), Some(Ipv4Addr::LOCALHOST), Some(approved))
+        .await;
+    let finished = Instant::now();
+    eprintln!(
+        "fresh socket {label} budget_ms={} bind_ms={} remaining_ms={}",
+        until.saturating_duration_since(started).as_millis(),
+        finished.duration_since(started).as_millis(),
+        until.saturating_duration_since(finished).as_millis()
+    );
+    let bound = result.unwrap_or_else(|err| {
+        let kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
+        panic!("fresh socket {label} bind failed {kind:?}")
+    });
+    assert!(bound.bind == here.bind, "fresh socket {label} changed port");
+    assert!(finished < until, "fresh socket {label} expired during bind");
+    bound
+}
+
 async fn move_both(dual: bool) {
     let a = Keypair::generate_ed25519();
     let b = Keypair::generate_ed25519();
@@ -1045,36 +1070,44 @@ async fn move_both(dual: bool) {
         via.addr.clone(),
         via.addr.clone(),
     );
-    let clients = async {
-        let result = tokio::try_join!(
-            connected(&a, a1, &original_b, helpers_a, &mut sa, mode),
-            connected(&b, b1, &original_a, helpers_b, &mut sb, mode)
-        );
+    // Each signed deadline is already running. As in the node, start
+    // backoff and reclaim the port as soon as this peer agrees to retry.
+    let recover = async |label: &str,
+                         key: &Keypair,
+                         here: Local,
+                         approved: &Pin,
+                         helpers: [Option<&Pin>; 2],
+                         state: &mut Progress| {
+        let result = connected(key, here, approved, helpers, state, mode).await;
         assert!(
-            matches!(result, Ok((End::Reprobe, End::Reprobe))),
-            "both participants must initiate a retry"
+            matches!(result, Ok(End::Reprobe)),
+            "missing retry for {label}"
         );
+        rebind_moved(label, state, here, approved).await
     };
-    tokio::select! {
+    let clients = async {
+        tokio::join!(
+            recover("A", &a, a1, &original_b, helpers_a, &mut sa),
+            recover("B", &b, b1, &original_a, helpers_b, &mut sb)
+        )
+    };
+    // Poll the helpers while the old connections drain. Drop both
+    // helpers before selecting either target for the direct attempt.
+    let sockets = tokio::select! {
         result=service=>panic!("broker ended early: {result:?}"),
         result=primary, if dual => panic!("primary ended early: {result:?}"),
-        _=clients=>{},
-        _=sleep(Duration::from_secs(if dual { 46 } else { 25 }))=>panic!("both contact updates must complete"),
-    }
-    // The supervisor retries after a two-second backoff.
-    sleep(Duration::from_secs(2)).await;
-    let (left, right) = tokio::join!(
-        Candidate::rebind(a1.bind.port(), true, sa.hint.as_ref().map(|h| h.until)),
-        Candidate::rebind(b1.bind.port(), true, sb.hint.as_ref().map(|h| h.until))
-    );
-    drop((
-        left.expect("fresh socket A"),
-        right.expect("fresh socket B"),
-    ));
+        result=clients=>result,
+        _=sleep(Duration::from_secs(if dual { 46 } else { 25 }))=>panic!("meeting and port release did not complete"),
+    };
+    drop(sockets);
     // With the broker gone the normal supervisor's next attempt can use
     // a signed hint once, before its deadline, with the original identity.
     let target_b = sa.target(&original_b, a1.public);
     let target_a = sb.target(&original_a, b1.public);
+    assert!(
+        sa.refreshed && sb.refreshed,
+        "contact expired before selection"
+    );
     assert_eq!(target_a, pin(&a, a1.bind));
     assert_eq!(target_b, pin(&b, b1.bind));
     assert!(sa.hint.is_none() && sb.hint.is_none());
