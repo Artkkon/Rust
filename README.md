@@ -410,6 +410,8 @@ Compare the `DH_WAN_PORT:` lines from both processes in order. The suffix is a f
 | Both | `dial_queued` on the mover, `punch_queued` on the follower | The local swarm accepted the second attempt. Packet delivery is still unknown. |
 | Both | `handshake_matched`, `handshake_timeout`, `handshake_rejected` or `handshake_failed` | The exact second connection matched the pinned endpoint, the transport reported its handshake timeout, an unexpected identity or endpoint was rejected, or the attempt failed otherwise. |
 
+While waiting for the second handshake, the follower may also report `incoming_other_port` once. The transport reported a separate incoming QUIC attempt from the proposed IPv4 with a different source port. This event precedes authentication. Another machine using the same public IPv4 could have sent it. The address is discarded and the event cannot authorize a connection, trigger a dial or change the deadline. Silence here does not establish whether packets reached the listener.
+
 Earlier failures use `bind_failed`, `candidate_failed`, `candidate_conflict`, `recheck_failed`, `listener_failed` or `dial_failed`. A trace interrupted by cancellation, expiry or loss of the original path can stop without a handshake result. Never infer a timeout from a missing line. A successful STUN recheck says nothing about the mapping after QUIC binds. Even a matching handshake can be followed by a failed challenge. Require fresh `verified_new_port` on **both** ordinary hosts for a successful change. Count `verified_original` separately.
 
 The `--live` diagnostic shares the replacement trace. Loopback omits both STUN events. Use the diagnostic completion markers below for that mode.

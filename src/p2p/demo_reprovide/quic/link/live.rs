@@ -205,6 +205,21 @@ fn consume_port(next: &mut Option<Pin>, expires: Instant, now: Instant) -> Resul
     Ok(pin)
 }
 
+// IncomingConnection precedes peer authentication. Compare the transport
+// address only for diagnostics, without turning it into a dialable Pin.
+fn other_source_port(pin: &Pin, source: &libp2p::Multiaddr) -> bool {
+    let mut parts = source.iter();
+    let (Some(Protocol::Ip4(ip)), Some(Protocol::Udp(port)), Some(Protocol::QuicV1), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let mut target = pin.addr.iter();
+    matches!((target.next(), target.next()),
+        (Some(Protocol::Ip4(want)), Some(Protocol::Udp(expected)))
+            if ip == want && port != 0 && port != expected)
+}
+
 // Optional second condition on the original stdin approval. There is only
 // one reader. A checkpoint waits for a new read, even during a periodic poll.
 #[derive(Clone)]
@@ -393,7 +408,7 @@ impl Wire {
     #[cfg(any(test, feature = "demo-quic-fixture"))]
     async fn connect(&mut self, pin: &Pin, moving: bool) -> Result<Option<ConnectionId>, Error> {
         let expected = self.start_dial(pin, moving)?;
-        self.handshake(pin, expected).await
+        self.handshake(pin, expected, false).await
     }
 
     async fn connect_next(
@@ -411,7 +426,7 @@ impl Wire {
         } else {
             port_event!("punch_queued");
         }
-        let result = self.handshake(pin, expected).await;
+        let result = self.handshake(pin, expected, !moving).await;
         match &result {
             Ok(Some(_)) => port_event!("handshake_matched"),
             Ok(None) => {
@@ -430,9 +445,19 @@ impl Wire {
         &mut self,
         pin: &Pin,
         expected: ConnectionId,
+        mut observe_other_port: bool,
     ) -> Result<Option<ConnectionId>, Error> {
         loop {
             match self.swarm.select_next_some().await {
+                // Only the follower waiting for the replacement path reports
+                // this, at most once. The normal identity and endpoint checks
+                // below still decide the result, even for the same peer.
+                SwarmEvent::IncomingConnection { send_back_addr, .. }
+                    if observe_other_port && other_source_port(pin, &send_back_addr) =>
+                {
+                    observe_other_port = false;
+                    port_event!("incoming_other_port");
+                }
                 SwarmEvent::ConnectionEstablished {
                     peer_id,
                     connection_id,
@@ -1176,6 +1201,62 @@ mod tests {
     #[tokio::test]
     async fn unanswered_new_port_requires_two_fresh_replies_on_the_still_open_original() {
         exercise(Scenario::VerifyOriginal).await;
+    }
+
+    #[tokio::test]
+    async fn different_source_port_reports_once_but_does_not_authorize_the_same_peer() {
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let left = Candidate::reserve(0, true).await.unwrap();
+        let right = Candidate::reserve(0, true).await.unwrap();
+        let advertised = Candidate::reserve(0, true).await.unwrap();
+        let here = left.location();
+        let there = right.location();
+        let mover = Pin {
+            peer: a.public().to_peer_id(),
+            addr: quic_addr(advertised.public),
+        };
+        let follower = Pin {
+            peer: b.public().to_peer_id(),
+            addr: quic_addr(there.public),
+        };
+        drop((left, right));
+        let mut server = Wire::listen(&b, there, &mover, false).await.unwrap();
+        let mut client = Wire::listen(&a, here, &follower, true).await.unwrap();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let wait = TEST_PORT.scope(sender, server.connect_next(&mover, false));
+        let result = tokio::select! {
+            result = timeout(DEADLINE, wait) => result.unwrap(),
+            _ = async {
+                client.start_dial(&follower, true).unwrap();
+                loop { client.swarm.select_next_some().await; }
+            } => unreachable!(),
+        };
+        assert!(result.unwrap_err().is::<Rejected>());
+        assert_eq!(events.recv().await, Some("punch_queued"));
+        assert_eq!(events.recv().await, Some("incoming_other_port"));
+        assert_eq!(events.recv().await, Some("handshake_rejected"));
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[test]
+    fn observation_requires_the_same_ipv4_and_a_different_direct_quic_port() {
+        let pin = Pin {
+            peer: Keypair::generate_ed25519().public().to_peer_id(),
+            addr: quic_addr("192.0.2.1:4122".parse().unwrap()),
+        };
+        let other = quic_addr("192.0.2.1:4123".parse().unwrap());
+        assert!(other_source_port(&pin, &other));
+        for ignored in [
+            pin.addr.clone(),
+            quic_addr("192.0.2.2:4123".parse().unwrap()),
+            quic_addr("192.0.2.1:0".parse().unwrap()),
+            other.with(Protocol::P2pCircuit),
+            "/ip4/192.0.2.1/tcp/4123".parse().unwrap(),
+            "/ip6/::1/udp/4123/quic-v1".parse().unwrap(),
+        ] {
+            assert!(!other_source_port(&pin, &ignored));
+        }
     }
 
     #[tokio::test]
