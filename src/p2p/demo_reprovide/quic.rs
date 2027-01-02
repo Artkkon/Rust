@@ -403,10 +403,10 @@ async fn transfer(
             println!("PREFLIGHT A AUTHENTICATED");
             (connection, "RELAY")
         } else {
-            path::connect(&mut swarm, route).await?
+            path::connect(&mut swarm, route, signed).await?
         };
     #[cfg(not(feature = "demo-quic-fixture"))]
-    let (connection, transport) = path::connect(&mut swarm, route).await?;
+    let (connection, transport) = path::connect(&mut swarm, route, signed).await?;
     println!("[DEMO QUIC] {transport} AUTHENTICATED");
     let mut stage = if !route.serving {
         access.start(&mut swarm.behaviour_mut().rpc, route.remote_peer)?

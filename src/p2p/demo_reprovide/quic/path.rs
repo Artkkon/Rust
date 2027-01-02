@@ -207,11 +207,70 @@ pub(super) fn build<B: NetworkBehaviour + Send>(
     })
 }
 
-pub(super) async fn connect(
-    swarm: &mut Swarm<Endpoint<rr::cbor::Behaviour<Request, Reply>>>,
+type SnapshotSwarm = Swarm<Endpoint<rr::cbor::Behaviour<Request, Reply>>>;
+
+// Fixture diagnostics only. Wall time is for cross-host comparison, never
+// for retry decisions. The monotonic origin is local to this connection.
+struct Trace(Option<std::time::Instant>);
+
+impl Trace {
+    fn new() -> Self {
+        Self(
+            (cfg!(feature = "demo-quic-fixture")
+                && std::env::var_os("DH_QUIC_TIMING").as_deref()
+                    == Some(std::ffi::OsStr::new("1")))
+            .then(std::time::Instant::now),
+        )
+    }
+
+    fn mark(&self, stage: &str, attempt: u8) {
+        if let Some(start) = self.0 {
+            let elapsed = start.elapsed().as_micros();
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            println!("DH_QUIC_TIME {stage} {attempt} {wall} {elapsed}");
+        }
+    }
+}
+
+// Keep the socket and the approved pair across attempts. No read, claim
+// or application request exists until connect returns an authenticated link.
+fn dial_snapshot(
+    swarm: &mut SnapshotSwarm,
     route: &Route,
+    trace: &Trace,
+    attempt: u8,
+) -> Result<ConnectionId, Error> {
+    let opts = DialOpts::peer_id(route.remote_peer)
+        .condition(PeerCondition::Always)
+        .addresses(vec![route.remote.clone()]);
+    let opts = if route.serving {
+        opts.override_role().allocate_new_port().build()
+    } else {
+        opts.build()
+    };
+    let id = opts.connection_id();
+    swarm.dial(opts).map_err(|_| "cannot start direct QUIC")?;
+    trace.mark(if route.serving { "punch" } else { "dial" }, attempt);
+    Ok(id)
+}
+
+pub(super) async fn connect(
+    swarm: &mut SnapshotSwarm,
+    route: &Route,
+    signed: bool,
 ) -> Result<(ConnectionId, &'static str), Error> {
+    // A scheduled start is optional. When the client starts early its last
+    // Initial retransmission can precede the publisher's first punch. Only
+    // a matching handshake timeout can re-arm this same listener. Keep the
+    // original fallback point for an approved relay and manual v1 reads.
+    let attempts = if signed && route.via.is_none() { 3 } else { 1 };
+    let mut attempt = 1;
+    let trace = Trace::new();
     let listener = swarm.listen_on(route.listen.clone())?;
+    trace.mark("bound", attempt);
     let mut dial_id = None;
     loop {
         match swarm.select_next_some().await {
@@ -220,16 +279,8 @@ pub(super) async fn connect(
                 address,
             } if listener_id == listener && address == route.listen && dial_id.is_none() => {
                 println!("[DEMO QUIC] READY");
-                let dial = DialOpts::peer_id(route.remote_peer)
-                    .condition(PeerCondition::Always)
-                    .addresses(vec![route.remote.clone()]);
-                let dial = if route.serving {
-                    dial.override_role().allocate_new_port().build()
-                } else {
-                    dial.build()
-                };
-                dial_id = Some(dial.connection_id());
-                swarm.dial(dial).map_err(|_| "cannot start direct QUIC")?;
+                trace.mark("ready", attempt);
+                dial_id = Some(dial_snapshot(swarm, route, &trace, attempt)?);
             }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
@@ -240,7 +291,8 @@ pub(super) async fn connect(
                 && !endpoint.is_relayed()
                 && route.accepts(peer_id, endpoint.get_remote_address()) =>
             {
-                return Ok((connection_id, "DIRECT"))
+                trace.mark("authenticated", attempt);
+                return Ok((connection_id, "DIRECT"));
             }
             SwarmEvent::OutgoingConnectionError {
                 error: DialError::WrongPeerId { .. },
@@ -254,6 +306,13 @@ pub(super) async fn connect(
                 && Some(connection_id) == dial_id
                 && timed_out(route, &error) =>
             {
+                trace.mark("timeout", attempt);
+                if attempt < attempts {
+                    attempt += 1;
+                    dial_id = Some(dial_snapshot(swarm, route, &trace, attempt)?);
+                    println!("[DEMO QUIC] DIRECT RETRY");
+                    continue;
+                }
                 println!("[DEMO QUIC] DIRECT TIMEOUT");
                 let via = route.via.as_ref().ok_or("direct QUIC timed out")?;
                 let id = circuit(swarm, route, via).await?;
@@ -263,6 +322,7 @@ pub(super) async fn connect(
             | SwarmEvent::ConnectionClosed { .. }
             | SwarmEvent::OutgoingConnectionError { .. }
             | SwarmEvent::NewListenAddr { .. }
+            | SwarmEvent::ExpiredListenAddr { .. }
             | SwarmEvent::ListenerError { .. }
             | SwarmEvent::ListenerClosed { .. }
             | SwarmEvent::Behaviour(_) => return Err("direct QUIC setup failed".into()),

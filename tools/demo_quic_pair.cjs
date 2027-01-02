@@ -56,6 +56,11 @@ function launch(argv, options) {
 }
 
 async function main() {
+  const timing = process.env.DH_QUIC_TIMING === '1'
+  const start = process.hrtime.bigint()
+  function mark(stage) {
+    if (timing) console.log('DH_PAIR_TIME', stage, Date.now(), String((process.hrtime.bigint() - start) / 1000n))
+  }
   let socket, reservation, released
   let fixture, closed, root
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity })
@@ -110,6 +115,7 @@ async function main() {
     const peer = match[1]
     root = match[2]
     console.log('PAIR', JSON.stringify({ role, address, peer, issuer }))
+    mark('candidate')
     const wait = setTimeout(() => input.close(), 75000)
     const line = await pair.next()
     clearTimeout(wait)
@@ -142,6 +148,7 @@ async function main() {
     if (fs.existsSync(path.join(root, 'approved.pin'))) throw Error('unexpected manual pin')
     // Optional rendezvous time supplied by the trusted coordinator to both
     // endpoints. Keep the candidate alive until the simultaneous dial.
+    mark('approval')
     if (other.startAtMs !== undefined) {
       const ms = other.startAtMs - Date.now()
       if (!Number.isSafeInteger(other.startAtMs) || ms < 0 || ms > 30000) {
@@ -154,10 +161,12 @@ async function main() {
         throw Error('missed rendezvous')
       }
     }
+    mark('release')
     if (reservation) {
       reservation.stdin.end('R')
       if (await released !== 0) throw Error('WAN mapping lost')
     } else await new Promise(resolve => socket.close(resolve))
+    mark('released')
     const state = path.join(root, ...(process.platform === 'win32' ?
       ['DecentralHost', 'node-state'] : ['decentralhost', 'node']), 'node-' + port)
     function marker() {
@@ -168,6 +177,7 @@ async function main() {
       return files[0]
     }
     const run = async () => {
+      mark('launch')
       const child = launch(command, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] })
       const result = finished(child)
       let out = '', err = ''
@@ -175,8 +185,15 @@ async function main() {
       child.stderr.on('data', data => { err += data })
       await new Promise(resolve => child.once('close', resolve))
       const rc = await result
+      mark('end')
       if (fs.existsSync(path.join(root, 'approved.pin'))) throw Error('manual pin created')
-      const events = out.split(/\r?\n/).filter(s => s.startsWith('[DEMO QUIC] '))
+      const lines = out.split(/\r?\n/)
+      if (timing) {
+        for (const line of lines) {
+          if (/^DH_QUIC_TIME (bound|ready|dial|punch|timeout|authenticated) [123] [0-9]{1,16} [0-9]{1,12}$/.test(line)) console.log(line)
+        }
+      }
+      const events = lines.filter(s => s.startsWith('[DEMO QUIC] '))
       for (const event of events) console.log(event)
       const direct = events.includes('[DEMO QUIC] DIRECT AUTHENTICATED')
       const relayed = events.includes('[DEMO QUIC] RELAY AUTHENTICATED')

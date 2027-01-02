@@ -8,6 +8,7 @@ const os = require('node:os')
 const { spawn, spawnSync } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { randomBytes } = require('node:crypto')
+const { setTimeout: delay } = require('node:timers/promises')
 const { allowedBind, allowedPeer } = require('./demo_quic_pair.cjs')
 const exe = path.resolve(process.env.DH_TEST_BIN || path.join(__dirname, '..', 'target',
   'debug', process.platform === 'win32' ? 'rust.exe' : 'rust'))
@@ -40,8 +41,10 @@ test('shared IPv4 is only a local WAN binding', () => {
   assert.equal(allowedPeer('10.0.0.1', 'lan'), true)
 })
 
-async function pair({ invalidTime = false, circuit = false, wrongIssuer = false, directFirst = false, native = false, unsolicited = false } = {}) {
+async function pair({ invalidTime = false, circuit = false, wrongIssuer = false, directFirst = false,
+  native = false, unsolicited = false, early, silent = false, immediate = false } = {}) {
   let relay, relayResult, sink
+  const sources = new Set()
 
   const workload = randomBytes(32).toString('hex')
   const children = []
@@ -51,8 +54,10 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
       : [path.join(__dirname, 'demo_quic_pair.cjs'), exe, '127.0.0.1', 'loopback', workload, role, ...args]
     if (circuit || directFirst) argv.push('--allow-relay')
     else if (!native) argv.push('--check-replay')
-    const child = spawn(native ? exe : process.execPath, argv,
-      { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+    const child = spawn(native ? exe : process.execPath, argv, {
+      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+      env: { ...process.env, DH_QUIC_TIMING: silent || immediate ? '1' : '0' }
+    })
     children.push(child)
     const result = new Promise((resolve, reject) => {
       child.once('error', reject)
@@ -82,11 +87,14 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
       third.child.stdin.end()
       await third.result
     }
-    if (circuit) {
-      // Blackhole only the direct path. Both real socket addresses are
-      // independently pinned at the relay.
+    if (circuit || silent) {
+      // Blackhole only the direct path. Keep the two original source ports
+      // observable without assuming a specific QUIC retransmission cadence.
       sink = require('node:dgram').createSocket('udp4')
+      sink.on('message', (_, src) => sources.add(src.port))
       await new Promise(resolve => sink.bind(0, '127.0.0.1', resolve))
+    }
+    if (circuit) {
       const pin = ({ record }) => record.address + '/p2p/' + record.peer
       relay = spawn(exe, ['demo-quic-relay', 'loopback', pin(host), pin(client)],
         { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] })
@@ -102,7 +110,20 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
       })()
     }
     // Leave headroom for scheduling the two children on busy CI hosts.
-    const startAtMs = Date.now() + (invalidTime ? -100 : 1000)
+    const startAtMs = early || immediate || silent ? undefined : Date.now() + (invalidTime ? -100 : 1000)
+    // Keep the late peer's candidate reserved. Start the delay at actual
+    // listener readiness, independently of wall clocks and process startup.
+    const leader = early === 'client' ? client : early === 'publisher' ? host : undefined
+    if (leader) {
+      const late = leader === client ? host : client
+      leader.child.stdin.end(JSON.stringify(late.record) + '\n')
+      let row
+      do {
+        row = await leader.lines.next()
+        assert.ok(!row.done, 'early peer never became ready')
+      } while (row.value !== '[DEMO QUIC] READY')
+      await delay(5500)
+    }
     await Promise.all([[client, host], [host, client]].map(async ([local, other]) => {
       const approved = { ...other.record, startAtMs }
       if (wrongIssuer && local === client) {
@@ -110,16 +131,36 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         approved.issuer = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex')
       }
       if (directFirst || unsolicited) approved.relay = via
-      if (circuit) {
-        approved.relay = via
+      if (circuit || silent) {
+        if (circuit) approved.relay = via
         approved.address = '/ip4/127.0.0.1/udp/' + sink.address().port + '/quic-v1'
       }
-      local.child.stdin.end(JSON.stringify(approved) + '\n')
+      if (local !== leader) local.child.stdin.end(JSON.stringify(approved) + '\n')
       const events = []
       for await (const line of local.lines) events.push(line)
-      assert.equal(await local.result, invalidTime || wrongIssuer || unsolicited ? 1 : 0, events.join(' / '))
+      assert.equal(await local.result, invalidTime || wrongIssuer || unsolicited || silent ? 1 : 0, events.join(' / '))
       assert.ok(events.includes('CLEAN'))
-      if (invalidTime || unsolicited) {
+      const retries = events.filter(line => line === '[DEMO QUIC] DIRECT RETRY').length
+      if (!leader && !silent) assert.equal(retries, 0)
+      if (silent || immediate) {
+        const pairs = events.filter(s => s.startsWith('DH_PAIR_TIME '))
+        const links = events.filter(s => s.startsWith('DH_QUIC_TIME '))
+        assert.ok(pairs.every(s => /^DH_PAIR_TIME [a-z]+ \d+ \d+$/.test(s)))
+        assert.ok(links.every(s => /^DH_QUIC_TIME [a-z]+ [123] \d+ \d+$/.test(s)))
+        const phases = ['candidate', 'approval', 'release', 'released', 'launch', 'end']
+        const dial = local === client ? 'dial' : 'punch'
+        const attempt = ['bound 1', 'ready 1', dial + ' 1']
+        assert.deepEqual(pairs.map(s => s.split(' ')[1]), silent ? phases : [...phases, 'launch', 'end'])
+        assert.deepEqual(links.map(s => s.split(' ').slice(1, 3).join(' ')), silent
+          ? [...attempt, 'timeout 1', dial + ' 2', 'timeout 2', dial + ' 3', 'timeout 3']
+          : [...attempt, 'authenticated 1', ...attempt, 'authenticated 1'])
+      } else assert.ok(!events.some(line => line.startsWith('DH_QUIC_TIME ') || line.startsWith('DH_PAIR_TIME ')))
+      if (silent) {
+        assert.equal(retries, 2)
+        assert.equal(events.filter(line => line === '[DEMO QUIC] DIRECT TIMEOUT').length, 1)
+        assert.ok(events.includes('DH_EXIT 1') && events.includes('DIRECT_UNCONFIRMED'))
+        assert.ok(!events.some(line => /AUTHENTICATED|RELAY|VERIFIED|ACK RECEIVED|REPLAY_EXIT/.test(line)))
+      } else if (invalidTime || unsolicited) {
         if (invalidTime) assert.ok(events.includes('RENDEZVOUS_WINDOW_REJECTED'))
         assert.ok(!events.some(line => line.includes('READY') || line.startsWith('DH_EXIT')))
       } else if (wrongIssuer) {
@@ -149,12 +190,22 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         assert.ok(events.includes('[DEMO QUIC] DIRECT AUTHENTICATED'))
         assert.ok(events.includes(local === host
           ? '[DEMO QUIC] DIRECT ACK RECEIVED' : '[DEMO QUIC] DIRECT VERIFIED encrypted snapshot'))
+        if (leader) {
+          assert.equal(retries, local === leader ? 1 : 0)
+          assert.equal(events.filter(line => line === '[DEMO QUIC] DIRECT AUTHENTICATED').length, 1)
+          assert.equal(events.filter(line => line === '[DEMO QUIC] SIGNED REFERENCE VERIFIED').length, local === client ? 1 : 0)
+          assert.equal(events.filter(line => /ACK RECEIVED|VERIFIED encrypted snapshot/.test(line)).length, 1)
+          assert.ok(!events.some(line => /RELAY|DIRECT TIMEOUT/.test(line)))
+        }
       } else {
         assert.ok(events.includes('DH_EXIT 0') && events.includes('REPLAY_EXIT 1'))
         assert.ok(events.includes(local === host
           ? '[DEMO QUIC] DIRECT ACK RECEIVED' : 'REPLAY_REJECTED_WITH_MARKER'))
       }
     }))
+    if (silent) {
+      assert.deepEqual(sources, new Set([client, host].map(({ record }) => Number(record.address.split('/')[4]))))
+    }
     if (circuit) {
       assert.equal(await relayResult, 0)
       const events = await relay.events
@@ -170,12 +221,18 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
 }
 
 test('simultaneous signed UDP read, ACK and replay rejection', () => pair())
+test('unscheduled signed read and replay have separate timing records', () => pair({ immediate: true }))
+test('silent direct path retries twice on the original ports and fails closed', () => pair({ silent: true }))
 test('elapsed rendezvous window stops both sides before dialing', () => pair({ invalidTime: true }))
 
 test('direct timeout falls back to one approved signed circuit', () => pair({ circuit: true }))
 test('a configured relay stays unused on direct success', () => pair({ directFirst: true }))
 test('relay cannot authorize a different publisher', () => pair({ circuit: true, wrongIssuer: true }))
 test('native direct exchange', () => pair({ native: true }))
+for (const early of ['client', 'publisher']) {
+  test('skewed direct exchange with early ' + early + ' and no shared clock',
+    () => pair({ native: true, early }))
+}
 test('native endpoints fall back through a pinned relay', () => pair({ native: true, circuit: true }))
 test('native rejects unsolicited relay before dialing', () => pair({ native: true, unsolicited: true }))
 
