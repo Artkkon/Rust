@@ -114,6 +114,7 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
     // Keep the late peer's candidate reserved. Start the delay at actual
     // listener readiness, independently of wall clocks and process startup.
     const leader = early === 'client' ? client : early === 'publisher' ? host : undefined
+    const beforeApproval = []
     if (leader) {
       const late = leader === client ? host : client
       leader.child.stdin.end(JSON.stringify(late.record) + '\n')
@@ -121,8 +122,11 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
       do {
         row = await leader.lines.next()
         assert.ok(!row.done, 'early peer never became ready')
+        beforeApproval.push(row.value)
       } while (row.value !== '[DEMO QUIC] READY')
-      await delay(5500)
+      // The driver must forward READY while the exchange is still live.
+      // Only native tests intentionally miss the first handshake window.
+      if (native) await delay(5500)
     }
     await Promise.all([[client, host], [host, client]].map(async ([local, other]) => {
       const approved = { ...other.record, startAtMs }
@@ -136,12 +140,12 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         approved.address = '/ip4/127.0.0.1/udp/' + sink.address().port + '/quic-v1'
       }
       if (local !== leader) local.child.stdin.end(JSON.stringify(approved) + '\n')
-      const events = []
+      const events = local === leader ? beforeApproval : []
       for await (const line of local.lines) events.push(line)
       assert.equal(await local.result, invalidTime || wrongIssuer || unsolicited || silent ? 1 : 0, events.join(' / '))
       assert.ok(events.includes('CLEAN'))
       const retries = events.filter(line => line === '[DEMO QUIC] DIRECT RETRY').length
-      if (!leader && !silent) assert.equal(retries, 0)
+      if ((!leader || !native) && !silent) assert.equal(retries, 0)
       if (silent || immediate) {
         const pairs = events.filter(s => s.startsWith('DH_PAIR_TIME '))
         const links = events.filter(s => s.startsWith('DH_QUIC_TIME '))
@@ -204,6 +208,7 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         }
       } else {
         assert.ok(events.includes('DH_EXIT 0') && events.includes('REPLAY_EXIT 1'))
+        assert.equal(events.filter(line => line === '[DEMO QUIC] READY').length, 2)
         assert.ok(events.includes(local === host
           ? '[DEMO QUIC] DIRECT ACK RECEIVED' : 'REPLAY_REJECTED_WITH_MARKER'))
       }
@@ -235,6 +240,8 @@ test('a configured relay stays unused on direct success', () => pair({ directFir
 test('relay cannot authorize a different publisher', () => pair({ circuit: true, wrongIssuer: true }))
 test('native direct exchange', () => pair({ native: true }))
 for (const early of ['client', 'publisher']) {
+  test('live READY from the ' + early + ' releases the second driver without a timestamp',
+    () => pair({ early }))
   test('skewed direct exchange with early ' + early + ' and no shared clock',
     () => pair({ native: true, early }))
 }

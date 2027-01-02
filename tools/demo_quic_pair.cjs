@@ -180,21 +180,25 @@ async function main() {
       mark('launch')
       const child = launch(command, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] })
       const result = finished(child)
-      let out = '', err = ''
-      child.stdout.on('data', data => { out += data })
+      const events = []
+      let err = ''
+      // Forward complete milestones while this session is still alive. A
+      // coordinator may use READY to release the other approved candidate.
+      // Other stdout can contain private local diagnostics.
+      const output = createInterface({ input: child.stdout, crlfDelay: Infinity })
+      output.on('line', line => {
+        if (line.startsWith('[DEMO QUIC] ')) {
+          events.push(line)
+          console.log(line)
+        } else if (timing && /^DH_QUIC_TIME (bound|ready|dial|punch|timeout|authenticated) [123] [0-9]{1,16} [0-9]{1,12}$/.test(line)) {
+          console.log(line)
+        }
+      })
       child.stderr.on('data', data => { err += data })
       await new Promise(resolve => child.once('close', resolve))
       const rc = await result
       mark('end')
       if (fs.existsSync(path.join(root, 'approved.pin'))) throw Error('manual pin created')
-      const lines = out.split(/\r?\n/)
-      if (timing) {
-        for (const line of lines) {
-          if (/^DH_QUIC_TIME (bound|ready|dial|punch|timeout|authenticated) [123] [0-9]{1,16} [0-9]{1,12}$/.test(line)) console.log(line)
-        }
-      }
-      const events = lines.filter(s => s.startsWith('[DEMO QUIC] '))
-      for (const event of events) console.log(event)
       const direct = events.includes('[DEMO QUIC] DIRECT AUTHENTICATED')
       const relayed = events.includes('[DEMO QUIC] RELAY AUTHENTICATED')
       if (relayed && (!allowRelay || direct || !events.includes('[DEMO QUIC] DIRECT TIMEOUT') ||
