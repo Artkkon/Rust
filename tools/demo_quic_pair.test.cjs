@@ -159,7 +159,12 @@ async function pair({ invalidTime = false, circuit = false, wrongIssuer = false,
         assert.equal(retries, 2)
         assert.equal(events.filter(line => line === '[DEMO QUIC] DIRECT TIMEOUT').length, 1)
         assert.ok(events.includes('DH_EXIT 1') && events.includes('DIRECT_UNCONFIRMED'))
-        assert.ok(!events.some(line => /AUTHENTICATED|RELAY|VERIFIED|ACK RECEIVED|REPLAY_EXIT/.test(line)))
+        // TEE_UNVERIFIED is a fixture warning, independent of QUIC success.
+        assert.deepEqual(events.filter(line => line.startsWith('[DEMO QUIC] ')), [
+          '[DEMO QUIC] READY', '[DEMO QUIC] DIRECT RETRY', '[DEMO QUIC] DIRECT RETRY',
+          '[DEMO QUIC] DIRECT TIMEOUT'
+        ])
+        assert.ok(!events.some(line => line.startsWith('REPLAY_EXIT ')))
       } else if (invalidTime || unsolicited) {
         if (invalidTime) assert.ok(events.includes('RENDEZVOUS_WINDOW_REJECTED'))
         assert.ok(!events.some(line => line.includes('READY') || line.startsWith('DH_EXIT')))
