@@ -248,6 +248,76 @@ async fn released(port: u16) -> Candidate {
         .expect("old direct socket was not released")
 }
 
+// A concurrent worker can outlive a QUIC listener. Its inherited handles
+// must not keep either the listener or the hole-punch socket bound.
+#[cfg(windows)]
+#[tokio::test]
+async fn live_child_does_not_hold_the_closed_quic_port() {
+    use std::{
+        io::{Read, Write},
+        process::{Command, Stdio},
+    };
+
+    const CHILD: &str = "DH_TEST_QUIC_WAIT_FOR_REBIND";
+    if std::env::var_os(CHILD).is_some() {
+        let mut token = [0];
+        std::io::stdin().read_exact(&mut token).unwrap();
+        assert_eq!(token, [1]);
+        println!("child released after bind");
+        return;
+    }
+
+    let mut a = Keypair::generate_ed25519();
+    let mut b = Keypair::generate_ed25519();
+    if a.public().to_peer_id() > b.public().to_peer_id() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let left = Candidate::reserve(0, true).await.unwrap();
+    let silent = Candidate::reserve(0, true).await.unwrap();
+    let here = local(left.bind);
+    let partner = pin(&b, silent.bind);
+    let mut state = Progress::new(Mode::Probe);
+    drop(left);
+    let mut session = Box::pin(connected(
+        &a,
+        here,
+        &partner,
+        [None, None],
+        &mut state,
+        Mode::Probe,
+    ));
+    let mut packet = [0; 2048];
+    tokio::select! {
+        _ = &mut session => panic!("listener exited before first datagram"),
+        result = timeout(super::super::PORT_WAIT, silent.socket.recv_from(&mut packet)) => {
+            let (n, from) = result.unwrap().unwrap();
+            assert!(n > 0 && from == here.bind.into());
+        }
+    }
+    // CreateProcess copies handles synchronously. Keep the child blocked
+    // on stdin until the parent has tried to reclaim exactly the same port.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(session);
+    let until = Instant::now() + super::super::PORT_WAIT;
+    let result = Candidate::rebind(here.bind.port(), true, Some(until)).await;
+    let released = child.stdin.take().unwrap().write_all(&[1]);
+    let output = child.wait_with_output().unwrap();
+    released.unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("child released after bind"));
+    assert!(result.expect("child retained the QUIC port").bind == here.bind);
+}
+
 #[tokio::test]
 async fn same_socket_rebind_is_bounded_and_never_chooses_a_different_port() {
     let held = Candidate::reserve(0, true).await.unwrap();

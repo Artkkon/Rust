@@ -74,3 +74,8 @@ snow = "=0.10.3"
 [profile.dev]
 debug = 0
 incremental = true
+
+# Preserve same-port retries across Windows child launches (issue #36).
+# See vendor/libp2p-quic-0.14.0/DH-PATCH.md for scope and removal criteria.
+[patch.crates-io]
+libp2p-quic = { path = "vendor/libp2p-quic-0.14.0" }
