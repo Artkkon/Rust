@@ -835,26 +835,40 @@ mod tests {
         one_sided_return(Return::Withdraw).await;
     }
 
+    #[tokio::test]
+    async fn unequal_lan_pauses_meet_when_one_wake_overlaps_the_shorter_timer() {
+        one_sided_return(Return::Overlap).await;
+    }
+
+    #[tokio::test]
+    async fn unequal_lan_pauses_keep_wan_when_the_attempts_do_not_overlap() {
+        one_sided_return(Return::Separate).await;
+    }
+
     #[derive(PartialEq)]
     enum Return {
         Dialing,
         Sleeping,
         Withdraw,
+        Overlap,
+        Separate,
     }
 
     async fn one_sided_return(case: Return) {
         use libp2p::{core::transport::ListenerId, swarm::SwarmEvent};
 
         let dialing = case == Return::Dialing;
+        let staggered = matches!(case, Return::Overlap | Return::Separate);
         // The larger identity initiates QUIC. The first datagram at the
         // silent port witnesses a real attempt before that port is released.
         let a = Keypair::generate_ed25519();
         let b = Keypair::generate_ed25519();
-        let (a, b) = if (a.public().to_peer_id() < b.public().to_peer_id()) == dialing {
-            (a, b)
-        } else {
-            (b, a)
-        };
+        let (a, b) =
+            if (a.public().to_peer_id() < b.public().to_peer_id()) == (dialing || staggered) {
+                (a, b)
+            } else {
+                (b, a)
+            };
         let al = Candidate::reserve(0, true).await.unwrap();
         let bl = Candidate::reserve(0, true).await.unwrap();
         let aw = Candidate::reserve(0, true).await.unwrap();
@@ -883,11 +897,17 @@ mod tests {
         let mut second = simulated(right.lan_port);
         // Seed prior failures only. Both nodes use their ordinary timers,
         // full file observers and independent LAN/WAN QUIC connections.
-        first.failures = 4;
-        second.failures = if dialing { 1 } else { 4 };
+        (first.failures, second.failures) = match case {
+            Return::Dialing => (4, 1),
+            Return::Sleeping | Return::Withdraw => (4, 4),
+            Return::Overlap => (5, 4),
+            Return::Separate => (4, 5),
+        };
         let normal = retry_delay(first.failures - 1);
+        let peer_normal = retry_delay(second.failures - 1);
         let (silent, sender) = if dialing { (al, bl) } else { (bl, al) };
         let source = sender.bind;
+        let peer_source = silent.bind;
         drop((sender, aw, bw));
         let (at, mut ar) = mpsc::unbounded_channel();
         let (bt, mut br) = mpsc::unbounded_channel();
@@ -907,17 +927,31 @@ mod tests {
                     },
                 )
             };
-            if !dialing {
+            if case == Return::Overlap {
+                // A would sleep for 32 s. After the 2 s stability check its
+                // punches should straddle B's ordinary 16 s dial.
+                tokio::time::sleep_until(started + peer_normal - Duration::from_secs(5)).await;
+            }
+            if !dialing && case != Return::Separate {
                 up();
             }
             let (_, from) = silent.socket.recv_from(&mut [0; 2048]).await.unwrap();
             assert!(from == source.into());
             eprintln!("first LAN datagram at {} ms", started.elapsed().as_millis());
-            assert!((retry_delay(0)..normal).contains(&started.elapsed()));
+            if staggered {
+                let earliest = if case == Return::Overlap {
+                    peer_normal - Duration::from_secs(5) + retry_delay(0)
+                } else {
+                    normal
+                };
+                assert!((earliest..peer_normal).contains(&started.elapsed()));
+            } else {
+                assert!((retry_delay(0)..normal).contains(&started.elapsed()));
+            }
             if dialing {
                 // B has already started on its normal two-second timer.
                 up();
-            } else {
+            } else if !staggered {
                 // B stays silent through A's first handshake timeout.
                 for _ in 0..4 {
                     assert_eq!(ar.recv().await, Some("verified_wan"));
@@ -928,6 +962,33 @@ mod tests {
                 }
             }
             drop(silent);
+            if case == Return::Separate {
+                // No interface event. A's eight-second attempt must have
+                // ended before B wakes. Witness B's first real packet at
+                // A's now-free port, then release it immediately.
+                tokio::time::sleep_until(started + normal + Duration::from_secs(11)).await;
+                let witness = Candidate::reserve(source.port(), true).await.unwrap();
+                let (_, from) = witness.socket.recv_from(&mut [0; 2048]).await.unwrap();
+                drop(witness);
+                assert!(from == peer_source.into());
+                assert!(started.elapsed() >= peer_normal);
+                eprintln!(
+                    "staggered peer packet at {} ms",
+                    started.elapsed().as_millis()
+                );
+                // Consume every queued transition and demand fresh WAN
+                // proofs from both peers after B's handshake timed out.
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                for events in [&mut ar, &mut br] {
+                    while let Ok(event) = events.try_recv() {
+                        assert_eq!(event, "verified_wan");
+                    }
+                }
+                assert_eq!(ar.recv().await, Some("verified_wan"));
+                assert_eq!(br.recv().await, Some("verified_wan"));
+                eprintln!("retained WAN at {} ms", started.elapsed().as_millis());
+                return;
+            }
             if case == Return::Withdraw {
                 for _ in 0..3 {
                     assert_eq!(ar.recv().await, Some("verified_wan"));
@@ -940,7 +1001,11 @@ mod tests {
                 while let Some(event) = events.recv().await {
                     if event == "verified_lan" {
                         eprintln!("confirmed LAN at {} ms", started.elapsed().as_millis());
-                        assert_eq!(started.elapsed() < normal, dialing);
+                        if case == Return::Overlap {
+                            assert!((peer_normal..normal).contains(&started.elapsed()));
+                        } else {
+                            assert_eq!(started.elapsed() < normal, dialing);
+                        }
                         assert_eq!(events.recv().await, Some("verified_lan"));
                         return;
                     }
@@ -953,7 +1018,7 @@ mod tests {
         tokio::select! {
             _ = TEST_STATUS.scope(at, left.run_with_lan(&a, an, first)) => panic!("left stopped"),
             _ = TEST_STATUS.scope(bt, right.run_with_lan(&b, bn, second)) => panic!("right stopped"),
-            result = timeout(normal + Duration::from_secs(12), check) => result.expect("one-sided return deadline"),
+            result = timeout(normal.max(peer_normal) + Duration::from_secs(12), check) => result.expect("one-sided return deadline"),
         }
     }
 
