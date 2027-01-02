@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+pub(super) const CONTROL_HANDSHAKE: Duration = Duration::from_secs(8);
+
 pub(super) fn quic_addr(addr: SocketAddrV4) -> Multiaddr {
     Multiaddr::empty()
         .with(Protocol::Ip4(*addr.ip()))
@@ -175,7 +177,7 @@ pub(super) fn build<B: NetworkBehaviour + Send>(
         .with_other_transport(|key| {
             let mut cfg = quic::Config::new(key);
             if control {
-                cfg.handshake_timeout = Duration::from_secs(8);
+                cfg.handshake_timeout = CONTROL_HANDSHAKE;
             }
             quic::tokio::Transport::new(cfg).map_err(DirectError)
         })?

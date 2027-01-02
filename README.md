@@ -254,6 +254,8 @@ Only the approved client can fetch the snapshot. The checker starts with an empt
 
 ### Direct QUIC demo check
 
+Include `vendor/` in partial source exports. The root manifest uses a [local patch to libp2p-quic 0.14.0](vendor/libp2p-quic-0.14.0/DH-PATCH.md) so a concurrent child process on Windows cannot keep the listener's UDP port open through a duplicated socket.
+
 This optional Windows/Linux experiment checks one pinned snapshot over a single QUIC v1 connection. Use the same sender reference as above. Exchange both peer identities and the two approved UDP endpoints independently. A public endpoint may differ from the local bind address. There is no address discovery, forwarding service or automatic fallback in this mode.
 
 ```text
@@ -346,7 +348,9 @@ The `demo-quic` build of `rust p2p <port>` can prefer LAN and retry a second app
 
 DH tries an approved LAN path first. On loss, bind failure or lack of LAN approval, it can use the approved WAN path. LAN retries continue with backoff. An explicit peer or reply rejection blocks the pair until the rejected approval changes. No relay or roaming mode runs here. Without the extra port, mixing LAN and WAN settings remains an error.
 
-If the host reports the **exact configured LAN IPv4** during a retry delay of 8, 16, 32 or 60 seconds, DH can try LAN early. It waits two seconds for that address to settle and rereads the same LAN approval. Losing the address cancels the pending early retry. DH can start one such attempt per minute. `[LAN] RETRY AFTER LOCAL ADDRESS CHANGE` marks its start.
+When both peers repeatedly miss each other, identical 60-second waits after each handshake can keep their attempts out of sync. At this limit, if WAN is verified when scheduling the next attempt, the LAN dialer counts up to eight seconds spent on its previous attempt towards the minute. Its remaining wait is 52–60 seconds. The peer sending hole punches still waits the full minute. This shifts the two windows without an extra timer or a new message. The earlier 2, 4, 8, 16 and 32 second waits are unchanged.
+
+If the host reports the **exact configured LAN IPv4** during a LAN retry delay of at least eight seconds, DH can try LAN early. It waits two seconds for that address to settle and rereads the same LAN approval. Losing the address cancels the pending early retry. DH can start one such attempt per minute. `[LAN] RETRY AFTER LOCAL ADDRESS CHANGE` marks its start.
 
 The other node may still be waiting for its ordinary retry. If the early attempt fails to reach it before the original deadline, DH keeps that scheduled retry and the previous failure count. It leaves at least two seconds between failure and retry. An attempt still in progress at the deadline counts as the scheduled attempt. Changes to the LAN approval cancel the old schedule.
 

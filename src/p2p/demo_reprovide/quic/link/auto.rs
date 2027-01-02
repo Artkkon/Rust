@@ -139,6 +139,7 @@ struct Leg<'a> {
     wake: Option<wake::Wake>,
     pause: Option<BoxFuture<'static, Option<Instant>>>,
     regular_at: Option<Instant>,
+    started: Option<Instant>,
     verified: bool,
     rejected: bool,
     failures: u32,
@@ -153,6 +154,7 @@ impl<'a> Leg<'a> {
             wake: None,
             pause: None,
             regular_at: None,
+            started: None,
             verified: false,
             rejected: false,
             failures: 0,
@@ -164,13 +166,15 @@ impl<'a> Leg<'a> {
         // interface cooldown or disconnect the single file watcher.
         self.pause = None;
         self.regular_at = None;
+        self.started = None;
         self.attempt = None;
         self.verified = false;
         self.rejected = false;
         self.failures = 0;
     }
 
-    fn take_delay(&mut self, now: Instant) -> Duration {
+    fn take_delay(&mut self, now: Instant, lan_dialer_on_wan: bool) -> Duration {
+        let started = self.started.take();
         if let Some(due) = self.regular_at.take() {
             // A failed early probe may finish just before the ordinary
             // retry. Still leave the minimum interval between attempts.
@@ -178,18 +182,37 @@ impl<'a> Leg<'a> {
         } else if self.failures == 0 {
             Duration::ZERO
         } else {
-            retry_delay(self.failures - 1)
+            let delay = retry_delay(self.failures - 1);
+            // At the cap, two identical 8 + 60 s cycles can miss forever.
+            // While WAN works, only the LAN dialer counts time already spent
+            // on its attempt, up to one handshake. The puncher keeps the full
+            // pause. A fast bind failure earns no extra probe.
+            if lan_dialer_on_wan && delay == retry_delay(u32::MAX) {
+                if let Some(started) = started {
+                    let elapsed = now.saturating_duration_since(started);
+                    return delay.saturating_sub(elapsed.min(super::path::CONTROL_HANDSHAKE));
+                }
+            }
+            delay
         }
     }
 
-    fn start(&mut self, key: &'a Keypair, permit: &Permit) {
-        if self.attempt.is_some() || permit.borrow().is_none() {
+    fn start(&mut self, key: &'a Keypair, permit: &Permit, wan_verified: bool) {
+        if self.attempt.is_some() {
             return;
         }
+        let Some(peer) = permit
+            .borrow()
+            .as_ref()
+            .map(|approval| approval.direct.peer)
+        else {
+            return;
+        };
+        let me = key.public().to_peer_id();
         let (tx, proofs) = watch::channel(Instant::now());
         let (port, direct) = (self.port, self.direct);
         let mut approval = permit.clone();
-        let pause = self.take_delay(Instant::now());
+        let pause = self.take_delay(Instant::now(), wan_verified && me > peer);
         if !pause.is_zero() {
             self.pause = Some(Box::pin(wake::pause(self.wake.as_ref(), pause)));
         }
@@ -197,7 +220,6 @@ impl<'a> Leg<'a> {
             let socket =
                 Candidate::bind_socket(port, direct, Some(Instant::now() + PORT_WAIT)).await?;
             let candidate = Candidate::from_socket(socket, direct.is_some()).await?;
-            let me = key.public().to_peer_id();
             if direct.is_none() {
                 candidate.announce(me)?;
             }
@@ -229,7 +251,12 @@ impl<'a> Leg<'a> {
             }
         }
         match &mut self.attempt {
-            Some(attempt) => attempt.next().await,
+            Some(attempt) => {
+                // WAN heartbeats can cancel this await many times. Exclude
+                // the preceding pause and retain the first actual poll.
+                self.started.get_or_insert_with(Instant::now);
+                attempt.next().await
+            }
             None => pending().await,
         }
     }
@@ -293,7 +320,7 @@ async fn select_path<'a>(
             }
         } else {
             activated = true;
-            lan.start(key, &lr);
+            lan.start(key, &lr, wan.verified);
             if lan.verified {
                 // The peer may still be receiving its first LAN reply.
                 // Delay closing only an established WAN transport for one
@@ -311,7 +338,7 @@ async fn select_path<'a>(
                 // fails, keep retrying it alongside the fallback. Preserve
                 // an existing WAN session until a LAN heartbeat succeeds.
                 if lr.borrow().is_none() || lan.failures > 0 {
-                    wan.start(key, &wr);
+                    wan.start(key, &wr, false);
                 }
                 if wan.verified {
                     "verified_wan"
@@ -429,6 +456,74 @@ mod tests {
     }
 
     #[test]
+    fn capped_lan_dialer_meets_a_peer_even_after_disjoint_retries() {
+        // Model full handshake timeouts on a monotonic clock. The same
+        // schedule on both sides misses every window starting at 16/32 s.
+        let epoch = Instant::now();
+        let windows = |failures, offset, dialer_on_wan| {
+            let mut leg = simulated(6200);
+            leg.failures = failures;
+            let mut now = epoch + Duration::from_secs(offset);
+            std::array::from_fn::<_, 16, _>(|_| {
+                let start = now + leg.take_delay(now, dialer_on_wan);
+                leg.started = Some(start);
+                now = start + super::super::path::CONTROL_HANDSHAKE;
+                leg.apply(Event::Lost, now);
+                (start, now)
+            })
+        };
+        let meets = |a: [(Instant, Instant); 16], b: [(Instant, Instant); 16]| {
+            a.iter()
+                .any(|&(s, e)| b.iter().any(|&(u, v)| s < v && u < e))
+        };
+        assert!(!meets(windows(4, 0, false), windows(5, 0, false)));
+        for (a, b) in [(4, 5), (5, 4)] {
+            assert!(meets(windows(a, 0, true), windows(b, 0, false)));
+        }
+        // Include wrap-around and exactly touching windows.
+        for offset in 0..68 {
+            assert!(meets(windows(6, offset, true), windows(6, 0, false)));
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_lan_delay_counts_only_one_active_attempt() {
+        let mut lan = simulated(6200);
+        lan.failures = 5;
+        let (_tx, proofs) = watch::channel(Instant::now());
+        lan.attempt = Some(Attempt {
+            run: Box::pin(pending()),
+            proofs,
+        });
+        lan.pause = Some(Box::pin(pending()));
+        assert!(futures::poll!(std::pin::pin!(lan.next())).is_pending());
+        assert!(lan.started.is_none());
+        lan.pause = None;
+        assert!(futures::poll!(std::pin::pin!(lan.next())).is_pending());
+        let at = lan.started.unwrap();
+        assert!(futures::poll!(std::pin::pin!(lan.next())).is_pending());
+        assert_eq!(lan.started, Some(at));
+        let now = at + Duration::from_secs(12);
+        lan.apply(Event::Lost, now);
+        assert_eq!(lan.take_delay(now, true), Duration::from_secs(52));
+        assert_eq!(lan.take_delay(now, true), Duration::from_secs(60));
+        for (elapsed, dialer_on_wan, expected) in [(0, true, 60), (3, true, 57), (8, false, 60)] {
+            lan.started = Some(now - Duration::from_secs(elapsed));
+            assert_eq!(
+                lan.take_delay(now, dialer_on_wan),
+                Duration::from_secs(expected)
+            );
+        }
+        lan.started = Some(at);
+        lan.regular_at = Some(now + Duration::from_secs(40));
+        assert_eq!(lan.take_delay(now, true), Duration::from_secs(40));
+        lan.started = Some(at);
+        lan.reset();
+        assert!(lan.started.is_none());
+        assert_eq!(lan.take_delay(now, true), Duration::ZERO);
+    }
+
+    #[test]
     fn only_a_missed_early_attempt_can_keep_one_unspent_retry() {
         let due = Instant::now() + retry_delay(3);
         let early = || {
@@ -442,17 +537,20 @@ mod tests {
             let now = due - Duration::from_secs(seconds);
             lan.apply(Event::Lost, now);
             assert_eq!(lan.failures, 4);
-            assert_eq!(lan.take_delay(now), Duration::from_secs(seconds.max(2)));
+            assert_eq!(
+                lan.take_delay(now, true),
+                Duration::from_secs(seconds.max(2))
+            );
             assert!(lan.regular_at.is_none());
             lan.apply(Event::Lost, due + retry_delay(0));
             assert_eq!(lan.failures, 5);
-            assert_eq!(lan.take_delay(due + retry_delay(0)), retry_delay(4));
+            assert_eq!(lan.take_delay(due + retry_delay(0), true), retry_delay(4));
         }
         for now in [due, due + Duration::from_millis(1)] {
             let mut lan = early();
             lan.apply(Event::Lost, now);
             assert_eq!(lan.failures, 5);
-            assert_eq!(lan.take_delay(now), retry_delay(4));
+            assert_eq!(lan.take_delay(now, true), retry_delay(4));
         }
         let mut lan = early();
         lan.apply(Event::Proof, due - retry_delay(0));
@@ -645,7 +743,7 @@ mod tests {
         let mut lan = simulated(6200);
         lan.wake = Some(wake);
         lan.failures = 3;
-        lan.start(&key, &lr);
+        lan.start(&key, &lr, true);
         lan.attempt.as_mut().unwrap().run = Box::pin(async { panic!("revoked LAN started") });
         let mut wan = simulated(6201);
         let (tx, proofs) = watch::channel(Instant::now());
@@ -978,7 +1076,7 @@ mod tests {
                 );
                 // Consume every queued transition and demand fresh WAN
                 // proofs from both peers after B's handshake timed out.
-                tokio::time::sleep(Duration::from_secs(8)).await;
+                tokio::time::sleep(super::super::path::CONTROL_HANDSHAKE).await;
                 for events in [&mut ar, &mut br] {
                     while let Ok(event) = events.try_recv() {
                         assert_eq!(event, "verified_wan");
